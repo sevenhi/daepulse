@@ -94,7 +94,10 @@ func New(cfg *config.Config, st *state.Store, distFS fs.FS) *Server {
 	studioSvc := studio.NewService(cfg.Studio, subsMgr, qm, daeCli, cfg.ResolvedDataDir())
 	if qm != nil {
 		qm.OnRunCompleted(func(ctx context.Context, run quality.QualityRun) {
-			studioSvc.MaybeAutoPublish(ctx, run)
+			studioSvc.InvalidateCache()
+			if run.Trigger == "schedule" {
+				studioSvc.MaybeAutoPublish(ctx, run)
+			}
 		})
 	}
 

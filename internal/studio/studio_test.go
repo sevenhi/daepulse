@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/sevenhi/daepulse/internal/config"
+	"github.com/sevenhi/daepulse/internal/quality"
 	"github.com/sevenhi/daepulse/internal/subscriptions"
 )
 
@@ -96,14 +97,43 @@ func (m mockDeployer) Rollback(context.Context) (PublishResult, error) {
 }
 
 func TestPublishBlockedWhenReadonlyOrStale(t *testing.T) {
-	svc := NewService(config.StudioConfig{DeployEnabled: false, DeployMode: "readonly"}, nil, nil, nil, t.TempDir())
+	// Blocked when no write target configured (deploy_mode: readonly)
+	svc := NewService(config.StudioConfig{DeployMode: "readonly"}, nil, nil, nil, t.TempDir())
 	if _, err := svc.Publish(context.Background()); err == nil {
-		t.Fatalf("expected publish blocked when deploy_enabled=false")
+		t.Fatalf("expected publish blocked when deploy_mode=readonly")
 	}
 
-	svc2 := NewService(config.StudioConfig{DeployEnabled: true, DeployMode: "ssh_manager"}, nil, nil, nil, t.TempDir())
+	// Blocked when publish_mode == manual
+	dirManual := t.TempDir()
+	qmManual, err := quality.NewManager(dirManual, config.QualityConfig{Enabled: true}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pol := qmManual.Store().Policy()
+	pol.PublishMode = "manual"
+	if err := qmManual.Store().SavePolicy(pol); err != nil {
+		t.Fatal(err)
+	}
+	svcManual := NewService(config.StudioConfig{DeployMode: "ssh_manager", SSHCommand: []string{"echo"}}, nil, qmManual, nil, dirManual)
+	svcManual.SetDeployer(mockDeployer{state: "SYNCED"})
+	if _, err := svcManual.Publish(context.Background()); err == nil {
+		t.Fatalf("expected publish blocked when publish_mode=manual")
+	}
+
+	// Allowed when rollback-status is STALE and publish_mode == assisted
+	dirStale := t.TempDir()
+	qmStale, err := quality.NewManager(dirStale, config.QualityConfig{Enabled: true}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pol2 := qmStale.Store().Policy()
+	pol2.PublishMode = "assisted"
+	if err := qmStale.Store().SavePolicy(pol2); err != nil {
+		t.Fatal(err)
+	}
+	svc2 := NewService(config.StudioConfig{DeployMode: "ssh_manager", SSHCommand: []string{"echo"}}, nil, qmStale, nil, dirStale)
 	svc2.SetDeployer(mockDeployer{state: "STALE"})
-	if _, err := svc2.Publish(context.Background()); err == nil {
-		t.Fatalf("expected publish blocked when rollback-status is STALE")
+	if res, err := svc2.Publish(context.Background()); err != nil || !res.OK {
+		t.Fatalf("expected publish allowed when STALE in assisted mode, got res=%+v err=%v", res, err)
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"strings"
 	"sync"
 	"time"
 
@@ -52,6 +53,12 @@ func (s *Service) SetDeployer(d Deployer) {
 
 func (s *Service) State() *StateStore { return s.state }
 
+func (s *Service) InvalidateCache() {
+	s.mu.Lock()
+	s.last = nil
+	s.mu.Unlock()
+}
+
 func (s *Service) Candidate(ctx context.Context) CandidateReport {
 	s.mu.RLock()
 	cached := s.last
@@ -84,7 +91,7 @@ func (s *Service) Rebuild(ctx context.Context) CandidateReport {
 
 	var pinnedAI []string
 	var recs []quality.GroupRecommendation
-	publishMode := "auto_safe"
+	publishMode := "assisted"
 	if s.quality != nil {
 		pol := s.quality.PublicPolicy()
 		pinnedAI = pol.PinnedAINodes
@@ -140,17 +147,38 @@ func (s *Service) Rebuild(ctx context.Context) CandidateReport {
 		}
 	}
 
+	hasChanges := false
+	if configMode == subscriptions.ConfigModeExistingLayered {
+		for _, d := range groupDiffs {
+			if len(d.Added) > 0 || len(d.Removed) > 0 {
+				hasChanges = true
+				break
+			}
+		}
+	} else {
+		hasChanges = strings.TrimSpace(fullConfig) != ""
+	}
+
 	st := s.state.Get()
-	stateOK := rb.State == "SYNCED" || (configMode == subscriptions.ConfigModeFreshManaged && rb.State == "FRESH_READY")
-	deployReady := s.cfg.DeployEnabled && allRequiredOK && stateOK
+	targetOK := rb.DeployEnabled && rb.State != "READONLY"
+	publishAllowed := publishMode != "manual"
+	targetReachable := rb.State != "ERROR"
+	needUpdate := configMode != subscriptions.ConfigModeExistingLayered || hasChanges
+	deployReady := targetOK && publishAllowed && targetReachable && allRequiredOK && needUpdate
 	blockMsg := ""
 	switch {
-	case !s.cfg.DeployEnabled:
-		blockMsg = "当前处于安全只读预览模式（studio.deploy_enabled: false），不改动任何路由器生产配置"
+	case !targetOK:
+		blockMsg = "未配置路由器写入目标（deploy_mode: readonly），仅支持只读预览"
+	case !publishAllowed:
+		blockMsg = "当前为「仅评测预览」模式，切换为「手动确认更新」或「评测后自动更新」后即可写入配置"
+	case !targetReachable:
+		if strings.TrimSpace(rb.Detail) != "" {
+			blockMsg = rb.Detail
+		} else {
+			blockMsg = "无法连接路由器管理脚本"
+		}
 	case !allRequiredOK:
-		blockMsg = "存在未通过的必选不变量校验项"
-	case !stateOK:
-		blockMsg = fmt.Sprintf("路由器回滚基线状态为 %s（需 SYNCED 才允许发布）", rb.State)
+		blockMsg = "配置校验未通过，请展开校验明细查看原因"
 	}
 
 	report := CandidateReport{
@@ -161,6 +189,7 @@ func (s *Service) Rebuild(ctx context.Context) CandidateReport {
 		AutoPauseReason:   st.AutoPauseReason,
 		LastAutoPublishAt: st.LastAutoPublishAt,
 		CooldownHours:     defaultCooldownHours,
+		HasChanges:        hasChanges,
 		DeployReady:       deployReady,
 		DeployBlockMsg:    blockMsg,
 		LintPassed:        passed,
@@ -191,13 +220,17 @@ func (s *Service) Publish(ctx context.Context) (PublishResult, error) {
 func (s *Service) PublishWithTrigger(ctx context.Context, trigger string) (PublishResult, error) {
 	rep := s.Rebuild(ctx)
 	if !rep.DeployReady {
+		msg := rep.DeployBlockMsg
+		if msg == "" && !rep.HasChanges {
+			msg = "当前线上配置已是最优，无需更新"
+		}
 		return PublishResult{
 			Mode:       s.cfg.DeployMode,
 			ConfigMode: rep.ConfigMode,
 			Trigger:    trigger,
-			Message:    rep.DeployBlockMsg,
+			Message:    msg,
 			At:         time.Now().Format(time.RFC3339),
-		}, fmt.Errorf("%s", rep.DeployBlockMsg)
+		}, fmt.Errorf("%s", msg)
 	}
 
 	s.mu.RLock()
@@ -229,6 +262,7 @@ func (s *Service) PublishWithTrigger(ctx context.Context, trigger string) (Publi
 			}
 		}
 	})
+	s.InvalidateCache()
 	return res, err
 }
 
@@ -241,6 +275,7 @@ func (s *Service) Rollback(ctx context.Context) (PublishResult, error) {
 		cp := res
 		st.LastDeploy = &cp
 	})
+	s.InvalidateCache()
 	return res, err
 }
 
@@ -258,11 +293,8 @@ func (s *Service) ResumeAuto() error {
 	})
 }
 
-// MaybeAutoPublish evaluates all 5 auto_safe guardrails after a scheduled quality run succeeds.
+// MaybeAutoPublish evaluates auto_safe guardrails after a scheduled quality run succeeds.
 func (s *Service) MaybeAutoPublish(ctx context.Context, _ quality.QualityRun) (bool, string) {
-	if !s.cfg.DeployEnabled {
-		return false, "deploy_enabled=false"
-	}
 	if s.quality == nil {
 		return false, "quality manager unavailable"
 	}
@@ -289,17 +321,8 @@ func (s *Service) MaybeAutoPublish(ctx context.Context, _ quality.QualityRun) (b
 	if !rep.DeployReady {
 		return false, rep.DeployBlockMsg
 	}
-	if rep.ConfigMode == subscriptions.ConfigModeExistingLayered {
-		hasChange := false
-		for _, d := range rep.GroupDiffs {
-			if len(d.Added) > 0 || len(d.Removed) > 0 {
-				hasChange = true
-				break
-			}
-		}
-		if !hasChange {
-			return false, "no mapped group diff"
-		}
+	if !rep.HasChanges {
+		return false, "no mapped group diff"
 	}
 
 	log.Printf("studio auto_safe: triggering guarded publish (%s)", rep.ConfigMode)

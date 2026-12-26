@@ -550,7 +550,7 @@ func (m *Manager) executeRun(ctx context.Context, run *QualityRun, pol Policy, c
 	m.mu.RLock()
 	cb := m.onRunCompleted
 	m.mu.RUnlock()
-	if cb != nil && run.Trigger == "schedule" {
+	if cb != nil {
 		runCopy := *run
 		go func() {
 			cbCtx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)

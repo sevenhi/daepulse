@@ -214,6 +214,9 @@ func (s *Server) handleQualityPutPolicy(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	s.quality.NotifyPolicyChanged()
+	if s.studio != nil {
+		s.studio.InvalidateCache()
+	}
 	s.store.RecordAudit("quality.policy.update", "policy", "ok", r.RemoteAddr, map[string]any{
 		"enabled":       pol.Enabled,
 		"schedule_mode": pol.ScheduleMode,

@@ -73,6 +73,7 @@ type CandidateReport struct {
 	AutoPauseReason   string                        `json:"auto_pause_reason,omitempty"`
 	LastAutoPublishAt string                        `json:"last_auto_publish_at,omitempty"`
 	CooldownHours     int                           `json:"cooldown_hours"`
+	HasChanges        bool                          `json:"has_changes"`
 	DeployReady       bool                          `json:"deploy_ready"`
 	DeployBlockMsg    string                        `json:"deploy_block_msg,omitempty"`
 	LintPassed        int                           `json:"lint_passed"`

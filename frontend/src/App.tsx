@@ -72,6 +72,7 @@ export function App() {
           <QualityPage
             adminUnlocked={admin.unlocked}
             onNavigateSubscriptions={() => setPage('subscriptions')}
+            onNavigateStudio={() => setPage('studio')}
           />
         )}
         {page === 'studio' && <StudioPage adminUnlocked={admin.unlocked} />}

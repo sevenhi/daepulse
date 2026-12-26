@@ -45,9 +45,11 @@ const GROUP_TABS = [
 export function QualityPage({
   adminUnlocked,
   onNavigateSubscriptions,
+  onNavigateStudio,
 }: {
   adminUnlocked: boolean;
   onNavigateSubscriptions?: () => void;
+  onNavigateStudio?: () => void;
 }) {
   const [status, setStatus] = useState<QualityStatus | null>(null);
   const [core, setCore] = useState<QualityCoreStatus | null>(null);
@@ -75,7 +77,7 @@ export function QualityPage({
   const [editDays, setEditDays] = useState<number[]>([6]);
   const [editTime, setEditTime] = useState('03:00');
   const [editIntervalH, setEditIntervalH] = useState(168);
-  const [editPublish, setEditPublish] = useState<'auto_safe' | 'assisted' | 'manual'>('auto_safe');
+  const [editPublish, setEditPublish] = useState<'auto_safe' | 'assisted' | 'manual'>('assisted');
   const [editDSCP, setEditDSCP] = useState(4);
   const [editBatch, setEditBatch] = useState(20);
   const [editDelta, setEditDelta] = useState(15);
@@ -126,7 +128,7 @@ export function QualityPage({
       setEditDays(p.schedule_weekdays?.length ? p.schedule_weekdays : [6]);
       setEditTime(p.schedule_time_hhmm || '03:00');
       setEditIntervalH(p.schedule_interval_h || 168);
-      setEditPublish(p.publish_mode || 'auto_safe');
+      setEditPublish(p.publish_mode || 'assisted');
       setEditDSCP(p.bypass_dscp);
       setEditBatch(p.batch_size);
       setEditDelta(p.min_score_delta);
@@ -806,9 +808,9 @@ export function QualityPage({
                 value={editPublish}
                 onChange={(e) => setEditPublish(e.target.value as 'auto_safe' | 'assisted' | 'manual')}
               >
-                <option value="auto_safe">全自动安全模式（推荐新手，Phase 3B 启用自动发布）</option>
-                <option value="assisted">仅生成建议，人工确认</option>
-                <option value="manual">完全手动</option>
+                <option value="manual">仅评测预览（不改动路由器配置）</option>
+                <option value="assisted">评测后手动确认更新（推荐）</option>
+                <option value="auto_safe">评测通过后自动更新（含自动备份与失败回滚）</option>
               </select>
             </div>
           </div>
@@ -905,10 +907,21 @@ export function QualityPage({
 
       {/* Recommendations banner */}
       {status?.recommendations && status.recommendations.length > 0 && (
-        <div className="card p-4 border-amber-500/40 bg-amber-500/5 space-y-2">
-          <div className="text-sm font-semibold flex items-center gap-2">
-            <Sparkles className="h-4 w-4 text-amber-500" />
-            <span>发现 {status.recommendations.length} 组可优化配置（Phase 3B 将支持全自动安全发布）</span>
+        <div className="card p-4 border-amber-500/40 bg-amber-500/5 space-y-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="text-sm font-semibold flex items-center gap-2">
+              <Sparkles className="h-4 w-4 text-amber-500" />
+              <span>发现 {status.recommendations.length} 个分组可优化</span>
+            </div>
+            {onNavigateStudio && (
+              <button
+                type="button"
+                onClick={onNavigateStudio}
+                className="rounded-xl bg-teal-700 hover:bg-teal-800 text-white px-3.5 py-1.5 text-xs font-semibold cursor-pointer"
+              >
+                查看差异并更新配置 →
+              </button>
+            )}
           </div>
           <div className="grid sm:grid-cols-2 gap-2 text-xs">
             {status.recommendations.map((rec) => (

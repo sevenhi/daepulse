@@ -60,7 +60,6 @@ esac
 	// Override stage via local deployer pointing to temp files
 	// Test publishWithManager directly by mocking stage via local write & verifier fail
 	cfg := config.StudioConfig{
-		DeployEnabled: true,
 		DeployMode:    "local",
 		ConfigPath:    cfgFile,
 		ManagerScript: mgrFile,
@@ -79,6 +78,51 @@ esac
 	after, _ := os.ReadFile(cfgFile)
 	if string(after) != prevCfg {
 		t.Fatalf("expected config restored to prevCfg, got %q", string(after))
+	}
+
+	// STALE baseline should block Rollback, while NOT blocking publishWithManager
+	staleMgrFile := filepath.Join(dir, "dae-manager-stale.sh")
+	staleScript := `#!/bin/sh
+echo "$1" >> "` + logFile + `"
+CFG="` + cfgFile + `"
+PREV="` + prevFile + `"
+case "$1" in
+  rollback-status)
+    echo "Rollback status: STALE (mock)"
+    echo "Live SHA: $(sha256sum "$CFG" | awk '{print $1}')"
+    echo "Prev SHA: $(sha256sum "$PREV" | awk '{print $1}')"
+    ;;
+  apply)
+    cp "$CFG" "$PREV"
+    echo "applied" > "$CFG"
+    echo "Reload requested; local API OK."
+    ;;
+  rollback)
+    cp "$PREV" "$CFG"
+    echo "Rolled back."
+    ;;
+esac
+`
+	_ = os.WriteFile(staleMgrFile, []byte(staleScript), 0o755)
+	dStale := NewDeployer(config.StudioConfig{
+		DeployMode:    "local",
+		ConfigPath:    cfgFile,
+		ManagerScript: staleMgrFile,
+	}, WithDataDir(dir), WithVerifier(failVerifier)).(*commandDeployer)
+	if _, err := dStale.Rollback(context.Background()); err == nil || !strings.Contains(err.Error(), "STALE") {
+		t.Fatalf("expected Rollback rejected on STALE, got err=%v", err)
+	}
+	// Verify publishWithManager proceeds past STALE baseline check (fails at stage_validate, not rollback_status)
+	pubStale, err := dStale.publishWithManager(context.Background(), DeployPayload{
+		ConfigMode: "existing_layered",
+		Trigger:    "manual",
+		FullConfig: newCfg,
+	}, PublishResult{Mode: "local"})
+	if err == nil {
+		// In case staging somehow succeeded in test env, ensure rollback_status wasn't failed
+	}
+	if len(pubStale.Steps) == 0 || pubStale.Steps[0].Name != "rollback_status" || pubStale.Steps[0].Status != "ok" {
+		t.Fatalf("expected publishWithManager to record ok rollback_status even on STALE, got steps=%+v err=%v", pubStale.Steps, err)
 	}
 
 	// Test local fresh_managed publish with failing verifier -> auto-rollback restores oldCfg
@@ -116,7 +160,7 @@ func TestAutoSafePauseAndResume(t *testing.T) {
 	pol.BlackoutWindows = []string{}
 	_ = qm.Store().SavePolicy(pol)
 
-	svc := NewService(config.StudioConfig{DeployEnabled: true, DeployMode: "ssh_manager"}, nil, qm, nil, dir)
+	svc := NewService(config.StudioConfig{DeployMode: "ssh_manager", SSHCommand: []string{"echo"}}, nil, qm, nil, dir)
 	if err := svc.State().Update(func(st *StudioState) {
 		st.AutoPaused = true
 		st.AutoPauseReason = "previous auto-rollback"

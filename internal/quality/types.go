@@ -55,7 +55,7 @@ func DefaultPolicy(cfg config.QualityConfig) Policy {
 		ScheduleTimeHHMM:    "03:00",
 		ScheduleIntervalH:   168,
 		BlackoutWindows:     []string{"19:30-23:30"},
-		PublishMode:         "auto_safe",
+		PublishMode:         "assisted",
 		ExcludedAICountries: []string{"HK", "CN", "RU", "MO"},
 		PinnedAINodes:       []string{"SELF_SG_GCP_01"},
 		MinScoreDelta:       15,
@@ -92,7 +92,7 @@ func (p *Policy) Normalize() {
 	switch p.PublishMode {
 	case "auto_safe", "assisted", "manual":
 	default:
-		p.PublishMode = "auto_safe"
+		p.PublishMode = "assisted"
 	}
 	if p.MinScoreDelta <= 0 {
 		p.MinScoreDelta = 15

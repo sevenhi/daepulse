@@ -481,6 +481,7 @@ export interface StudioCandidateReport {
   auto_pause_reason?: string;
   last_auto_publish_at?: string;
   cooldown_hours?: number;
+  has_changes?: boolean;
   deploy_ready: boolean;
   deploy_block_msg?: string;
   lint_passed: number;

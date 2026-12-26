@@ -97,15 +97,20 @@ func (d *commandDeployer) studioDir() string {
 	return ""
 }
 
+func (d *commandDeployer) hasTarget() bool {
+	return d.cfg.DeployMode == "local" || (d.cfg.DeployMode == "ssh_manager" && len(d.cfg.SSHCommand) > 0)
+}
+
 func (d *commandDeployer) Inspect(ctx context.Context) RollbackInfo {
+	hasTarget := d.hasTarget()
 	info := RollbackInfo{
 		Mode:          d.cfg.DeployMode,
 		State:         "READONLY",
-		DeployEnabled: d.cfg.DeployEnabled,
-		Detail:        "当前为只读预览模式（未开启自动发布）",
+		DeployEnabled: hasTarget,
+		Detail:        "未配置路由器写入目标（deploy_mode: readonly），仅支持只读预览",
 	}
 
-	if d.cfg.DeployMode == "readonly" || (!d.cfg.DeployEnabled && len(d.cfg.SSHCommand) == 0 && d.cfg.DeployMode != "local") {
+	if !hasTarget {
 		return info
 	}
 
@@ -299,8 +304,8 @@ func (d *commandDeployer) Publish(ctx context.Context, payload DeployPayload) (P
 		Trigger:    payload.Trigger,
 		At:         now,
 	}
-	if !d.cfg.DeployEnabled {
-		res.Message = "未开启生产发布开关（studio.deploy_enabled: false），已安全拦截"
+	if !d.hasTarget() {
+		res.Message = "未配置路由器写入目标（deploy_mode: readonly），仅支持只读预览"
 		return res, fmt.Errorf("%s", res.Message)
 	}
 	if strings.TrimSpace(payload.FullConfig) == "" {
@@ -417,15 +422,15 @@ func (d *commandDeployer) publishLocalManaged(ctx context.Context, payload Deplo
 }
 
 func (d *commandDeployer) publishWithManager(ctx context.Context, payload DeployPayload, res PublishResult) (PublishResult, error) {
-	// Step 1: Pre-check rollback-status == SYNCED
+	// Step 1: Record rollback baseline status (apply backs up live config regardless of prior state)
 	t0 := time.Now()
 	info := d.Inspect(ctx)
-	if info.State != "SYNCED" {
-		res.Steps = append(res.Steps, StepResult{Name: "rollback_status", Status: "fail", DurationMS: time.Since(t0).Milliseconds(), Detail: info.State})
-		res.Message = fmt.Sprintf("回滚基线状态为 %s（非 SYNCED），已拒绝发布", info.State)
-		return res, fmt.Errorf("%s", res.Message)
-	}
-	res.Steps = append(res.Steps, StepResult{Name: "rollback_status", Status: "ok", DurationMS: time.Since(t0).Milliseconds(), Detail: "SYNCED " + info.PrevSHA})
+	res.Steps = append(res.Steps, StepResult{
+		Name:       "rollback_status",
+		Status:     "ok",
+		DurationMS: time.Since(t0).Milliseconds(),
+		Detail:     "当前基线 " + info.State + "（写入前自动备份当前线上配置）",
+	})
 
 	// Step 2: Check expected SHA drift
 	if payload.ExpectedLiveSHA != "" {
@@ -500,8 +505,8 @@ func (d *commandDeployer) Rollback(ctx context.Context) (PublishResult, error) {
 		Trigger: "manual_rollback",
 		At:      time.Now().Format(time.RFC3339),
 	}
-	if !d.cfg.DeployEnabled {
-		res.Message = "未开启生产发布开关（studio.deploy_enabled: false），已安全拦截"
+	if !d.hasTarget() {
+		res.Message = "未配置路由器写入目标（deploy_mode: readonly），仅支持只读预览"
 		return res, fmt.Errorf("%s", res.Message)
 	}
 
