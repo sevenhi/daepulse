@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Activity, ChevronDown, ChevronUp, RefreshCw, Search, Zap } from 'lucide-react';
 import { apiFetch, latencyTone } from '../api/client';
 import { StatusBadge } from '../components/StatusBadge';
@@ -20,13 +20,15 @@ export function GroupsPage({
   const [query, setQuery] = useState('');
   const [toast, setToast] = useState<{ tone: 'good' | 'bad'; text: string } | null>(null);
   const [switching, setSwitching] = useState<string | null>(null);
+  const initializedRef = useRef(false);
 
   const loadGroups = async () => {
     setLoading(true);
     try {
       const res = await apiFetch<{ connected: boolean; groups: GroupSummary[] }>('/api/groups');
       setGroups(res.groups || []);
-      if (!expandedId && res.groups?.length) {
+      if (!initializedRef.current && res.groups?.length) {
+        initializedRef.current = true;
         setExpandedId(res.groups[0].id);
       }
     } finally {
@@ -48,7 +50,11 @@ export function GroupsPage({
   }, []);
 
   useEffect(() => {
-    if (expandedId) loadDetail(expandedId);
+    if (!expandedId) {
+      setDetail(null);
+      return;
+    }
+    loadDetail(expandedId);
   }, [expandedId]);
 
   const showToast = (tone: 'good' | 'bad', text: string) => {
@@ -140,9 +146,18 @@ export function GroupsPage({
           const active = expandedId === g.id;
           const tcpMs = g.selection.tcp_health?.moving_avg_ms ?? g.selection.tcp_health?.latency_ms;
           return (
-            <button
+            <div
               key={g.id}
+              role="button"
+              tabIndex={0}
+              aria-expanded={active}
               onClick={() => setExpandedId(active ? null : g.id)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault();
+                  setExpandedId(active ? null : g.id);
+                }
+              }}
               className={`card p-4 text-left transition cursor-pointer ${active ? 'ring-2 ring-[var(--accent)]/60' : 'hover:border-[var(--accent)]/50'}`}
             >
               <div className="flex items-center justify-between gap-2">
@@ -166,27 +181,26 @@ export function GroupsPage({
               <div className="mt-3 flex items-center justify-between">
                 <StatusBadge tone={latencyTone(tcpMs)}>{tcpMs != null ? `${tcpMs} ms` : '未测'}</StatusBadge>
                 {adminUnlocked && (
-                  <span
-                    role="button"
-                    tabIndex={0}
+                  <button
+                    type="button"
                     onClick={(e) => {
                       e.stopPropagation();
                       runProbe('group', g.id, g.name);
                     }}
-                    className="inline-flex items-center gap-1 rounded-lg px-2 py-0.5 text-[11px] pill-surface hover:border-[var(--accent)]"
+                    className="inline-flex items-center gap-1 rounded-lg px-2 py-0.5 text-[11px] pill-surface hover:border-[var(--accent)] cursor-pointer"
                   >
                     <Zap className="h-3 w-3" />
                     探活
-                  </span>
+                  </button>
                 )}
               </div>
-            </button>
+            </div>
           );
         })}
       </div>
 
       {/* Expanded Group Member List */}
-      {detail && (
+      {expandedId && detail && detail.id === expandedId && (
         <section className="card p-4 sm:p-5 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
