@@ -1,0 +1,26 @@
+# Local secrets & environment configuration
+config.yaml
+.env
+.env.*
+
+# Build artifacts & runtime data
+bin/
+data/
+*.log
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+
+# Embedded frontend dist (built by npm run build / CI)
+internal/web/dist/*
+!internal/web/dist/.gitkeep
+
+# Frontend
+frontend/node_modules/
+frontend/dist/
+frontend/*.local
+
+# OS / Editor
+.DS_Store
+.vscode/
+.idea/

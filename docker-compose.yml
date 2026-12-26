@@ -1,0 +1,26 @@
+services:
+  dae:
+    image: ghcr.io/daeuniverse/dae:latest
+    container_name: dae
+    privileged: true
+    network_mode: host
+    pid: host
+    restart: unless-stopped
+    volumes:
+      - /sys:/sys
+      - ./dae-config:/etc/dae
+    # Ensure /etc/dae/config.dae includes:
+    # api { enabled: true; listen: '127.0.0.1:9527' }
+
+  daepulse:
+    build: .
+    container_name: daepulse
+    network_mode: host
+    restart: unless-stopped
+    depends_on:
+      - dae
+    environment:
+      - DAEPULSE_DAE_API_URL=http://127.0.0.1:9527/api/v1
+      - DAEPULSE_DATA_DIR=/data
+    volumes:
+      - ./data:/data

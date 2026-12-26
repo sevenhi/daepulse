@@ -1,0 +1,13 @@
+[Unit]
+Description=DaePulse SSH keepalive tunnel to router DAE native API
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/ssh -N -L 127.0.0.1:19527:127.0.0.1:9527 -o BatchMode=yes -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o ConnectTimeout=8 root@ROUTER_HOST
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,16 @@
+[Unit]
+Description=DaePulse web control plane and monitoring dashboard
+After=network-online.target daepulse-tunnel.service
+Wants=daepulse-tunnel.service
+
+[Service]
+Type=simple
+WorkingDirectory=/path/to/daepulse
+Environment=DAEPULSE_CONFIG=/path/to/daepulse/config.yaml
+Environment=PYTHONPATH=/path/to/daepulse/backend
+ExecStart=/path/to/daepulse/.venv/bin/uvicorn daepulse.app:app --host 0.0.0.0 --port 8765
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=default.target

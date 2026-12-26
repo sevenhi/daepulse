@@ -1,0 +1,17 @@
+{
+  "name": "DaePulse",
+  "short_name": "DaePulse",
+  "description": "Real-time monitoring and safe runtime control dashboard for dae",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#f3f6f7",
+  "theme_color": "#0f766e",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

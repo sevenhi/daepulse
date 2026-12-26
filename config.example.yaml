@@ -1,0 +1,53 @@
+# DaePulse configuration example
+# Copy to config.yaml (chmod 600) and customize for your environment.
+# NEVER commit config.yaml to Git.
+
+server:
+  host: "0.0.0.0"
+  port: 8765
+  cors_origins: []
+
+dae:
+  # Point directly at DAE native API v1 or a local SSH port-forward tunnel
+  api_url: "http://127.0.0.1:19527/api/v1"
+  # Optional bearer token if DAE api.secret is configured
+  api_secret: ""
+  # Optional HTTP Host header override when forwarding through an SSH tunnel on a different local port
+  host_header: "127.0.0.1:9527"
+  timeout_seconds: 6.0
+  node_cache_ttl_seconds: 60
+
+auth:
+  # Required for Phase 2 runtime actions (node switch, close conn, flush DNS cache, probes, refresh).
+  # Read-only monitoring & read-only diagnostics work without a token.
+  # Generate with: python3 -c "import secrets; print(secrets.token_urlsafe(24))"
+  admin_token: "change-me-to-a-long-random-token"
+
+devices:
+  # Friendly labels mapped to LAN IPs (IPv4 or IPv6)
+  aliases:
+    "192.0.2.1": "Router"
+    "192.0.2.10": "Workstation"
+    "192.0.2.20": "NAS"
+    "192.0.2.30": "Home Assistant"
+  # Optional command that outputs dnsmasq dhcp.leases lines to auto-resolve hostnames
+  # Example: ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "root@192.0.2.1", "cat /tmp/dhcp.leases"]
+  dhcp_cmd: []
+  dhcp_cache_ttl_seconds: 60
+
+telemetry:
+  # Optional integration with offline home-network monitoring snapshots (check-*.json, edge.json, gcp.json, etc.)
+  enabled: false
+  reports_dir: ""
+  phase2_root: ""
+  # Optional command executed by Admin "Refresh Now" action
+  refresh_cmd: []
+
+infra:
+  # Optional command returning JSON {qnap, router, issues, markdown} for hardware health tab
+  enabled: false
+  summary_cmd: []
+  cache_ttl_seconds: 60
+
+storage:
+  sqlite_path: "data/daepulse.sqlite"
