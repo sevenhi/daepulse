@@ -66,7 +66,7 @@ export function App() {
       >
         {page === 'overview' && <OverviewPage overview={overview} tick={tick} onReload={loadOverview} />}
         {page === 'subscriptions' && <SubscriptionsPage adminUnlocked={admin.unlocked} />}
-        {page === 'groups' && <GroupsPage adminUnlocked={admin.unlocked} telemetry={telemetry} />}
+        {page === 'groups' && <GroupsPage adminUnlocked={admin.unlocked} />}
         {page === 'studio' && (
           <StudioPage
             adminUnlocked={admin.unlocked}

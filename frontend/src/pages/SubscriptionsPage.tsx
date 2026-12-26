@@ -416,7 +416,7 @@ export function SubscriptionsPage({ adminUnlocked }: { adminUnlocked: boolean })
             }`}
           >
             <Globe className="h-3.5 w-3.5" />
-            手动添加节点 URI（如自建 GCP）
+            手动添加节点 URI（如自建节点）
           </button>
         </div>
 
@@ -425,7 +425,7 @@ export function SubscriptionsPage({ adminUnlocked }: { adminUnlocked: boolean })
             <input
               value={name}
               onChange={(e) => setName(e.target.value)}
-              placeholder={srcType === 'subscription_url' ? '备注名称（如：主力机场）' : '备注名称（如：自建 GCP 新加坡）'}
+              placeholder={srcType === 'subscription_url' ? '备注名称（如：主力机场）' : '备注名称（如：自建新加坡节点）'}
               className="sm:col-span-2 rounded-xl border border-[var(--border)] bg-[var(--surface-muted)] px-3.5 py-2 text-sm outline-none focus:border-[var(--accent)]"
             />
             {srcType === 'subscription_url' ? (

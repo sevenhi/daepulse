@@ -2,14 +2,12 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { Activity, ChevronDown, ChevronUp, RefreshCw, Search, Zap } from 'lucide-react';
 import { apiFetch, latencyTone } from '../api/client';
 import { StatusBadge } from '../components/StatusBadge';
-import type { GroupDetail, GroupSummary, TelemetrySummary } from '../types/api';
+import type { GroupDetail, GroupSummary } from '../types/api';
 
 export function GroupsPage({
   adminUnlocked,
-  telemetry,
 }: {
   adminUnlocked: boolean;
-  telemetry: TelemetrySummary | null;
 }) {
   const [groups, setGroups] = useState<GroupSummary[]>([]);
   const [expandedId, setExpandedId] = useState<string | null>(null);
@@ -308,59 +306,6 @@ export function GroupsPage({
             </table>
           </div>
         </section>
-      )}
-
-      {/* Optional Edge & GCP Experiment Cards */}
-      {telemetry?.enabled && (
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-          <section className="card p-4 sm:p-5 overflow-x-auto">
-            <h3 className="font-semibold text-sm mb-3">Edge 独立体检</h3>
-            {telemetry.edge_nodes?.length ? (
-              <table className="w-full text-left text-xs min-w-[440px]">
-                <thead>
-                  <tr className="border-b border-[var(--border)] muted-text">
-                    <th className="py-2 pr-2 font-medium">节点</th>
-                    <th className="py-2 px-2 font-medium">运营商</th>
-                    <th className="py-2 px-2 font-medium">出口</th>
-                    <th className="py-2 px-2 font-medium">Gemini</th>
-                    <th className="py-2 pl-2 font-medium text-right">API</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {telemetry.edge_nodes.map((n) => (
-                    <tr key={n.name} className="border-b border-[var(--border)]/60 last:border-0">
-                      <td className="py-2 pr-2 font-semibold">{n.name}</td>
-                      <td className="py-2 px-2 muted-text">{n.operator}</td>
-                      <td className="py-2 px-2">{n.exit}</td>
-                      <td className="py-2 px-2">{n.gemini ?? '—'} ms</td>
-                      <td className="py-2 pl-2 text-right">{n.api ?? '—'} ms</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            ) : (
-              <p className="text-xs muted-text">暂无体检数据</p>
-            )}
-          </section>
-
-          <section className="card p-4 sm:p-5 space-y-2.5">
-            <h3 className="font-semibold text-sm">GCP 备用线路 · 隔离实验</h3>
-            <p className="text-xs muted-text">{telemetry.gcp_summary || '暂无实验摘要'}</p>
-            <div className="space-y-2">
-              {(telemetry.gcp_experiments || []).map((e) => (
-                <div key={e.name} className="rounded-xl pill-surface px-3 py-2 flex items-start justify-between gap-2 text-xs">
-                  <div>
-                    <div className="font-medium">{e.name}</div>
-                    <div className="muted-text mt-0.5">{e.detail}</div>
-                  </div>
-                  <StatusBadge tone={e.status === 'pass' || e.status === 'ok' ? 'good' : 'warn'}>
-                    {e.status === 'pass' || e.status === 'ok' ? '通过' : '复核'}
-                  </StatusBadge>
-                </div>
-              ))}
-            </div>
-          </section>
-        </div>
       )}
     </div>
   );

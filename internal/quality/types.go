@@ -20,7 +20,7 @@ type Policy struct {
 	BlackoutWindows     []string `json:"blackout_windows"`     // default ["19:30-23:30"]
 	PublishMode         string   `json:"publish_mode"`         // "auto_safe" | "manual"
 	ExcludedAICountries []string `json:"excluded_ai_countries"`// default ["HK","CN","RU","MO"]
-	PinnedAINodes       []string `json:"pinned_ai_nodes"`      // default ["SELF_SG_GCP_01"]
+	PinnedAINodes       []string `json:"pinned_ai_nodes"`      // default []
 	MinScoreDelta       float64  `json:"min_score_delta"`      // default 15
 	ReplaceAfterFails   int      `json:"replace_after_fails"`  // default 2
 	MaxRunsRetained     int      `json:"max_runs_retained"`    // default 30
@@ -57,7 +57,7 @@ func DefaultPolicy(cfg config.QualityConfig) Policy {
 		BlackoutWindows:     []string{"19:30-23:30"},
 		PublishMode:         "manual",
 		ExcludedAICountries: []string{"HK", "CN", "RU", "MO"},
-		PinnedAINodes:       []string{"SELF_SG_GCP_01"},
+		PinnedAINodes:       []string{},
 		MinScoreDelta:       15,
 		ReplaceAfterFails:   2,
 		MaxRunsRetained:     30,

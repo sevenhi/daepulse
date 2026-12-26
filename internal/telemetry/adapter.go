@@ -196,102 +196,6 @@ func (a *Adapter) loadSnapshots(rdir string, nodeResolver func(string) string) [
 	return snaps
 }
 
-func (a *Adapter) edgeNodes(rdir string) ([]map[string]any, any) {
-	ep := filepath.Join(rdir, "edge.json")
-	fi, err := os.Stat(ep)
-	if err != nil {
-		return []map[string]any{}, nil
-	}
-	edge := readJSON(ep)
-	out := []map[string]any{}
-	if list, ok := edge["nodes"].([]any); ok {
-		for _, item := range list {
-			n, ok := item.(map[string]any)
-			if !ok {
-				continue
-			}
-			row := cleanFields(n, "name", "country", "ms", "status", "operator")
-			exits := []string{}
-			if eg, ok := n["exit_groups"].([]any); ok {
-				for _, x := range eg {
-					exits = append(exits, fmt.Sprint(x))
-				}
-			}
-			row["exit"] = config.RedactText(strings.Join(exits, " / "), true, 120)
-			for _, k := range []string{"gemini", "chatgpt", "api"} {
-				vals := []float64{}
-				if sm, ok := n["samples"].([]any); ok {
-					for _, si := range sm {
-						if smap, ok := si.(map[string]any); ok {
-							if kv, ok := smap[k].(map[string]any); ok {
-								if ms, ok := config.ToFloat64(kv["ms"]); ok {
-									vals = append(vals, ms)
-								}
-							}
-						}
-					}
-				}
-				if len(vals) > 0 {
-					sort.Float64s(vals)
-					mid := len(vals) / 2
-					if len(vals)%2 == 1 {
-						row[k] = int64(vals[mid] + 0.5)
-					} else {
-						row[k] = int64((vals[mid-1]+vals[mid])/2 + 0.5)
-					}
-				} else {
-					row[k] = nil
-				}
-			}
-			out = append(out, row)
-		}
-	}
-	return out, fi.ModTime().UnixMilli()
-}
-
-func (a *Adapter) gcpExperiments(rdir string) (any, []map[string]any, any) {
-	gp := filepath.Join(rdir, "gcp.json")
-	rp := filepath.Join(rdir, "gcp-repair.json")
-	gcp := readJSON(gp)
-	repair := readJSON(rp)
-	exps := []map[string]any{}
-	if el, ok := gcp["experiments"].([]any); ok {
-		for _, item := range el {
-			if e, ok := item.(map[string]any); ok {
-				exps = append(exps, cleanFields(e, "name", "status", "detail"))
-			}
-		}
-	}
-	if el, ok := repair["experiments"].([]any); ok {
-		for _, item := range el {
-			if e, ok := item.(map[string]any); ok {
-				sum := int64(0)
-				if rounds, ok := e["rounds"].([]any); ok {
-					for _, r := range rounds {
-						sum += config.ToInt64(r, 0)
-					}
-				}
-				exps = append(exps, map[string]any{
-					"name":   "复测 · " + config.RedactString(fmt.Sprint(e["name"]), true, 120),
-					"status": config.RedactText(e["status"], true, 32),
-					"detail": fmt.Sprintf("匿名响应 %d/8，选路 %d/8，TCP4 探活成功 %d、失败 %d", sum, config.ToInt64(e["selected"], 0), config.ToInt64(e["health_ok"], 0), config.ToInt64(e["health_failed"], 0)),
-				})
-			}
-		}
-	}
-	var ts any
-	if fi, err := os.Stat(rp); err == nil {
-		ts = fi.ModTime().UnixMilli()
-	} else if fi, err := os.Stat(gp); err == nil {
-		ts = fi.ModTime().UnixMilli()
-	}
-	var summary any
-	if gcp != nil {
-		summary = config.RedactText(gcp["summary"], true, 320)
-	}
-	return summary, exps, ts
-}
-
 func (a *Adapter) backupNote(rdir string, now time.Time) string {
 	b := readJSON(filepath.Join(rdir, "backup.json"))
 	ct := fmt.Sprint(b["verified"])
@@ -314,8 +218,6 @@ func (a *Adapter) GetSummary(nodeResolver func(string) string) map[string]any {
 	}
 	now := time.Now().In(cstLoc)
 	checks := a.loadSnapshots(rdir, nodeResolver)
-	edgeNodes, edgeAt := a.edgeNodes(rdir)
-	gcpSummary, gcpExps, gcpAt := a.gcpExperiments(rdir)
 
 	lastFailed := false
 	if b, err := os.ReadFile(filepath.Join(rdir, ".last-attempt")); err == nil {
@@ -364,11 +266,6 @@ func (a *Adapter) GetSummary(nodeResolver func(string) string) map[string]any {
 		"peak":                peakNote,
 		"sg_peak":             sgPeak,
 		"ai_history":          aiHist,
-		"edge_at":             edgeAt,
-		"edge_nodes":          edgeNodes,
-		"gcp_at":              gcpAt,
-		"gcp_summary":         gcpSummary,
-		"gcp_experiments":     gcpExps,
 		"expected":            ExpectedTargets,
 	}
 }

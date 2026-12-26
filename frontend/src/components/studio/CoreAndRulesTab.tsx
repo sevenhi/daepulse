@@ -733,7 +733,7 @@ export function CoreAndRulesTab({
               <input
                 value={editPinnedAI}
                 onChange={(e) => setEditPinnedAI(e.target.value)}
-                placeholder="例如：SELF_SG_GCP_01"
+                placeholder="例如：My_SelfHost_01"
                 className="mt-1 w-full rounded-lg border border-[var(--border)] bg-[var(--surface-muted)] px-2.5 py-1.5 font-mono"
               />
             </div>

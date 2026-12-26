@@ -199,11 +199,6 @@ export interface TelemetrySummary {
     sample: { done: number | null; planned: number | null; continuous: boolean | null; latest: string | null; source: string | null };
   };
   ai_history?: { at: number; tcp: string; udp: string }[];
-  edge_at?: number | null;
-  edge_nodes?: { name: string; country: string; ms: number; status: string; operator: string; exit: string; gemini: number | null; chatgpt: number | null; api: number | null }[];
-  gcp_at?: number | null;
-  gcp_summary?: string | null;
-  gcp_experiments?: { name: string; status: string; detail: string }[];
   expected?: Record<string, number>;
 }
 
