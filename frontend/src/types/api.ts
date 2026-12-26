@@ -223,3 +223,274 @@ export interface AuditEntry {
   client_ip: string | null;
   detail: Record<string, unknown>;
 }
+
+export interface HostResources {
+  free_disk_mb: number;
+  avail_mem_mb: number;
+  disk_ok: boolean;
+  mem_ok: boolean;
+  arch: string;
+  os: string;
+  recommended: boolean;
+  message: string;
+}
+
+export interface DetectedCore {
+  type: string;
+  path: string;
+  version: string;
+  sha256: string;
+  matches_catalog: boolean;
+}
+
+export interface CoreCatalogEntry {
+  type: string;
+  version: string;
+  arch: string;
+  url: string;
+  archive_sha256?: string;
+  binary_sha256?: string;
+  status: 'supported' | 'coming_soon';
+  note?: string;
+}
+
+export interface MirrorPreset {
+  id: string;
+  label: string;
+  prefix: string;
+}
+
+export interface QualityCoreStatus {
+  installed: boolean;
+  core_type: string;
+  core_path?: string;
+  core_version?: string;
+  core_sha256?: string;
+  installing: boolean;
+  install_stage?: string;
+  install_percent: number;
+  install_error?: string;
+  resources: HostResources;
+  detected_local: DetectedCore[];
+  catalog: CoreCatalogEntry[];
+  mirrors: MirrorPreset[];
+}
+
+export interface NodeScore {
+  name: string;
+  provider?: string;
+  proto: string;
+  country_cf?: string;
+  country_ipinfo?: string;
+  asn?: string;
+  exit_hash?: string;
+  alive: boolean;
+  consec_fails: number;
+  uptime_ewma: number;
+  p50_ms: number;
+  p95_ms: number;
+  speed_mbps?: number;
+  ai_ready: boolean;
+  stream_ready: boolean;
+  tags?: string[];
+  group_scores: Record<string, number>;
+  in_live_groups?: string[];
+  last_checked_at: string;
+  error_kind?: string;
+}
+
+export interface QualityRun {
+  id: string;
+  trigger: string;
+  backend: string;
+  status: 'running' | 'succeeded' | 'failed' | 'canceled';
+  phase: string;
+  progress_pct: number;
+  started_at: string;
+  finished_at?: string;
+  total_nodes: number;
+  stage1_alive: number;
+  stage2_done: number;
+  error?: string;
+  summary?: Record<string, unknown>;
+}
+
+export interface GroupRecommendation {
+  group: string;
+  current: string[];
+  proposed: string[];
+  added: string[];
+  removed: string[];
+  reason: string;
+}
+
+export interface QualityStatus {
+  enabled: boolean;
+  mode: 'dae_native' | 'full';
+  core_ready: boolean;
+  core_type: string;
+  running: boolean;
+  current_run?: QualityRun;
+  last_run?: QualityRun;
+  next_run_at?: string;
+  schedule_mode: 'weekly' | 'interval' | 'manual';
+  schedule_weekdays: number[];
+  schedule_time_hhmm: string;
+  schedule_interval_h: number;
+  blackout_windows: string[];
+  in_blackout_now: boolean;
+  publish_mode: 'auto_safe' | 'assisted' | 'manual';
+  substore_configured: boolean;
+  subscription_count?: number;
+  total_scored: number;
+  alive_count: number;
+  ai_ready_count: number;
+  recommendations?: GroupRecommendation[];
+}
+
+export interface QualityPolicy {
+  enabled: boolean;
+  substore_configured: boolean;
+  subscription_count?: number;
+  core_type: string;
+  download_mirror: string;
+  bypass_dscp: number;
+  batch_size: number;
+  schedule_mode: 'weekly' | 'interval' | 'manual';
+  schedule_weekdays: number[];
+  schedule_time_hhmm: string;
+  schedule_interval_h: number;
+  blackout_windows: string[];
+  publish_mode: 'auto_safe' | 'assisted' | 'manual';
+  excluded_ai_countries: string[];
+  pinned_ai_nodes: string[];
+  min_score_delta: number;
+  replace_after_fails: number;
+  max_runs_retained: number;
+  enable_speed_test: boolean;
+}
+
+export interface SubscriptionPublicNode {
+  name: string;
+  proto: string;
+  region: string;
+  pinned?: boolean;
+}
+
+export interface SubscriptionSource {
+  id: string;
+  name: string;
+  type: 'subscription_url' | 'manual_nodes';
+  has_secret: boolean;
+  enabled: boolean;
+  pinned: boolean;
+  auto_update_hours: number;
+  format_detected?: string;
+  node_count: number;
+  region_counts?: Record<string, number>;
+  proto_counts?: Record<string, number>;
+  last_fetched_at?: string;
+  last_error?: string;
+  created_at: string;
+  updated_at: string;
+  nodes_preview?: SubscriptionPublicNode[];
+}
+
+export interface SubscriptionSummary {
+  config_mode: 'auto' | 'fresh_managed' | 'existing_layered';
+  total_sources: number;
+  enabled_sources: number;
+  total_nodes: number;
+  pinned_nodes: number;
+  region_counts: Record<string, number>;
+  proto_counts: Record<string, number>;
+  sources: SubscriptionSource[];
+}
+
+export interface SubscriptionPreview {
+  format_detected: string;
+  node_count: number;
+  region_counts: Record<string, number>;
+  proto_counts: Record<string, number>;
+  nodes_preview: SubscriptionPublicNode[];
+}
+
+export interface ConnectivityResult {
+  direct_ok: boolean;
+  direct_ms: number;
+  proxy_ok: boolean;
+  proxy_ms: number;
+  ai_ok: boolean;
+  ai_ms: number;
+  checked_at: string;
+  summary: string;
+}
+
+export interface StudioLintCheck {
+  id: string;
+  title: string;
+  status: 'pass' | 'warn' | 'fail';
+  required: boolean;
+  detail: string;
+}
+
+export interface StudioStepResult {
+  name: string;
+  status: 'ok' | 'fail' | 'skipped';
+  duration_ms: number;
+  detail?: string;
+}
+
+export interface StudioGroupDiff {
+  group: string;
+  kept?: string[];
+  added?: string[];
+  removed?: string[];
+  pinned?: string[];
+  skipped?: string[];
+  reason?: string;
+}
+
+export interface StudioPublishResult {
+  ok: boolean;
+  mode: string;
+  config_mode?: string;
+  trigger?: string;
+  rolled_back?: boolean;
+  new_live_sha?: string;
+  prev_sha?: string;
+  message: string;
+  steps?: StudioStepResult[];
+  at: string;
+}
+
+export interface StudioRollbackInfo {
+  mode: string;
+  state: 'SYNCED' | 'STALE' | 'UNVERIFIED' | 'FRESH_READY' | 'READONLY' | 'ERROR';
+  live_sha?: string;
+  prev_sha?: string;
+  deploy_enabled: boolean;
+  detail: string;
+}
+
+export interface StudioCandidateReport {
+  generated_at: string;
+  config_mode: 'fresh_managed' | 'existing_layered';
+  publish_mode?: 'auto_safe' | 'assisted' | 'manual';
+  auto_paused?: boolean;
+  auto_pause_reason?: string;
+  last_auto_publish_at?: string;
+  cooldown_hours?: number;
+  deploy_ready: boolean;
+  deploy_block_msg?: string;
+  lint_passed: number;
+  lint_total: number;
+  lint_checks: StudioLintCheck[];
+  rollback: StudioRollbackInfo;
+  recommendations: GroupRecommendation[];
+  group_diffs?: StudioGroupDiff[];
+  last_deploy?: StudioPublishResult;
+  starter_preview?: string;
+  node_count: number;
+  pinned_ai_nodes?: string[];
+}

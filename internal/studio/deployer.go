@@ -1,0 +1,633 @@
+package studio
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/sevenhi/daepulse/internal/config"
+	"github.com/sevenhi/daepulse/internal/dae"
+)
+
+// Deployer abstracts read-only status inspection, config reads, and guarded publish/rollback actions.
+type Deployer interface {
+	Inspect(ctx context.Context) RollbackInfo
+	ReadLiveConfig(ctx context.Context) (content string, sha string, err error)
+	VerifyConnectivity(ctx context.Context) ([]StepResult, bool)
+	Publish(ctx context.Context, payload DeployPayload) (PublishResult, error)
+	Rollback(ctx context.Context) (PublishResult, error)
+}
+
+// VerifierFunc allows injecting deterministic connectivity probes in tests.
+type VerifierFunc func(ctx context.Context) ([]StepResult, bool)
+
+// ReloaderFunc allows injecting deterministic reload/start behavior in tests.
+type ReloaderFunc func(ctx context.Context, daeBin string) error
+
+type commandDeployer struct {
+	mu       sync.Mutex
+	cfg      config.StudioConfig
+	dataDir  string
+	dae      *dae.Client
+	verifier VerifierFunc
+	reloader ReloaderFunc
+}
+
+func NewDeployer(cfg config.StudioConfig, opts ...func(*commandDeployer)) Deployer {
+	d := &commandDeployer{cfg: cfg}
+	for _, fn := range opts {
+		fn(d)
+	}
+	return d
+}
+
+func WithDataDir(dir string) func(*commandDeployer) {
+	return func(d *commandDeployer) { d.dataDir = dir }
+}
+
+func WithDAEClient(cli *dae.Client) func(*commandDeployer) {
+	return func(d *commandDeployer) { d.dae = cli }
+}
+
+func WithVerifier(fn VerifierFunc) func(*commandDeployer) {
+	return func(d *commandDeployer) { d.verifier = fn }
+}
+
+func WithReloader(fn ReloaderFunc) func(*commandDeployer) {
+	return func(d *commandDeployer) { d.reloader = fn }
+}
+
+func (d *commandDeployer) reloadDAE(ctx context.Context, daeBin string) error {
+	if d.reloader != nil {
+		return d.reloader(ctx, daeBin)
+	}
+	return reloadOrStartLocalDAE(ctx, daeBin)
+}
+
+func sha256Short(data []byte) string {
+	h := sha256.Sum256(data)
+	return hex.EncodeToString(h[:])
+}
+
+func short12(s string) string {
+	s = strings.TrimSpace(s)
+	if len(s) > 12 {
+		return s[:12]
+	}
+	return s
+}
+
+func shellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", "'\\''") + "'"
+}
+
+func (d *commandDeployer) studioDir() string {
+	if d.dataDir != "" {
+		return filepath.Join(d.dataDir, "studio")
+	}
+	return ""
+}
+
+func (d *commandDeployer) Inspect(ctx context.Context) RollbackInfo {
+	info := RollbackInfo{
+		Mode:          d.cfg.DeployMode,
+		State:         "READONLY",
+		DeployEnabled: d.cfg.DeployEnabled,
+		Detail:        "当前为只读预览模式（未开启自动发布）",
+	}
+
+	if d.cfg.DeployMode == "readonly" || (!d.cfg.DeployEnabled && len(d.cfg.SSHCommand) == 0 && d.cfg.DeployMode != "local") {
+		return info
+	}
+
+	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+
+	var out string
+	var err error
+	if d.cfg.DeployMode == "ssh_manager" && len(d.cfg.SSHCommand) > 0 {
+		args := append(append([]string{}, d.cfg.SSHCommand[1:]...), "sh "+shellQuote(d.cfg.ManagerScript)+" rollback-status")
+		var b []byte
+		b, err = exec.CommandContext(cctx, d.cfg.SSHCommand[0], args...).CombinedOutput()
+		out = strings.TrimSpace(string(b))
+	} else if d.cfg.DeployMode == "local" {
+		raw, rerr := os.ReadFile(d.cfg.ConfigPath)
+		if rerr == nil {
+			info.LiveSHA = short12(sha256Short(raw))
+		}
+		if _, serr := os.Stat(d.cfg.ManagerScript); serr == nil {
+			var b []byte
+			b, err = exec.CommandContext(cctx, "sh", d.cfg.ManagerScript, "rollback-status").CombinedOutput()
+			out = strings.TrimSpace(string(b))
+		} else {
+			// Fresh device / standalone local mode without dae-manager.sh
+			if os.IsNotExist(rerr) {
+				info.State = "FRESH_READY"
+				info.Detail = "未检测到现有 config.dae，可执行新设备基线配置初始化"
+				return info
+			}
+			prevPath := filepath.Join(d.studioDir(), "previous.dae")
+			if prevRaw, perr := os.ReadFile(prevPath); perr == nil {
+				info.PrevSHA = short12(sha256Short(prevRaw))
+				info.State = "SYNCED"
+				info.Detail = "本地托管模式：已存在上一版可回滚快照"
+				return info
+			}
+			info.State = "FRESH_READY"
+			info.Detail = "本地托管模式：首次写入前将自动备份当前配置"
+			return info
+		}
+	} else {
+		return info
+	}
+
+	if err != nil {
+		info.State = "ERROR"
+		info.Detail = "检查回滚基线失败: " + config.RedactString(err.Error(), true, 120)
+		return info
+	}
+	lines := strings.Split(out, "\n")
+	if len(lines) > 0 && strings.TrimSpace(lines[0]) != "" {
+		info.Detail = config.RedactString(strings.TrimSpace(lines[0]), true, 160)
+	}
+	for _, line := range lines {
+		t := strings.TrimSpace(line)
+		if strings.HasPrefix(t, "Live SHA:") {
+			info.LiveSHA = short12(strings.TrimPrefix(t, "Live SHA:"))
+		} else if strings.HasPrefix(t, "Prev SHA:") {
+			info.PrevSHA = short12(strings.TrimPrefix(t, "Prev SHA:"))
+		}
+	}
+	upper := strings.ToUpper(out)
+	switch {
+	case strings.Contains(upper, "SYNCED"):
+		info.State = "SYNCED"
+	case strings.Contains(upper, "STALE"):
+		info.State = "STALE"
+	default:
+		info.State = "UNVERIFIED"
+	}
+	return info
+}
+
+func (d *commandDeployer) ReadLiveConfig(ctx context.Context) (string, string, error) {
+	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+
+	var data []byte
+	var err error
+	if d.cfg.DeployMode == "ssh_manager" && len(d.cfg.SSHCommand) > 0 {
+		args := append(append([]string{}, d.cfg.SSHCommand[1:]...), "cat "+shellQuote(d.cfg.ConfigPath))
+		data, err = exec.CommandContext(cctx, d.cfg.SSHCommand[0], args...).Output()
+	} else if d.cfg.DeployMode == "local" {
+		data, err = os.ReadFile(d.cfg.ConfigPath)
+	} else {
+		return "", "", fmt.Errorf("readonly mode")
+	}
+	if err != nil {
+		return "", "", err
+	}
+	return string(data), sha256Short(data), nil
+}
+
+func (d *commandDeployer) VerifyConnectivity(ctx context.Context) ([]StepResult, bool) {
+	if d.verifier != nil {
+		return d.verifier(ctx)
+	}
+
+	type target struct {
+		name   string
+		url    string
+		method string
+		ok     func(int) bool
+	}
+	targets := []target{
+		{"domestic_direct", "https://www.baidu.com/", http.MethodHead, func(c int) bool { return c >= 200 && c < 400 }},
+		{"global_proxy", "https://www.gstatic.com/generate_204", http.MethodGet, func(c int) bool { return c == 204 || c == 200 }},
+		{"ai_gemini", "https://gemini.google.com/", http.MethodHead, func(c int) bool { return c == 200 || c == 301 || c == 302 }},
+		{"ai_cloudcode", "https://daily-cloudcode-pa.googleapis.com/", http.MethodHead, func(c int) bool { return c == 404 || c == 401 || c == 200 }},
+	}
+
+	results := make([]StepResult, len(targets))
+	var wg sync.WaitGroup
+	client := &http.Client{Timeout: 8 * time.Second}
+	for i, tg := range targets {
+		wg.Add(1)
+		go func(idx int, t target) {
+			defer wg.Done()
+			t0 := time.Now()
+			rctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+			defer cancel()
+			req, err := http.NewRequestWithContext(rctx, t.method, t.url, nil)
+			if err != nil {
+				results[idx] = StepResult{Name: t.name, Status: "fail", DurationMS: time.Since(t0).Milliseconds(), Detail: err.Error()}
+				return
+			}
+			resp, err := client.Do(req)
+			ms := time.Since(t0).Milliseconds()
+			if err != nil {
+				results[idx] = StepResult{Name: t.name, Status: "fail", DurationMS: ms, Detail: config.RedactString(err.Error(), true, 100)}
+				return
+			}
+			_ = resp.Body.Close()
+			if t.ok(resp.StatusCode) {
+				results[idx] = StepResult{Name: t.name, Status: "ok", DurationMS: ms, Detail: fmt.Sprintf("HTTP %d", resp.StatusCode)}
+			} else {
+				results[idx] = StepResult{Name: t.name, Status: "fail", DurationMS: ms, Detail: fmt.Sprintf("HTTP %d (异常状态码)", resp.StatusCode)}
+			}
+		}(i, tg)
+	}
+	wg.Wait()
+
+	allOK := true
+	for _, r := range results {
+		if r.Status != "ok" {
+			allOK = false
+			break
+		}
+	}
+
+	if d.dae != nil {
+		t0 := time.Now()
+		gctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		groups, err := d.dae.GetGroups(gctx)
+		cancel()
+		ms := time.Since(t0).Milliseconds()
+		if err != nil || len(groups) == 0 {
+			allOK = false
+			detail := "未检测到活跃分组"
+			if err != nil {
+				detail = config.RedactString(err.Error(), true, 100)
+			}
+			results = append(results, StepResult{Name: "dae_groups", Status: "fail", DurationMS: ms, Detail: detail})
+		} else {
+			empty := 0
+			for _, g := range groups {
+				if config.ToInt64(g["member_count"], 0) <= 0 {
+					empty++
+				}
+			}
+			if empty > 0 {
+				allOK = false
+				results = append(results, StepResult{Name: "dae_groups", Status: "fail", DurationMS: ms, Detail: fmt.Sprintf("%d 个分组无可用节点", empty)})
+			} else {
+				results = append(results, StepResult{Name: "dae_groups", Status: "ok", DurationMS: ms, Detail: fmt.Sprintf("%d 个分组在线", len(groups))})
+			}
+		}
+	}
+
+	return results, allOK
+}
+
+func (d *commandDeployer) Publish(ctx context.Context, payload DeployPayload) (PublishResult, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	now := time.Now().Format(time.RFC3339)
+	res := PublishResult{
+		Mode:       d.cfg.DeployMode,
+		ConfigMode: payload.ConfigMode,
+		Trigger:    payload.Trigger,
+		At:         now,
+	}
+	if !d.cfg.DeployEnabled {
+		res.Message = "未开启生产发布开关（studio.deploy_enabled: false），已安全拦截"
+		return res, fmt.Errorf("%s", res.Message)
+	}
+	if strings.TrimSpace(payload.FullConfig) == "" {
+		res.Message = "候选配置内容为空，已拒绝发布"
+		return res, fmt.Errorf("%s", res.Message)
+	}
+
+	if d.cfg.DeployMode == "local" && (payload.ConfigMode == "fresh_managed" || !fileExists(d.cfg.ManagerScript)) {
+		return d.publishLocalManaged(ctx, payload, res)
+	}
+	return d.publishWithManager(ctx, payload, res)
+}
+
+func (d *commandDeployer) publishLocalManaged(ctx context.Context, payload DeployPayload, res PublishResult) (PublishResult, error) {
+	target := d.cfg.ConfigPath
+	dir := filepath.Dir(target)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		res.Message = "创建配置目录失败: " + err.Error()
+		return res, err
+	}
+
+	// Step 1: Write temp file & dae validate
+	t0 := time.Now()
+	tmp, err := os.CreateTemp(dir, ".daepulse-next-*.dae")
+	if err != nil {
+		res.Message = "创建临时配置文件失败: " + err.Error()
+		return res, err
+	}
+	tmpPath := tmp.Name()
+	defer os.Remove(tmpPath)
+	_ = tmp.Chmod(0o600)
+	if _, err := tmp.WriteString(payload.FullConfig); err != nil {
+		_ = tmp.Close()
+		res.Message = "写入临时配置失败: " + err.Error()
+		return res, err
+	}
+	_ = tmp.Close()
+
+	daeBin := findDAEBinary()
+	if out, err := exec.CommandContext(ctx, daeBin, "validate", "-c", tmpPath).CombinedOutput(); err != nil {
+		detail := config.RedactString(strings.TrimSpace(string(out)), true, 160)
+		res.Steps = append(res.Steps, StepResult{Name: "dae_validate", Status: "fail", DurationMS: time.Since(t0).Milliseconds(), Detail: detail})
+		res.Message = "dae validate 校验未通过: " + detail
+		return res, fmt.Errorf("%s", res.Message)
+	}
+	res.Steps = append(res.Steps, StepResult{Name: "dae_validate", Status: "ok", DurationMS: time.Since(t0).Milliseconds(), Detail: "语法校验通过"})
+
+	// Step 2: Backup existing config if present
+	t0 = time.Now()
+	var backupBytes []byte
+	hadExisting := false
+	if existing, err := os.ReadFile(target); err == nil {
+		hadExisting = true
+		backupBytes = existing
+		if sd := d.studioDir(); sd != "" {
+			_ = os.MkdirAll(sd, 0o700)
+			_ = os.WriteFile(filepath.Join(sd, "previous.dae"), existing, 0o600)
+			res.PrevSHA = short12(sha256Short(existing))
+		}
+		res.Steps = append(res.Steps, StepResult{Name: "backup", Status: "ok", DurationMS: time.Since(t0).Milliseconds(), Detail: "已备份旧配置 " + res.PrevSHA})
+	} else {
+		res.Steps = append(res.Steps, StepResult{Name: "backup", Status: "skipped", DurationMS: 0, Detail: "首次初始化无旧配置"})
+	}
+
+	// Step 3: Atomic replace
+	t0 = time.Now()
+	if err := os.Rename(tmpPath, target); err != nil {
+		res.Steps = append(res.Steps, StepResult{Name: "write_config", Status: "fail", DurationMS: time.Since(t0).Milliseconds(), Detail: err.Error()})
+		res.Message = "原子写入 config.dae 失败: " + err.Error()
+		return res, err
+	}
+	res.NewLiveSHA = short12(sha256Short([]byte(payload.FullConfig)))
+	res.Steps = append(res.Steps, StepResult{Name: "write_config", Status: "ok", DurationMS: time.Since(t0).Milliseconds(), Detail: "已写入 " + res.NewLiveSHA})
+
+	// Step 4: Start or reload dae
+	t0 = time.Now()
+	if err := d.reloadDAE(ctx, daeBin); err != nil {
+		res.Steps = append(res.Steps, StepResult{Name: "reload_dae", Status: "fail", DurationMS: time.Since(t0).Milliseconds(), Detail: err.Error()})
+		if hadExisting {
+			_ = os.WriteFile(target, backupBytes, 0o600)
+			_ = d.reloadDAE(ctx, daeBin)
+			res.RolledBack = true
+		}
+		res.Message = "启动/重载 dae 失败: " + err.Error()
+		return res, err
+	}
+	res.Steps = append(res.Steps, StepResult{Name: "reload_dae", Status: "ok", DurationMS: time.Since(t0).Milliseconds(), Detail: "已完成热重载/启动"})
+
+	// Step 5: Connectivity verification
+	verifySteps, ok := d.VerifyConnectivity(ctx)
+	res.Steps = append(res.Steps, verifySteps...)
+	if !ok {
+		if hadExisting {
+			rbStart := time.Now()
+			_ = os.WriteFile(target, backupBytes, 0o600)
+			rbErr := d.reloadDAE(ctx, daeBin)
+			rbStatus := "ok"
+			rbDetail := "已恢复上一版并重载"
+			if rbErr != nil {
+				rbStatus = "fail"
+				rbDetail = rbErr.Error()
+			}
+			res.Steps = append(res.Steps, StepResult{Name: "auto_rollback", Status: rbStatus, DurationMS: time.Since(rbStart).Milliseconds(), Detail: rbDetail})
+			res.RolledBack = true
+			res.NewLiveSHA = res.PrevSHA
+		}
+		res.Message = "发布后连通性自检未通过，已执行自动回滚"
+		return res, fmt.Errorf("%s", res.Message)
+	}
+
+	res.OK = true
+	res.Message = "安全基线配置已写入并通过连通性自检"
+	return res, nil
+}
+
+func (d *commandDeployer) publishWithManager(ctx context.Context, payload DeployPayload, res PublishResult) (PublishResult, error) {
+	// Step 1: Pre-check rollback-status == SYNCED
+	t0 := time.Now()
+	info := d.Inspect(ctx)
+	if info.State != "SYNCED" {
+		res.Steps = append(res.Steps, StepResult{Name: "rollback_status", Status: "fail", DurationMS: time.Since(t0).Milliseconds(), Detail: info.State})
+		res.Message = fmt.Sprintf("回滚基线状态为 %s（非 SYNCED），已拒绝发布", info.State)
+		return res, fmt.Errorf("%s", res.Message)
+	}
+	res.Steps = append(res.Steps, StepResult{Name: "rollback_status", Status: "ok", DurationMS: time.Since(t0).Milliseconds(), Detail: "SYNCED " + info.PrevSHA})
+
+	// Step 2: Check expected SHA drift
+	if payload.ExpectedLiveSHA != "" {
+		_, curSHA, err := d.ReadLiveConfig(ctx)
+		if err != nil {
+			res.Message = "读取线上配置指纹失败: " + err.Error()
+			return res, err
+		}
+		if curSHA != payload.ExpectedLiveSHA {
+			res.Steps = append(res.Steps, StepResult{Name: "sha_guard", Status: "fail", Detail: "线上配置已被外部修改"})
+			res.Message = "检测到线上 config.dae 指纹已变化，请重新生成候选后再发布"
+			return res, fmt.Errorf("%s", res.Message)
+		}
+		res.Steps = append(res.Steps, StepResult{Name: "sha_guard", Status: "ok", Detail: "指纹一致 " + short12(curSHA)})
+	}
+
+	// Step 3: Stage candidate & validate via dae validate
+	t0 = time.Now()
+	stageErr := d.stageCandidate(ctx, payload.FullConfig)
+	if stageErr != nil {
+		res.Steps = append(res.Steps, StepResult{Name: "stage_validate", Status: "fail", DurationMS: time.Since(t0).Milliseconds(), Detail: config.RedactString(stageErr.Error(), true, 160)})
+		res.Message = "暂存与预校验失败: " + stageErr.Error()
+		return res, stageErr
+	}
+	res.Steps = append(res.Steps, StepResult{Name: "stage_validate", Status: "ok", DurationMS: time.Since(t0).Milliseconds(), Detail: "候选已暂存并通过 dae validate"})
+
+	// Step 4: Execute dae-manager.sh apply
+	t0 = time.Now()
+	applyOut, applyErr := d.runManager(ctx, "apply")
+	if applyErr != nil {
+		res.Steps = append(res.Steps, StepResult{Name: "manager_apply", Status: "fail", DurationMS: time.Since(t0).Milliseconds(), Detail: config.RedactString(applyOut, true, 160)})
+		res.Message = "dae-manager apply 失败（管理器已尝试恢复上一版）: " + config.RedactString(applyOut, true, 120)
+		return res, fmt.Errorf("%s", res.Message)
+	}
+	res.Steps = append(res.Steps, StepResult{Name: "manager_apply", Status: "ok", DurationMS: time.Since(t0).Milliseconds(), Detail: "备份、替换与热重载成功"})
+
+	// Step 5: Post-apply connectivity verification
+	verifySteps, ok := d.VerifyConnectivity(ctx)
+	res.Steps = append(res.Steps, verifySteps...)
+	if !ok {
+		rbStart := time.Now()
+		rbOut, rbErr := d.runManager(ctx, "rollback")
+		rbStatus := "ok"
+		rbDetail := "已通过 dae-manager 自动回滚"
+		if rbErr != nil {
+			rbStatus = "fail"
+			rbDetail = config.RedactString(rbOut, true, 140)
+		}
+		res.Steps = append(res.Steps, StepResult{Name: "auto_rollback", Status: rbStatus, DurationMS: time.Since(rbStart).Milliseconds(), Detail: rbDetail})
+		res.RolledBack = true
+		after := d.Inspect(ctx)
+		res.NewLiveSHA = after.LiveSHA
+		res.PrevSHA = after.PrevSHA
+		res.Message = "热重载后连通性验收未通过，已自动回滚至上一稳定版本"
+		return res, fmt.Errorf("%s", res.Message)
+	}
+
+	after := d.Inspect(ctx)
+	res.NewLiveSHA = after.LiveSHA
+	res.PrevSHA = after.PrevSHA
+	res.OK = true
+	res.Message = "已通过 dae-manager 受控发布并完成连通性验收"
+	return res, nil
+}
+
+func (d *commandDeployer) Rollback(ctx context.Context) (PublishResult, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	res := PublishResult{
+		Mode:    d.cfg.DeployMode,
+		Trigger: "manual_rollback",
+		At:      time.Now().Format(time.RFC3339),
+	}
+	if !d.cfg.DeployEnabled {
+		res.Message = "未开启生产发布开关（studio.deploy_enabled: false），已安全拦截"
+		return res, fmt.Errorf("%s", res.Message)
+	}
+
+	if d.cfg.DeployMode == "local" && !fileExists(d.cfg.ManagerScript) {
+		prevPath := filepath.Join(d.studioDir(), "previous.dae")
+		prevBytes, err := os.ReadFile(prevPath)
+		if err != nil {
+			res.Message = "未找到本地 previous.dae 回滚快照"
+			return res, err
+		}
+		daeBin := findDAEBinary()
+		if out, err := exec.CommandContext(ctx, daeBin, "validate", "-c", prevPath).CombinedOutput(); err != nil {
+			res.Message = "回滚快照校验失败: " + config.RedactString(string(out), true, 120)
+			return res, err
+		}
+		if err := os.WriteFile(d.cfg.ConfigPath, prevBytes, 0o600); err != nil {
+			res.Message = "恢复 config.dae 失败: " + err.Error()
+			return res, err
+		}
+		if err := d.reloadDAE(ctx, daeBin); err != nil {
+			res.Message = "回滚重载失败: " + err.Error()
+			return res, err
+		}
+		verifySteps, ok := d.VerifyConnectivity(ctx)
+		res.Steps = append(res.Steps, verifySteps...)
+		res.OK = ok
+		res.RolledBack = true
+		res.NewLiveSHA = short12(sha256Short(prevBytes))
+		res.Message = "已从本地快照回滚"
+		return res, nil
+	}
+
+	t0 := time.Now()
+	info := d.Inspect(ctx)
+	if info.State != "SYNCED" {
+		res.Steps = append(res.Steps, StepResult{Name: "rollback_status", Status: "fail", DurationMS: time.Since(t0).Milliseconds(), Detail: info.State})
+		res.Message = fmt.Sprintf("回滚基线状态为 %s（非 SYNCED），已拒绝默认回滚", info.State)
+		return res, fmt.Errorf("%s", res.Message)
+	}
+	t0 = time.Now()
+	out, err := d.runManager(ctx, "rollback")
+	if err != nil {
+		res.Steps = append(res.Steps, StepResult{Name: "manager_rollback", Status: "fail", DurationMS: time.Since(t0).Milliseconds(), Detail: config.RedactString(out, true, 160)})
+		res.Message = "回滚执行失败: " + config.RedactString(out, true, 140)
+		return res, fmt.Errorf("%s", res.Message)
+	}
+	res.Steps = append(res.Steps, StepResult{Name: "manager_rollback", Status: "ok", DurationMS: time.Since(t0).Milliseconds(), Detail: "已恢复上一版并热重载"})
+	verifySteps, _ := d.VerifyConnectivity(ctx)
+	res.Steps = append(res.Steps, verifySteps...)
+	after := d.Inspect(ctx)
+	res.NewLiveSHA = after.LiveSHA
+	res.PrevSHA = after.PrevSHA
+	res.OK = true
+	res.RolledBack = true
+	res.Message = "已安全回滚至上一已验证版本"
+	return res, nil
+}
+
+func (d *commandDeployer) stageCandidate(ctx context.Context, fullConfig string) error {
+	validateBin := shellQuote(findDAEBinary())
+	if d.cfg.DeployMode == "ssh_manager" {
+		validateBin = "dae"
+	}
+	stageCmd := fmt.Sprintf(
+		"umask 077 && rm -f /root/dae-next.dae /root/dae-stage.sha256 && cat > /root/dae-next.dae && sha256sum %s > /root/dae-stage.sha256 && %s validate -c /root/dae-next.dae >/dev/null",
+		shellQuote(d.cfg.ConfigPath),
+		validateBin,
+	)
+	var cmd *exec.Cmd
+	if d.cfg.DeployMode == "ssh_manager" && len(d.cfg.SSHCommand) > 0 {
+		args := append(append([]string{}, d.cfg.SSHCommand[1:]...), stageCmd)
+		cmd = exec.CommandContext(ctx, d.cfg.SSHCommand[0], args...)
+	} else {
+		cmd = exec.CommandContext(ctx, "sh", "-c", stageCmd)
+	}
+	cmd.Stdin = strings.NewReader(fullConfig)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		msg := strings.TrimSpace(stderr.String())
+		if msg == "" {
+			msg = err.Error()
+		}
+		return fmt.Errorf("%s", config.RedactString(msg, true, 160))
+	}
+	return nil
+}
+
+func (d *commandDeployer) runManager(ctx context.Context, subcmd string) (string, error) {
+	cctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	defer cancel()
+	var cmd *exec.Cmd
+	if d.cfg.DeployMode == "ssh_manager" && len(d.cfg.SSHCommand) > 0 {
+		args := append(append([]string{}, d.cfg.SSHCommand[1:]...), "sh "+shellQuote(d.cfg.ManagerScript)+" "+subcmd)
+		cmd = exec.CommandContext(cctx, d.cfg.SSHCommand[0], args...)
+	} else {
+		cmd = exec.CommandContext(cctx, "sh", d.cfg.ManagerScript, subcmd)
+	}
+	b, err := cmd.CombinedOutput()
+	return strings.TrimSpace(string(b)), err
+}
+
+func findDAEBinary() string {
+	if p, err := exec.LookPath("dae"); err == nil {
+		return p
+	}
+	return "/usr/bin/dae"
+}
+
+func fileExists(path string) bool {
+	if path == "" {
+		return false
+	}
+	_, err := os.Stat(path)
+	return err == nil
+}
+
+func reloadOrStartLocalDAE(ctx context.Context, daeBin string) error {
+	if fileExists("/etc/init.d/dae") {
+		if err := exec.CommandContext(ctx, "/etc/init.d/dae", "hot_reload").Run(); err == nil {
+			return nil
+		}
+		return exec.CommandContext(ctx, "/etc/init.d/dae", "restart").Run()
+	}
+	if _, err := exec.LookPath("systemctl"); err == nil {
+		return exec.CommandContext(ctx, "systemctl", "reload-or-restart", "dae").Run()
+	}
+	return exec.CommandContext(ctx, daeBin, "reload").Run()
+}

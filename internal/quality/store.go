@@ -1,0 +1,278 @@
+package quality
+
+import (
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"sort"
+	"sync"
+
+	"github.com/sevenhi/daepulse/internal/config"
+)
+
+// Store handles 0600 atomic JSON persistence under <dataDir>/quality/.
+type Store struct {
+	mu          sync.RWMutex
+	dir         string
+	runsDir     string
+	policyPath  string
+	scoresPath  string
+	indexPath   string
+	exitKeyPath string
+	exitKey     []byte
+	policy      Policy
+	scores      map[string]NodeScore
+	runIndex    []QualityRun
+}
+
+func OpenStore(dataDir string, defaults config.QualityConfig) (*Store, error) {
+	qDir := filepath.Join(dataDir, "quality")
+	runsDir := filepath.Join(qDir, "runs")
+	if err := os.MkdirAll(runsDir, 0o700); err != nil {
+		return nil, fmt.Errorf("create quality dirs: %w", err)
+	}
+	s := &Store{
+		dir:         qDir,
+		runsDir:     runsDir,
+		policyPath:  filepath.Join(qDir, "policy.json"),
+		scoresPath:  filepath.Join(qDir, "scores.json"),
+		indexPath:   filepath.Join(runsDir, "index.json"),
+		exitKeyPath: filepath.Join(qDir, "exit.key"),
+		policy:      DefaultPolicy(defaults),
+		scores:      map[string]NodeScore{},
+		runIndex:    []QualityRun{},
+	}
+	if err := s.loadExitKey(); err != nil {
+		return nil, err
+	}
+	s.loadPolicy()
+	s.loadScores()
+	s.loadRunIndex()
+	return s, nil
+}
+
+func (s *Store) Dir() string { return s.dir }
+
+func (s *Store) loadExitKey() error {
+	raw, err := os.ReadFile(s.exitKeyPath)
+	if err == nil && len(raw) == 32 {
+		s.exitKey = raw
+		return nil
+	}
+	key := make([]byte, 32)
+	if _, err := rand.Read(key); err != nil {
+		return err
+	}
+	if err := writeAtomic(s.exitKeyPath, key, 0o600); err != nil {
+		return err
+	}
+	s.exitKey = key
+	return nil
+}
+
+// HashExitIP computes a 16-hex HMAC-SHA256 digest of a parsed IP without exposing plaintext.
+func (s *Store) HashExitIP(ipStr string) string {
+	addr, err := netip.ParseAddr(ipStr)
+	if err != nil {
+		return ""
+	}
+	s.mu.RLock()
+	key := s.exitKey
+	s.mu.RUnlock()
+	mac := hmac.New(sha256.New, key)
+	mac.Write(addr.Unmap().AsSlice())
+	return hex.EncodeToString(mac.Sum(nil))[:16]
+}
+
+func writeAtomic(path string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, ".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	if err := tmp.Chmod(perm); err != nil {
+		tmp.Close()
+		os.Remove(tmpPath)
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		os.Remove(tmpPath)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		os.Remove(tmpPath)
+		return err
+	}
+	return os.Rename(tmpPath, path)
+}
+
+func writeJSONAtomic(path string, v any) error {
+	data, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return err
+	}
+	return writeAtomic(path, data, 0o600)
+}
+
+func (s *Store) loadPolicy() {
+	raw, err := os.ReadFile(s.policyPath)
+	if err != nil {
+		return
+	}
+	var p Policy
+	if json.Unmarshal(raw, &p) == nil {
+		p.Normalize()
+		s.policy = p
+	}
+}
+
+func (s *Store) Policy() Policy {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	cp := s.policy
+	cp.ScheduleWeekdays = append([]int(nil), s.policy.ScheduleWeekdays...)
+	cp.BlackoutWindows = append([]string(nil), s.policy.BlackoutWindows...)
+	cp.ExcludedAICountries = append([]string(nil), s.policy.ExcludedAICountries...)
+	cp.PinnedAINodes = append([]string(nil), s.policy.PinnedAINodes...)
+	return cp
+}
+
+func (s *Store) SavePolicy(p Policy) error {
+	p.Normalize()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := writeJSONAtomic(s.policyPath, p); err != nil {
+		return err
+	}
+	s.policy = p
+	return nil
+}
+
+func (s *Store) loadScores() {
+	raw, err := os.ReadFile(s.scoresPath)
+	if err != nil {
+		return
+	}
+	var list []NodeScore
+	if json.Unmarshal(raw, &list) == nil {
+		m := make(map[string]NodeScore, len(list))
+		for _, n := range list {
+			m[n.Name] = n
+		}
+		s.scores = m
+	}
+}
+
+func (s *Store) Scores() []NodeScore {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]NodeScore, 0, len(s.scores))
+	for _, n := range s.scores {
+		out = append(out, n)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Alive != out[j].Alive {
+			return out[i].Alive
+		}
+		return out[i].GroupScores["proxy"] > out[j].GroupScores["proxy"]
+	})
+	return out
+}
+
+func (s *Store) ScoresMap() map[string]NodeScore {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	cp := make(map[string]NodeScore, len(s.scores))
+	for k, v := range s.scores {
+		cp[k] = v
+	}
+	return cp
+}
+
+func (s *Store) SaveScores(m map[string]NodeScore) error {
+	list := make([]NodeScore, 0, len(m))
+	for _, n := range m {
+		list = append(list, n)
+	}
+	sort.Slice(list, func(i, j int) bool { return list[i].Name < list[j].Name })
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := writeJSONAtomic(s.scoresPath, list); err != nil {
+		return err
+	}
+	s.scores = m
+	return nil
+}
+
+func (s *Store) loadRunIndex() {
+	raw, err := os.ReadFile(s.indexPath)
+	if err != nil {
+		return
+	}
+	var idx []QualityRun
+	if json.Unmarshal(raw, &idx) == nil {
+		s.runIndex = idx
+	}
+}
+
+func (s *Store) RunIndex() []QualityRun {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	cp := make([]QualityRun, len(s.runIndex))
+	copy(cp, s.runIndex)
+	return cp
+}
+
+func (s *Store) GetRun(id string) (*QualityRun, error) {
+	if filepath.Base(id) != id || id == "" {
+		return nil, fmt.Errorf("invalid run id")
+	}
+	raw, err := os.ReadFile(filepath.Join(s.runsDir, id+".json"))
+	if err != nil {
+		return nil, err
+	}
+	var r QualityRun
+	if err := json.Unmarshal(raw, &r); err != nil {
+		return nil, err
+	}
+	return &r, nil
+}
+
+func (s *Store) SaveRun(run QualityRun, maxRetained int) error {
+	if maxRetained < 5 {
+		maxRetained = 30
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := writeJSONAtomic(filepath.Join(s.runsDir, run.ID+".json"), run); err != nil {
+		return err
+	}
+	summary := run
+	summary.Nodes = nil
+	updated := false
+	for i := range s.runIndex {
+		if s.runIndex[i].ID == run.ID {
+			s.runIndex[i] = summary
+			updated = true
+			break
+		}
+	}
+	if !updated {
+		s.runIndex = append([]QualityRun{summary}, s.runIndex...)
+	}
+	if len(s.runIndex) > maxRetained {
+		for _, old := range s.runIndex[maxRetained:] {
+			_ = os.Remove(filepath.Join(s.runsDir, old.ID+".json"))
+		}
+		s.runIndex = s.runIndex[:maxRetained]
+	}
+	return writeJSONAtomic(s.indexPath, s.runIndex)
+}

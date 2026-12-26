@@ -20,7 +20,10 @@ import (
 	"github.com/sevenhi/daepulse/internal/dae"
 	"github.com/sevenhi/daepulse/internal/devices"
 	"github.com/sevenhi/daepulse/internal/infra"
+	"github.com/sevenhi/daepulse/internal/quality"
 	"github.com/sevenhi/daepulse/internal/state"
+	"github.com/sevenhi/daepulse/internal/studio"
+	"github.com/sevenhi/daepulse/internal/subscriptions"
 	"github.com/sevenhi/daepulse/internal/telemetry"
 )
 
@@ -33,6 +36,9 @@ type Server struct {
 	devices   *devices.Resolver
 	telemetry *telemetry.Adapter
 	infra     *infra.Adapter
+	quality   *quality.Manager
+	subs      *subscriptions.Manager
+	studio    *studio.Service
 	distFS    fs.FS
 	mux       *http.ServeMux
 	setupMu   sync.Mutex
@@ -53,13 +59,55 @@ func New(cfg *config.Config, st *state.Store, distFS fs.FS) *Server {
 		secret = snap.DaeAPISecret
 	}
 
+	subsMgr, err := subscriptions.NewManager(cfg.ResolvedDataDir())
+	if err == nil {
+		subsMgr.Start()
+	}
+
+	daeCli := dae.NewClient(apiURL, hostHdr, secret, cfg.Dae.TimeoutSeconds, cfg.Dae.NodeCacheTTLSeconds)
+	qm, err := quality.NewManager(cfg.ResolvedDataDir(), cfg.Quality, daeCli)
+	if err == nil {
+		if subsMgr != nil {
+			qm.SetSubCountFunc(subsMgr.EnabledSourceCount)
+			qm.SetNodeProvider(func(ctx context.Context) ([]quality.FeedNode, error) {
+				pnodes, err := subsMgr.MergedNodes(ctx)
+				if err != nil {
+					return nil, err
+				}
+				out := make([]quality.FeedNode, 0, len(pnodes))
+				for _, pn := range pnodes {
+					out = append(out, quality.FeedNode{
+						Name:     pn.Name,
+						Provider: pn.Provider,
+						Proto:    pn.Proto,
+						Server:   pn.Server,
+						Port:     pn.Port,
+						Raw:      pn.ClashMap,
+					})
+				}
+				return out, nil
+			})
+		}
+		qm.Start()
+	}
+
+	studioSvc := studio.NewService(cfg.Studio, subsMgr, qm, daeCli, cfg.ResolvedDataDir())
+	if qm != nil {
+		qm.OnRunCompleted(func(ctx context.Context, run quality.QualityRun) {
+			studioSvc.MaybeAutoPublish(ctx, run)
+		})
+	}
+
 	s := &Server{
 		cfg:       cfg,
 		store:     st,
-		dae:       dae.NewClient(apiURL, hostHdr, secret, cfg.Dae.TimeoutSeconds, cfg.Dae.NodeCacheTTLSeconds),
+		dae:       daeCli,
 		devices:   devices.NewResolver(cfg.Devices.Aliases, snap.DeviceAliases, cfg.Devices.DHCPCmd, cfg.Devices.DHCPCacheTTLSeconds),
 		telemetry: telemetry.NewAdapter(cfg.Telemetry),
 		infra:     infra.NewAdapter(cfg.Infra),
+		quality:   qm,
+		subs:      subsMgr,
+		studio:    studioSvc,
 		distFS:    distFS,
 		mux:       http.NewServeMux(),
 	}
@@ -69,6 +117,16 @@ func New(cfg *config.Config, st *state.Store, distFS fs.FS) *Server {
 
 // DaeClient exposes the underlying client (useful for tests).
 func (s *Server) DaeClient() *dae.Client { return s.dae }
+
+// Close gracefully stops background quality scheduler, subscriptions loop, and active probe runs.
+func (s *Server) Close() {
+	if s.quality != nil {
+		s.quality.Stop()
+	}
+	if s.subs != nil {
+		s.subs.Stop()
+	}
+}
 
 func (s *Server) Handler() http.Handler { return s.mux }
 
@@ -125,6 +183,38 @@ func (s *Server) routes() {
 	m.HandleFunc("GET /api/telemetry/probes", s.handleTelemetryProbes)
 	m.HandleFunc("GET /api/infra/health", s.handleInfraHealth)
 	m.HandleFunc("POST /api/actions/refresh", s.requireAdmin(s.handleRefresh))
+
+	// Unified Subscriptions
+	m.HandleFunc("GET /api/subscriptions", s.handleSubscriptionsSummary)
+	m.HandleFunc("POST /api/subscriptions/preview", s.handleSubscriptionsPreview)
+	m.HandleFunc("POST /api/subscriptions", s.requireAdmin(s.handleSubscriptionsCreate))
+	m.HandleFunc("PUT /api/subscriptions/mode", s.requireAdmin(s.handleSubscriptionsSetMode))
+	m.HandleFunc("POST /api/subscriptions/connectivity", s.requireAdmin(s.handleSubscriptionsConnectivity))
+	m.HandleFunc("PUT /api/subscriptions/{id}", s.requireAdmin(s.handleSubscriptionsUpdate))
+	m.HandleFunc("DELETE /api/subscriptions/{id}", s.requireAdmin(s.handleSubscriptionsDelete))
+	m.HandleFunc("POST /api/subscriptions/{id}/refresh", s.requireAdmin(s.handleSubscriptionsRefresh))
+
+	// Quality Monitoring (Phase 3A)
+	m.HandleFunc("GET /api/quality/status", s.handleQualityStatus)
+	m.HandleFunc("GET /api/quality/core/status", s.handleQualityCoreStatus)
+	m.HandleFunc("POST /api/quality/core/install", s.requireAdmin(s.handleQualityCoreInstall))
+	m.HandleFunc("POST /api/quality/core/switch", s.requireAdmin(s.handleQualityCoreSwitch))
+	m.HandleFunc("POST /api/quality/disable", s.requireAdmin(s.handleQualityDisable))
+	m.HandleFunc("GET /api/quality/policy", s.requireAdmin(s.handleQualityGetPolicy))
+	m.HandleFunc("PUT /api/quality/policy", s.requireAdmin(s.handleQualityPutPolicy))
+	m.HandleFunc("GET /api/quality/scores", s.handleQualityScores)
+	m.HandleFunc("GET /api/quality/runs", s.handleQualityRuns)
+	m.HandleFunc("GET /api/quality/runs/{id}", s.handleQualityGetRun)
+	m.HandleFunc("POST /api/quality/runs", s.requireAdmin(s.handleQualityStartRun))
+	m.HandleFunc("POST /api/quality/runs/{id}/cancel", s.requireAdmin(s.handleQualityCancelRun))
+
+	// Studio Config Workbench (Step 2)
+	m.HandleFunc("GET /api/studio/candidate", s.handleStudioCandidate)
+	m.HandleFunc("POST /api/studio/candidate/rebuild", s.requireAdmin(s.handleStudioRebuild))
+	m.HandleFunc("POST /api/studio/publish", s.requireAdmin(s.handleStudioPublish))
+	m.HandleFunc("POST /api/studio/rollback", s.requireAdmin(s.handleStudioRollback))
+	m.HandleFunc("POST /api/studio/auto/resume", s.requireAdmin(s.handleStudioAutoResume))
+	m.HandleFunc("POST /api/studio/verify", s.requireAdmin(s.handleStudioVerify))
 
 	// Embedded SPA fallback
 	m.HandleFunc("/", s.handleSPA)
@@ -253,15 +343,37 @@ func (s *Server) handleSetupComplete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		AuthMode   string `json:"auth_mode"`
-		Password   string `json:"password"`
-		APIURL     string `json:"api_url"`
-		HostHeader string `json:"host_header"`
-		APISecret  string `json:"api_secret"`
+		AuthMode            string                       `json:"auth_mode"`
+		Password            string                       `json:"password"`
+		APIURL              string                       `json:"api_url"`
+		HostHeader          string                       `json:"host_header"`
+		APISecret           string                       `json:"api_secret"`
+		ConfigMode          string                       `json:"config_mode"`
+		InitialSubscription *subscriptions.CreateRequest `json:"initial_subscription"`
 	}
 	if err := decodeJSON(r, &body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"detail": "Invalid JSON"})
 		return
+	}
+	if s.subs != nil && body.InitialSubscription != nil &&
+		(strings.TrimSpace(body.InitialSubscription.URL) != "" || strings.TrimSpace(body.InitialSubscription.RawURIs) != "") {
+		ctx, cancel := context.WithTimeout(r.Context(), 35*time.Second)
+		pub, err := s.subs.Create(ctx, *body.InitialSubscription)
+		cancel()
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"detail": "初始订阅添加失败: " + err.Error()})
+			return
+		}
+		s.store.RecordAudit("subscriptions.create", pub.ID, "ok", auth.ClientIP(r), map[string]any{
+			"name":       pub.Name,
+			"type":       pub.Type,
+			"format":     pub.FormatDetected,
+			"node_count": pub.NodeCount,
+			"origin":     "setup_wizard",
+		})
+	}
+	if s.subs != nil && strings.TrimSpace(body.ConfigMode) != "" {
+		_ = s.subs.SetConfigMode(strings.TrimSpace(body.ConfigMode))
 	}
 	mode := body.AuthMode
 	if mode != "lan_open" {

@@ -9,7 +9,10 @@ import { GroupsPage } from './pages/GroupsPage';
 import { InfraAuditPage } from './pages/InfraAuditPage';
 import { LivePage } from './pages/LivePage';
 import { OverviewPage } from './pages/OverviewPage';
+import { QualityPage } from './pages/QualityPage';
 import { SettingsPage } from './pages/SettingsPage';
+import { StudioPage } from './pages/StudioPage';
+import { SubscriptionsPage } from './pages/SubscriptionsPage';
 import { TelemetryPage } from './pages/TelemetryPage';
 import type { OverviewResponse, TelemetrySummary } from './types/api';
 
@@ -63,7 +66,15 @@ export function App() {
         admin={admin}
       >
         {page === 'overview' && <OverviewPage overview={overview} tick={tick} onReload={loadOverview} />}
+        {page === 'subscriptions' && <SubscriptionsPage adminUnlocked={admin.unlocked} />}
         {page === 'groups' && <GroupsPage adminUnlocked={admin.unlocked} telemetry={telemetry} />}
+        {page === 'quality' && (
+          <QualityPage
+            adminUnlocked={admin.unlocked}
+            onNavigateSubscriptions={() => setPage('subscriptions')}
+          />
+        )}
+        {page === 'studio' && <StudioPage adminUnlocked={admin.unlocked} />}
         {page === 'live' && <LivePage adminUnlocked={admin.unlocked} />}
         {page === 'telemetry' && <TelemetryPage adminUnlocked={admin.unlocked} summary={telemetry} onReload={loadTelemetry} />}
         {page === 'infra' && <InfraAuditPage />}

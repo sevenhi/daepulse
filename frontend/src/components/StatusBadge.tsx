@@ -1,6 +1,6 @@
 import type { ReactNode } from 'react';
 
-type Tone = 'good' | 'warn' | 'bad' | 'neutral' | 'accent';
+type Tone = 'good' | 'warn' | 'bad' | 'neutral' | 'accent' | 'info';
 
 const TONES: Record<Tone, string> = {
   good: 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300 border-emerald-500/20',
@@ -8,6 +8,7 @@ const TONES: Record<Tone, string> = {
   bad: 'bg-rose-500/12 text-rose-700 dark:text-rose-300 border-rose-500/25',
   neutral: 'bg-slate-500/10 text-slate-700 dark:text-slate-300 border-slate-500/20',
   accent: 'bg-teal-500/12 text-teal-800 dark:text-teal-300 border-teal-500/25',
+  info: 'bg-sky-500/12 text-sky-700 dark:text-sky-300 border-sky-500/25',
 };
 
 export function StatusBadge({ tone = 'neutral', children, className = '' }: { tone?: Tone; children: ReactNode; className?: string }) {

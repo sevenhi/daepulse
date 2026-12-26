@@ -2,6 +2,7 @@ import { useState, type ReactNode } from 'react';
 import {
   Activity,
   BarChart3,
+  Gauge,
   KeyRound,
   Layers,
   Lock,
@@ -10,8 +11,10 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   Radio,
+  Rss,
   Server,
   Settings,
+  SlidersHorizontal,
   Sun,
   Unlock,
   X,
@@ -19,11 +22,14 @@ import {
 import type { ThemeMode } from '../hooks/useTheme';
 import { StatusBadge } from './StatusBadge';
 
-export type PageId = 'overview' | 'groups' | 'live' | 'telemetry' | 'infra' | 'settings';
+export type PageId = 'overview' | 'subscriptions' | 'groups' | 'quality' | 'studio' | 'live' | 'telemetry' | 'infra' | 'settings';
 
 const NAV_ITEMS: { id: PageId; label: string; short: string; icon: typeof Activity }[] = [
   { id: 'overview', label: '总览', short: '总览', icon: Activity },
+  { id: 'subscriptions', label: '订阅管理', short: '订阅', icon: Rss },
   { id: 'groups', label: '分组节点', short: '节点', icon: Layers },
+  { id: 'quality', label: '节点评测', short: '评测', icon: Gauge },
+  { id: 'studio', label: '配置管理', short: '配置', icon: SlidersHorizontal },
   { id: 'live', label: '实时诊断', short: '诊断', icon: Radio },
   { id: 'telemetry', label: '趋势巡检', short: '巡检', icon: BarChart3 },
   { id: 'infra', label: '设备审计', short: '设备', icon: Server },
@@ -281,14 +287,14 @@ export function Layout({
       </main>
 
       {/* Mobile Bottom Navigation */}
-      <nav className="lg:hidden fixed bottom-0 inset-x-0 z-20 grid grid-cols-6 border-t border-[var(--border)] bg-[var(--surface)]/95 backdrop-blur pb-[env(safe-area-inset-bottom)]">
+      <nav className="lg:hidden fixed bottom-0 inset-x-0 z-20 flex items-stretch border-t border-[var(--border)] bg-[var(--surface)]/95 backdrop-blur pb-[env(safe-area-inset-bottom)] overflow-x-auto">
         {NAV_ITEMS.map(({ id, short, icon: Icon }) => {
           const active = page === id;
           return (
             <button
               key={id}
               onClick={() => onNavigate(id)}
-              className={`flex flex-col items-center gap-1 py-2 text-[10px] font-medium cursor-pointer ${
+              className={`flex-1 min-w-[46px] flex flex-col items-center gap-1 py-2 text-[10px] font-medium cursor-pointer ${
                 active ? 'text-[var(--accent)]' : 'muted-text'
               }`}
             >

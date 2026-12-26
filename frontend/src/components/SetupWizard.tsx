@@ -1,7 +1,8 @@
 import { useEffect, useState } from 'react';
-import { Activity, CheckCircle2, Lock, RefreshCw, Unlock } from 'lucide-react';
+import { Activity, CheckCircle2, Lock, RefreshCw, ShieldCheck, Unlock } from 'lucide-react';
 import { apiFetch } from '../api/client';
 import { StatusBadge } from './StatusBadge';
+import type { SubscriptionPreview } from '../types/api';
 
 export interface DetectCandidate {
   api_url: string;
@@ -21,8 +22,30 @@ export function SetupWizard({ onComplete }: { onComplete: () => Promise<void> })
   const [authMode, setAuthMode] = useState<'password' | 'lan_open'>('password');
   const [password, setPassword] = useState('');
   const [confirmPw, setConfirmPw] = useState('');
+  const [configMode, setConfigMode] = useState<'existing_layered' | 'fresh_managed'>('fresh_managed');
+  const [subExpanded, setSubExpanded] = useState(false);
+  const [subType, setSubType] = useState<'subscription_url' | 'manual_nodes'>('subscription_url');
+  const [subName, setSubName] = useState('');
+  const [subURL, setSubURL] = useState('');
+  const [subRawURIs, setSubRawURIs] = useState('');
+  const [subPreview, setSubPreview] = useState<SubscriptionPreview | null>(null);
+  const [subPreviewing, setSubPreviewing] = useState(false);
   const [error, setError] = useState('');
   const [submitting, setSubmitting] = useState(false);
+
+  const selectedCandidate = candidates.find(
+    (c) => c.api_url === apiUrl && (c.host_header || '') === hostHeader,
+  );
+  const hasExistingGroups = (selectedCandidate?.group_count ?? 0) > 0;
+
+  useEffect(() => {
+    if (hasExistingGroups) {
+      setConfigMode('existing_layered');
+      setSubExpanded(false);
+    } else {
+      setConfigMode('fresh_managed');
+    }
+  }, [hasExistingGroups]);
 
   const runDetect = async () => {
     setDetecting(true);
@@ -45,6 +68,30 @@ export function SetupWizard({ onComplete }: { onComplete: () => Promise<void> })
     runDetect();
   }, []);
 
+  const handlePreviewSub = async () => {
+    setError('');
+    setSubPreview(null);
+    const val = subType === 'subscription_url' ? subURL.trim() : subRawURIs.trim();
+    if (!val) {
+      setError(subType === 'subscription_url' ? '请先粘贴订阅链接' : '请先粘贴至少一条节点 URI');
+      return;
+    }
+    setSubPreviewing(true);
+    try {
+      const res = await apiFetch<SubscriptionPreview>('/api/subscriptions/preview', {
+        method: 'POST',
+        body: JSON.stringify(
+          subType === 'subscription_url' ? { type: subType, url: val } : { type: subType, raw_uris: val },
+        ),
+      });
+      setSubPreview(res);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '订阅解析失败');
+    } finally {
+      setSubPreviewing(false);
+    }
+  };
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
@@ -60,14 +107,25 @@ export function SetupWizard({ onComplete }: { onComplete: () => Promise<void> })
     }
     setSubmitting(true);
     try {
+      const payload: Record<string, unknown> = {
+        auth_mode: authMode,
+        password: authMode === 'password' ? password : '',
+        api_url: apiUrl.trim(),
+        host_header: hostHeader.trim(),
+        config_mode: configMode,
+      };
+      const hasSubInput = subType === 'subscription_url' ? subURL.trim() !== '' : subRawURIs.trim() !== '';
+      if (hasSubInput) {
+        payload.initial_subscription = {
+          name: subName.trim() || (subType === 'subscription_url' ? '初始订阅' : '手动节点'),
+          type: subType,
+          url: subType === 'subscription_url' ? subURL.trim() : '',
+          raw_uris: subType === 'manual_nodes' ? subRawURIs.trim() : '',
+        };
+      }
       await apiFetch('/api/setup/complete', {
         method: 'POST',
-        body: JSON.stringify({
-          auth_mode: authMode,
-          password: authMode === 'password' ? password : '',
-          api_url: apiUrl.trim(),
-          host_header: hostHeader.trim(),
-        }),
+        body: JSON.stringify(payload),
       });
       await onComplete();
     } catch (err) {
@@ -203,6 +261,102 @@ export function SetupWizard({ onComplete }: { onComplete: () => Promise<void> })
                   placeholder="再次输入确认"
                   className="rounded-xl border border-[var(--border)] bg-[var(--surface-muted)] px-3 py-2 text-sm outline-none focus:border-[var(--accent)]"
                 />
+              </div>
+            )}
+          </div>
+
+          {/* Step 3: Subscription & config protection mode */}
+          <div className="space-y-2.5">
+            <div className="flex items-center justify-between">
+              <div className="text-sm font-semibold">3. 订阅与配置模式（可选）</div>
+              <StatusBadge tone={configMode === 'existing_layered' ? 'good' : 'info'}>
+                {configMode === 'existing_layered' ? '保护现有配置' : '新设备托管'}
+              </StatusBadge>
+            </div>
+
+            {hasExistingGroups ? (
+              <div className="rounded-xl border border-emerald-500/35 bg-emerald-500/10 p-3 text-xs text-emerald-700 dark:text-emerald-300 flex items-start gap-2">
+                <ShieldCheck className="h-4 w-4 shrink-0 mt-0.5" />
+                <div>
+                  已检测到现有 DAE 活跃分组（{selectedCandidate?.group_count} 组），默认开启「保护现有配置」模式，绝不覆盖你原有的路由/DNS 规则。
+                  <button
+                    type="button"
+                    onClick={() => setSubExpanded((v) => !v)}
+                    className="ml-2 underline font-medium cursor-pointer"
+                  >
+                    {subExpanded ? '收起可选订阅' : '现在顺便添加订阅'}
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div className="rounded-xl border border-teal-500/30 bg-teal-500/8 p-3 text-xs text-teal-800 dark:text-teal-200">
+                暂未检测到现有分组，默认采用「新设备托管」模式。你可以现在粘贴订阅链接或单节点 URI，也可以先跳过稍后在「订阅管理」中添加。
+              </div>
+            )}
+
+            {(!hasExistingGroups || subExpanded) && (
+              <div className="rounded-xl border border-[var(--border)] bg-[var(--surface-muted)] p-3.5 space-y-2.5">
+                <div className="flex gap-2">
+                  <button
+                    type="button"
+                    onClick={() => { setSubType('subscription_url'); setSubPreview(null); }}
+                    className={`rounded-lg px-2.5 py-1 text-xs border cursor-pointer ${
+                      subType === 'subscription_url'
+                        ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]'
+                        : 'border-[var(--border)] muted-text'
+                    }`}
+                  >
+                    订阅链接
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => { setSubType('manual_nodes'); setSubPreview(null); }}
+                    className={`rounded-lg px-2.5 py-1 text-xs border cursor-pointer ${
+                      subType === 'manual_nodes'
+                        ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]'
+                        : 'border-[var(--border)] muted-text'
+                    }`}
+                  >
+                    单节点 URI
+                  </button>
+                </div>
+                <input
+                  value={subName}
+                  onChange={(e) => setSubName(e.target.value)}
+                  placeholder="备注名称（可选，如：主力订阅）"
+                  className="w-full rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-xs outline-none focus:border-[var(--accent)]"
+                />
+                {subType === 'subscription_url' ? (
+                  <input
+                    value={subURL}
+                    onChange={(e) => setSubURL(e.target.value)}
+                    placeholder="粘贴机场 / Sub-Store 订阅链接（可留空跳过）"
+                    className="w-full rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-xs outline-none focus:border-[var(--accent)]"
+                  />
+                ) : (
+                  <textarea
+                    rows={2}
+                    value={subRawURIs}
+                    onChange={(e) => setSubRawURIs(e.target.value)}
+                    placeholder="每行一条 ss:// / vless:// / trojan:// / vmess:// / hysteria2:// / anytls://"
+                    className="w-full rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-[11px] font-mono outline-none focus:border-[var(--accent)]"
+                  />
+                )}
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <button
+                    type="button"
+                    onClick={handlePreviewSub}
+                    disabled={subPreviewing}
+                    className="rounded-lg px-3 py-1 text-xs pill-surface hover:border-[var(--accent)] cursor-pointer disabled:opacity-50"
+                  >
+                    {subPreviewing ? '解析中…' : '测试解析'}
+                  </button>
+                  {subPreview && (
+                    <span className="text-[11px] text-emerald-700 dark:text-emerald-300 font-medium">
+                      解析成功：{subPreview.node_count} 个节点（{subPreview.format_detected}）
+                    </span>
+                  )}
+                </div>
               </div>
             )}
           </div>

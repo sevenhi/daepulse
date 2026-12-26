@@ -142,6 +142,26 @@ type InfraConfig struct {
 	CacheTTLSeconds int      `yaml:"cache_ttl_seconds"`
 }
 
+type QualityConfig struct {
+	Enabled        bool   `yaml:"enabled"`
+	SubStoreURL    string `yaml:"substore_url"`
+	CoreType       string `yaml:"core_type"`
+	CorePath       string `yaml:"core_path"`
+	CoreSHA256     string `yaml:"core_sha256"`
+	DownloadMirror string `yaml:"download_mirror"`
+	DownloadProxy  string `yaml:"download_proxy"`
+	BypassDSCP     int    `yaml:"bypass_dscp"`
+	BatchSize      int    `yaml:"batch_size"`
+}
+
+type StudioConfig struct {
+	DeployEnabled bool     `yaml:"deploy_enabled"`
+	DeployMode    string   `yaml:"deploy_mode"` // "readonly" | "local" | "ssh_manager"
+	ConfigPath    string   `yaml:"config_path"`
+	SSHCommand    []string `yaml:"ssh_cmd"`
+	ManagerScript string   `yaml:"manager_script"`
+}
+
 type StorageConfig struct {
 	DataDir    string `yaml:"data_dir"`
 	SQLitePath string `yaml:"sqlite_path"`
@@ -154,6 +174,8 @@ type Config struct {
 	Devices   DevicesConfig   `yaml:"devices"`
 	Telemetry TelemetryConfig `yaml:"telemetry"`
 	Infra     InfraConfig     `yaml:"infra"`
+	Quality   QualityConfig   `yaml:"quality"`
+	Studio    StudioConfig    `yaml:"studio"`
 	Storage   StorageConfig   `yaml:"storage"`
 	BaseDir   string          `yaml:"-"`
 }
@@ -172,6 +194,18 @@ func Default() *Config {
 			DHCPCacheTTLSeconds: 60,
 		},
 		Infra:   InfraConfig{CacheTTLSeconds: 60},
+		Quality: QualityConfig{
+			Enabled:    false,
+			CoreType:   "mihomo",
+			BypassDSCP: 4,
+			BatchSize:  20,
+		},
+		Studio: StudioConfig{
+			DeployEnabled: false,
+			DeployMode:    "readonly",
+			ConfigPath:    "/etc/dae/config.dae",
+			ManagerScript: "/root/dae-manager.sh",
+		},
 		Storage: StorageConfig{DataDir: "data"},
 		BaseDir: cwd,
 	}
@@ -274,6 +308,24 @@ func Load(path string, addrOverride, dataDirOverride string) (*Config, error) {
 	}
 	if cfg.Infra.CacheTTLSeconds < 15 {
 		cfg.Infra.CacheTTLSeconds = 60
+	}
+	if cfg.Quality.CoreType == "" {
+		cfg.Quality.CoreType = "mihomo"
+	}
+	if cfg.Quality.BypassDSCP < 0 || cfg.Quality.BypassDSCP > 63 {
+		cfg.Quality.BypassDSCP = 4
+	}
+	if cfg.Quality.BatchSize < 1 || cfg.Quality.BatchSize > 100 {
+		cfg.Quality.BatchSize = 20
+	}
+	if cfg.Studio.DeployMode == "" {
+		cfg.Studio.DeployMode = "readonly"
+	}
+	if cfg.Studio.ConfigPath == "" {
+		cfg.Studio.ConfigPath = "/etc/dae/config.dae"
+	}
+	if cfg.Studio.ManagerScript == "" {
+		cfg.Studio.ManagerScript = "/root/dae-manager.sh"
 	}
 	return cfg, nil
 }

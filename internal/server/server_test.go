@@ -46,8 +46,10 @@ func TestSetupLoginSettingsAndSelectionFlow(t *testing.T) {
 	defer mock.Close()
 
 	cfg := config.Default()
+	dir := t.TempDir()
+	cfg.Storage.DataDir = dir
 	cfg.Dae.APIURL = mock.URL + "/api/v1"
-	st, err := state.Open(t.TempDir())
+	st, err := state.Open(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
