@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -40,6 +41,9 @@ type Server struct {
 	distFS    fs.FS
 	mux       *http.ServeMux
 	setupMu   sync.Mutex
+	tickMu    sync.Mutex
+	tickAt    time.Time
+	tickFrame []byte
 }
 
 func New(cfg *config.Config, st *state.Store, distFS fs.FS) *Server {
@@ -140,6 +144,7 @@ func (s *Server) routes() {
 
 	// Auth & Setup Wizard & Settings
 	m.HandleFunc("GET /api/auth/status", s.handleAuthStatus)
+	m.HandleFunc("POST /api/auth/token", s.handleTokenLogin)
 	m.HandleFunc("POST /api/auth/login", s.handleLogin)
 	m.HandleFunc("POST /api/auth/logout", s.handleLogout)
 	m.HandleFunc("POST /api/auth/verify", s.requireAdmin(s.handleVerify))
@@ -147,48 +152,50 @@ func (s *Server) routes() {
 	m.HandleFunc("POST /api/setup/complete", s.handleSetupComplete)
 	m.HandleFunc("GET /api/settings", s.requireAdmin(s.handleGetSettings))
 	m.HandleFunc("PUT /api/settings", s.requireAdmin(s.handleUpdateSettings))
-	m.HandleFunc("GET /api/audit", s.handleAudit)
+	m.HandleFunc("GET /api/audit", s.requireAdmin(s.handleAudit))
 
 	// Overview & SSE & History
-	m.HandleFunc("GET /api/overview", s.handleOverview)
-	m.HandleFunc("GET /api/capabilities", s.handleCapabilities)
-	m.HandleFunc("GET /api/traffic/history", s.handleTrafficHistory)
-	m.HandleFunc("GET /api/memory/history", s.handleMemoryHistory)
-	m.HandleFunc("GET /api/stream", s.handleStream)
+	m.HandleFunc("GET /api/overview", s.requireRead(s.handleOverview))
+	m.HandleFunc("GET /api/capabilities", s.requireRead(s.handleCapabilities))
+	m.HandleFunc("GET /api/traffic/history", s.requireRead(s.handleTrafficHistory))
+	m.HandleFunc("GET /api/memory/history", s.requireRead(s.handleMemoryHistory))
+	m.HandleFunc("GET /api/stream", s.requireRead(s.handleStream))
 
 	// Groups & Nodes & Probes
-	m.HandleFunc("GET /api/groups", s.handleListGroups)
-	m.HandleFunc("GET /api/groups/{id}", s.handleGetGroup)
+	m.HandleFunc("GET /api/groups", s.requireRead(s.handleListGroups))
+	m.HandleFunc("GET /api/groups/{id}", s.requireRead(s.handleGetGroup))
 	m.HandleFunc("PUT /api/groups/{id}/selection", s.requireAdmin(s.handleSetSelection))
-	m.HandleFunc("GET /api/nodes", s.handleListNodes)
+	m.HandleFunc("GET /api/nodes", s.requireRead(s.handleListNodes))
 	m.HandleFunc("POST /api/probes", s.requireAdmin(s.handleCreateProbe))
-	m.HandleFunc("GET /api/operations/{id}", s.handleGetOperation)
+	m.HandleFunc("GET /api/operations/{id}", s.requireRead(s.handleGetOperation))
 
 	// Traffic & Flows & Logs
-	m.HandleFunc("GET /api/connections", s.handleListConnections)
+	m.HandleFunc("GET /api/connections", s.requireRead(s.handleListConnections))
 	m.HandleFunc("DELETE /api/connections/{id}", s.requireAdmin(s.handleCloseConnection))
 	m.HandleFunc("POST /api/connections/close-bulk", s.requireAdmin(s.handleCloseConnectionsBulk))
-	m.HandleFunc("GET /api/flows", s.handleListFlows)
-	m.HandleFunc("GET /api/logs/stream", s.handleLogsStream)
+	m.HandleFunc("GET /api/flows", s.requireRead(s.handleListFlows))
+	m.HandleFunc("GET /api/logs/stream", s.requireRead(s.handleLogsStream))
 
 	// DNS
-	m.HandleFunc("GET /api/dns/log", s.handleDNSLog)
-	m.HandleFunc("GET /api/dns/cache", s.handleDNSCache)
+	m.HandleFunc("GET /api/dns/log", s.requireRead(s.handleDNSLog))
+	m.HandleFunc("GET /api/dns/cache", s.requireRead(s.handleDNSCache))
 	m.HandleFunc("POST /api/dns/cache/flush", s.requireAdmin(s.handleFlushDNSCache))
-	m.HandleFunc("GET /api/dns/rules", s.handleDNSRules)
-	m.HandleFunc("POST /api/dns/query", s.handleDNSQuery)
+	m.HandleFunc("GET /api/dns/rules", s.requireRead(s.handleDNSRules))
+	m.HandleFunc("POST /api/dns/query", s.requireAdmin(s.handleDNSQuery))
 
 	// Routing
-	m.HandleFunc("GET /api/rules", s.handleRules)
-	m.HandleFunc("POST /api/routing/trace", s.handleRoutingTrace)
+	m.HandleFunc("GET /api/rules/catalog", s.requireRead(s.handleRouteCatalog))
+	m.HandleFunc("POST /api/rules/preview", s.requireRead(s.handleRoutePreview))
+	m.HandleFunc("GET /api/rules", s.requireRead(s.handleRules))
+	m.HandleFunc("POST /api/routing/trace", s.requireAdmin(s.handleRoutingTrace))
 
 	// Telemetry
-	m.HandleFunc("GET /api/telemetry/summary", s.handleTelemetrySummary)
-	m.HandleFunc("GET /api/telemetry/probes", s.handleTelemetryProbes)
+	m.HandleFunc("GET /api/telemetry/summary", s.requireRead(s.handleTelemetrySummary))
+	m.HandleFunc("GET /api/telemetry/probes", s.requireRead(s.handleTelemetryProbes))
 	m.HandleFunc("POST /api/actions/refresh", s.requireAdmin(s.handleRefresh))
 
 	// Unified Subscriptions
-	m.HandleFunc("GET /api/subscriptions", s.handleSubscriptionsSummary)
+	m.HandleFunc("GET /api/subscriptions", s.requireRead(s.handleSubscriptionsSummary))
 	m.HandleFunc("POST /api/subscriptions/preview", s.handleSubscriptionsPreview)
 	m.HandleFunc("POST /api/subscriptions", s.requireAdmin(s.handleSubscriptionsCreate))
 	m.HandleFunc("PUT /api/subscriptions/mode", s.requireAdmin(s.handleSubscriptionsSetMode))
@@ -198,35 +205,74 @@ func (s *Server) routes() {
 	m.HandleFunc("POST /api/subscriptions/{id}/refresh", s.requireAdmin(s.handleSubscriptionsRefresh))
 
 	// Quality Monitoring (Phase 3A)
-	m.HandleFunc("GET /api/quality/status", s.handleQualityStatus)
-	m.HandleFunc("GET /api/quality/core/status", s.handleQualityCoreStatus)
+	m.HandleFunc("GET /api/quality/status", s.requireRead(s.handleQualityStatus))
+	m.HandleFunc("GET /api/quality/core/status", s.requireRead(s.handleQualityCoreStatus))
 	m.HandleFunc("POST /api/quality/core/install", s.requireAdmin(s.handleQualityCoreInstall))
 	m.HandleFunc("POST /api/quality/core/switch", s.requireAdmin(s.handleQualityCoreSwitch))
 	m.HandleFunc("POST /api/quality/disable", s.requireAdmin(s.handleQualityDisable))
 	m.HandleFunc("GET /api/quality/policy", s.requireAdmin(s.handleQualityGetPolicy))
 	m.HandleFunc("PUT /api/quality/policy", s.requireAdmin(s.handleQualityPutPolicy))
-	m.HandleFunc("GET /api/quality/scores", s.handleQualityScores)
-	m.HandleFunc("GET /api/quality/runs", s.handleQualityRuns)
-	m.HandleFunc("GET /api/quality/runs/{id}", s.handleQualityGetRun)
+	m.HandleFunc("GET /api/quality/scores", s.requireRead(s.handleQualityScores))
+	m.HandleFunc("GET /api/quality/runs", s.requireRead(s.handleQualityRuns))
+	m.HandleFunc("GET /api/quality/runs/{id}", s.requireRead(s.handleQualityGetRun))
 	m.HandleFunc("POST /api/quality/runs", s.requireAdmin(s.handleQualityStartRun))
 	m.HandleFunc("POST /api/quality/runs/{id}/cancel", s.requireAdmin(s.handleQualityCancelRun))
 
 	// Studio Config Workbench (Step 2)
-	m.HandleFunc("GET /api/studio/candidate", s.handleStudioCandidate)
+	m.HandleFunc("GET /api/studio/candidate", s.requireRead(s.handleStudioCandidate))
 	m.HandleFunc("POST /api/studio/candidate/rebuild", s.requireAdmin(s.handleStudioRebuild))
+	m.HandleFunc("GET /api/studio/routing/status", s.requireAdmin(s.handleRoutingChange))
+	for _, action := range []string{"preview", "publish", "rollback"} {
+		m.HandleFunc("POST /api/studio/routing/"+action, s.requireAdmin(s.handleRoutingChange))
+	}
 	m.HandleFunc("POST /api/studio/publish", s.requireAdmin(s.handleStudioPublish))
 	m.HandleFunc("POST /api/studio/rollback", s.requireAdmin(s.handleStudioRollback))
 	m.HandleFunc("POST /api/studio/auto/resume", s.requireAdmin(s.handleStudioAutoResume))
 	m.HandleFunc("POST /api/studio/verify", s.requireAdmin(s.handleStudioVerify))
-	m.HandleFunc("GET /api/studio/rules", s.handleStudioGetRules)
+	m.HandleFunc("GET /api/studio/rules", s.requireRead(s.handleStudioGetRules))
 	m.HandleFunc("PUT /api/studio/rules", s.requireAdmin(s.handleStudioPutRules))
 	m.HandleFunc("PUT /api/studio/groups", s.requireAdmin(s.handleStudioPutGroups))
-	m.HandleFunc("GET /api/studio/geodata", s.handleStudioGeoDataStatus)
+	m.HandleFunc("GET /api/studio/geodata", s.requireRead(s.handleStudioGeoDataStatus))
 	m.HandleFunc("PUT /api/studio/geodata/config", s.requireAdmin(s.handleStudioGeoDataConfig))
 	m.HandleFunc("POST /api/studio/geodata/update", s.requireAdmin(s.handleStudioGeoDataUpdate))
 
 	// Embedded SPA fallback
 	m.HandleFunc("/", s.handleSPA)
+}
+
+func (s *Server) canRead(r *http.Request, st state.AppState) bool {
+	if auth.IsAuthorized(r, st, s.cfg.Auth.AdminToken) || auth.VerifyBearerHeader(s.cfg.Auth.ViewerToken, r.Header.Get("Authorization")) {
+		return true
+	}
+	c, err := r.Cookie(auth.CookieName)
+	return err == nil && auth.VerifySessionValue(auth.TokenSessionKey(st.SessionSecret, "viewer", s.cfg.Auth.ViewerToken), c.Value, time.Now())
+}
+
+func (s *Server) requireRead(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !s.canRead(r, s.store.Snapshot()) {
+			writeJSON(w, 401, map[string]string{"detail": "请登录后查看监控数据"})
+			return
+		}
+		next(w, r)
+	}
+}
+
+func (s *Server) handleTokenLogin(w http.ResponseWriter, r *http.Request) {
+	header := r.Header.Get("Authorization")
+	st := s.store.Snapshot()
+	var key string
+	switch {
+	case auth.VerifyBearerHeader(s.cfg.Auth.AdminToken, header):
+		key = auth.TokenSessionKey(st.SessionSecret, "admin", s.cfg.Auth.AdminToken)
+	case auth.VerifyBearerHeader(s.cfg.Auth.ViewerToken, header):
+		key = auth.TokenSessionKey(st.SessionSecret, "viewer", s.cfg.Auth.ViewerToken)
+	default:
+		writeJSON(w, 401, map[string]string{"detail": "访问令牌无效"})
+		return
+	}
+	auth.SetSessionCookie(w, key, r.TLS != nil)
+	writeJSON(w, 200, map[string]bool{"ok": true})
 }
 
 func (s *Server) requireAdmin(next http.HandlerFunc) http.HandlerFunc {
@@ -288,12 +334,14 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 func (s *Server) handleAuthStatus(w http.ResponseWriter, r *http.Request) {
 	st := s.store.Snapshot()
 	writeJSON(w, http.StatusOK, map[string]any{
-		"setup_completed":        st.SetupCompleted,
-		"auth_mode":              st.AuthMode,
-		"is_lan_open":            st.SetupCompleted && st.AuthMode == "lan_open",
-		"authenticated":          auth.IsAuthorized(r, st, s.cfg.Auth.AdminToken),
-		"password_configured":    st.PasswordHash != "",
-		"admin_token_configured": auth.IsTokenConfigured(s.cfg.Auth.AdminToken),
+		"setup_completed":         st.SetupCompleted,
+		"auth_mode":               st.AuthMode,
+		"is_lan_open":             st.SetupCompleted && st.AuthMode == "lan_open",
+		"authenticated":           auth.IsAuthorized(r, st, s.cfg.Auth.AdminToken),
+		"password_configured":     st.PasswordHash != "",
+		"can_read":                s.canRead(r, st),
+		"viewer_token_configured": auth.IsTokenConfigured(s.cfg.Auth.ViewerToken),
+		"admin_token_configured":  auth.IsTokenConfigured(s.cfg.Auth.AdminToken),
 	})
 }
 
@@ -487,6 +535,7 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if newHash != "" {
+			cur.SessionSecret = rand.Text()
 			cur.PasswordSalt = newSalt
 			cur.PasswordHash = newHash
 		}
@@ -535,6 +584,9 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 			sec = st.DaeAPISecret
 		}
 		s.dae.UpdateEndpoint(apiURL, hostHdr, sec)
+		s.tickMu.Lock()
+		s.tickFrame = nil
+		s.tickMu.Unlock()
 	}
 	if body.DeviceAliases != nil {
 		s.devices.SetUIAliases(st.DeviceAliases)
@@ -574,6 +626,7 @@ func (s *Server) enrichGroupsBasic(groups []map[string]any) []map[string]any {
 			"selection": map[string]any{
 				"tcp_member_id":   nilIfEmpty(tcpID),
 				"tcp_member_name": s.dae.ResolveMemberName(tcpID),
+				"tcp_health":      s.dae.CachedTCPHealth(tcpID),
 				"udp_member_id":   nilIfEmpty(udpID),
 				"udp_member_name": s.dae.ResolveMemberName(udpID),
 			},
@@ -699,11 +752,11 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 		daeVer = eng["version"]
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"connected":         true,
-		"dae_version":       daeVer,
-		"api":               ver["api"],
-		"runtime":           dae.NormalizeRuntime(rtRaw),
-		"memory":            mem,
+		"connected":   true,
+		"dae_version": daeVer,
+		"api":         ver["api"],
+		"runtime":     dae.NormalizeRuntime(rtRaw),
+		"memory":      mem,
 		"direct_stats": map[string]any{
 			"enabled":    dirRaw["enabled"] == true,
 			"attached":   dirRaw["attached"] == true,
@@ -821,6 +874,40 @@ func (s *Server) handleMemoryHistory(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// One immutable frame per sampling interval, with no background work when idle.
+func (s *Server) sharedTick() []byte {
+	requested := time.Now()
+	s.tickMu.Lock()
+	defer s.tickMu.Unlock()
+	if s.tickFrame == nil || requested.Sub(s.tickAt) >= 2*time.Second {
+		s.tickAt = time.Now()
+		s.tickFrame = s.collectTick()
+	}
+	return s.tickFrame
+}
+
+func (s *Server) collectTick() []byte {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	rtRaw, err := s.dae.GetRuntime(ctx)
+	if err != nil {
+		b, _ := json.Marshal(map[string]any{"connected": false, "error": err.Error()})
+		return []byte(fmt.Sprintf("event: offline\ndata: %s\n\n", b))
+	}
+	groupsRaw, _ := s.dae.GetGroups(ctx)
+	obRaw, _ := s.dae.GetOutbounds(ctx)
+	memRaw, _ := s.dae.GetMemoryHistory(ctx, 180, 2)
+	payload := map[string]any{
+		"connected": true,
+		"runtime":   dae.NormalizeRuntime(rtRaw),
+		"groups":    s.enrichGroupsBasic(groupsRaw),
+		"outbounds": normalizeOutbounds(obRaw),
+		"memory":    latestMemory(memRaw),
+	}
+	b, _ := json.Marshal(payload)
+	return []byte(fmt.Sprintf("event: tick\ndata: %s\n\n", b))
+}
+
 func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 	flusher, ok := w.(http.Flusher)
 	if !ok {
@@ -831,32 +918,20 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("X-Accel-Buffering", "no")
 
-	sendTick := func() {
-		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
-		defer cancel()
-		rtRaw, err := s.dae.GetRuntime(ctx)
+	sendTick := func() bool {
+		if !s.canRead(r, s.store.Snapshot()) {
+			return false
+		}
+		_, err := w.Write(s.sharedTick())
 		if err != nil {
-			b, _ := json.Marshal(map[string]any{"connected": false, "error": err.Error()})
-			fmt.Fprintf(w, "event: offline\ndata: %s\n\n", b)
-			flusher.Flush()
-			return
+			return false
 		}
-		groupsRaw, _ := s.dae.GetGroups(ctx)
-		obRaw, _ := s.dae.GetOutbounds(ctx)
-		memRaw, _ := s.dae.GetMemoryHistory(ctx, 180, 2)
-		payload := map[string]any{
-			"connected": true,
-			"runtime":   dae.NormalizeRuntime(rtRaw),
-			"groups":    s.enrichGroupsBasic(groupsRaw),
-			"outbounds": normalizeOutbounds(obRaw),
-			"memory":    latestMemory(memRaw),
-		}
-		b, _ := json.Marshal(payload)
-		fmt.Fprintf(w, "event: tick\ndata: %s\n\n", b)
 		flusher.Flush()
+		return true
 	}
-
-	sendTick()
+	if !sendTick() {
+		return
+	}
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
 	for {
@@ -864,7 +939,9 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 		case <-r.Context().Done():
 			return
 		case <-ticker.C:
-			sendTick()
+			if !sendTick() {
+				return
+			}
 		}
 	}
 }
@@ -1254,7 +1331,13 @@ func (s *Server) handleLogsStream(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("X-Accel-Buffering", "no")
 
-	err := s.dae.ProxySSE(r.Context(), "/logs", func(line string) {
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+	err := s.dae.ProxySSE(ctx, "/logs", func(line string) {
+		if !s.canRead(r, s.store.Snapshot()) {
+			cancel()
+			return
+		}
 		fmt.Fprintf(w, "%s\n", line)
 		if line == "" {
 			flusher.Flush()

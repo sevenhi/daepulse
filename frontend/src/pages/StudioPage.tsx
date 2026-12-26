@@ -65,9 +65,11 @@ const STEP_LABELS: Record<string, string> = {
 };
 
 export function StudioPage({
+  onRouting,
   adminUnlocked,
   onNavigateSubscriptions,
 }: {
+  onRouting?: () => void;
   adminUnlocked: boolean;
   onNavigateSubscriptions?: () => void;
 }) {
@@ -377,6 +379,11 @@ export function StudioPage({
         </div>
       )}
 
+      {onRouting && <button className="card flex w-full items-center gap-3 p-4 text-left text-sm" onClick={onRouting}>
+        <Route size={20} className="text-[var(--accent)] shrink-0" />
+        <span className="flex-1"><strong>规则变更</strong><span className="block muted-text text-xs mt-1">审查规则中心草稿、发布差异或回滚上次规则变更</span></span>
+        <ChevronDown className="-rotate-90" size={18} />
+      </button>}
       {/* Header */}
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
@@ -400,11 +407,11 @@ export function StudioPage({
             </button>
           </h1>
           <p className="text-xs muted-text mt-1">
-            集节点评测、评分排行、差异审核与受控更新/回滚于一体。
+            查看节点质量和配置差异。发布与回滚需管理员权限。
             {report?.generated_at ? ` · 差异生成于 ${formatTime(report.generated_at, true)}` : ''}
           </p>
         </div>
-        <div className="flex flex-wrap items-center gap-2">
+        {adminUnlocked && <div className="flex flex-wrap items-center gap-2">
           {qStatus?.running ? (
             <button
               type="button"
@@ -452,8 +459,17 @@ export function StudioPage({
             <Upload className="h-3.5 w-3.5" />
             {publishLabel}
           </button>
-        </div>
+        </div>}
       </div>
+
+      {report && (
+        <div className="flex flex-wrap items-center gap-3 text-xs muted-text">
+          <StatusBadge tone={report.deploy_ready ? 'good' : 'neutral'}>{report.deploy_ready ? '可发布' : '暂不可发布'}</StatusBadge>
+          <span>校验 {report.lint_passed}/{report.lint_total}</span>
+          <span>线上版本 {report.rollback.live_sha?.slice(0, 10) || '未知'}</span>
+          <span>回滚点 {report.rollback.prev_sha?.slice(0, 10) || '暂无'}</span>
+        </div>
+      )}
 
       {/* Two-Mode Switcher Card: Manual vs Auto */}
       <div className="card p-4 space-y-3">
@@ -462,7 +478,7 @@ export function StudioPage({
             type="button"
             disabled={switchingMode || !adminUnlocked}
             onClick={() => handleModeChange('manual')}
-            className={`text-left rounded-xl p-3.5 transition cursor-pointer disabled:opacity-60 ${
+            className={`text-left rounded-xl p-3.5 transition cursor-pointer disabled:cursor-default ${
               currentMode === 'manual'
                 ? 'border-2 border-teal-600/80 bg-teal-500/8'
                 : 'border border-[var(--border)] bg-[var(--surface-muted)] hover:border-[var(--accent)]'
@@ -480,7 +496,7 @@ export function StudioPage({
             type="button"
             disabled={switchingMode || !adminUnlocked}
             onClick={() => handleModeChange('auto_safe')}
-            className={`text-left rounded-xl p-3.5 transition cursor-pointer disabled:opacity-60 ${
+            className={`text-left rounded-xl p-3.5 transition cursor-pointer disabled:cursor-default ${
               currentMode === 'auto_safe'
                 ? 'border-2 border-teal-600/80 bg-teal-500/8'
                 : 'border border-[var(--border)] bg-[var(--surface-muted)] hover:border-[var(--accent)]'
@@ -511,7 +527,7 @@ export function StudioPage({
       </div>
 
       {/* Onboarding banner when core not ready */}
-      {qStatus && !coreReady && tab !== 'core' && (
+      {adminUnlocked && qStatus && !coreReady && tab !== 'core' && (
         <div className="rounded-xl border border-teal-500/35 bg-teal-500/8 px-4 py-3 text-xs flex flex-wrap items-center justify-between gap-2">
           <span className="flex items-center gap-2">
             <Sparkles className="h-4 w-4 text-[var(--accent)] shrink-0" />
@@ -576,7 +592,7 @@ export function StudioPage({
         ) : report.config_mode === 'existing_layered' && !report.has_changes ? (
           <div className="rounded-xl border border-emerald-500/35 bg-emerald-500/8 px-4 py-3 text-xs text-emerald-800 dark:text-emerald-200 flex items-center gap-2">
             <CheckCircle2 className="h-4 w-4 shrink-0" />
-            <span>校验通过（{report.lint_passed}/{report.lint_total}）· 当前线上配置已是最优，无需更新</span>
+            <span>校验通过（{report.lint_passed}/{report.lint_total}）· 没有待更新的受管配置</span>
           </div>
         ) : (
           <div className="rounded-xl border border-emerald-500/35 bg-emerald-500/8 px-4 py-3 text-xs text-emerald-800 dark:text-emerald-200 flex items-center gap-2">
@@ -616,7 +632,7 @@ export function StudioPage({
           className={`segmented-item cursor-pointer ${tab === 'rules_groups' ? 'segmented-item-active' : ''}`}
         >
           <Route className="h-3.5 w-3.5" />
-          <span>分组与规则</span>
+          <span>高级分组与规则</span>
           {((report?.custom_rule_count ?? 0) + (report?.custom_group_count ?? 0)) > 0 && (
             <StatusBadge tone="neutral">
               {(report?.custom_rule_count ?? 0) + (report?.custom_group_count ?? 0)}

@@ -67,10 +67,25 @@ export function TelemetryPage({
   const goodMs = useMemo(() => rows.filter((r) => r.code === expCode).map((r) => r.ms).sort((a, b) => a - b), [rows, expCode]);
   const pct = (p: number) => (goodMs.length ? `${goodMs[Math.ceil(goodMs.length * p) - 1]} ms` : '—');
 
-  if (!summary?.enabled) {
+  const yesterday = new Date(nowMs);
+  yesterday.setDate(yesterday.getDate() - 1);
+  const until = yesterday.getTime();
+  yesterday.setHours(0, 0, 0, 0);
+  const midnight = new Date(nowMs).setHours(0, 0, 0, 0);
+  const sameService = probes.filter(p => p.service === service);
+  const successes = (from: number, to: number) => {
+    const samples = sameService.filter(p => p.at >= from && p.at <= to);
+    return samples.length ? `${samples.filter(p => p.code === expCode).length}/${samples.length}` : '暂无样本';
+  };
+
+  if (!summary) return <p role="status">正在读取巡检数据…</p>;
+  if (!summary.enabled) {
     return (
       <div className="card p-6 text-sm muted-text">
-        未启用本地离线巡检适配器。可在 <code className="font-mono">config.yaml</code> 中配置 <code className="font-mono">telemetry.enabled: true</code>。
+        <h1 className="text-[var(--text)] mb-4">趋势与巡检</h1>
+        <h2 className="text-[var(--text)] font-semibold mb-2">尚未启用巡检</h2>
+        <p>启用后可查看探测耗时、昨日同期对比和选路记录。</p>
+        <p className="mt-3">请管理员在 config.yaml 中配置巡检数据源并启用 telemetry.enabled。</p>
       </div>
     );
   }
@@ -151,6 +166,7 @@ export function TelemetryPage({
           <span>中位数 <b className="text-[var(--text)] ml-1">{pct(0.5)}</b></span>
           <span>P95 <b className="text-[var(--text)] ml-1">{pct(0.95)}</b></span>
         </div>
+        <p className="text-xs muted-text">符合预期的探测次数 · 今日零时至今 {successes(midnight, nowMs)} · 昨日同期 {successes(yesterday.getTime(), until)}</p>
         <LatencyScatterChart rows={rows} expected={expCode} startMs={startMs} endMs={nowMs} showDate={hours === 168} />
       </section>
 

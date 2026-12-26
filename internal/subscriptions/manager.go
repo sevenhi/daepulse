@@ -144,6 +144,7 @@ func (m *Manager) Preview(ctx context.Context, req PreviewRequest) (*PreviewResp
 	t := normalizeType(req.Type, req.URL, req.RawURIs)
 	var format string
 	var nodes []ParsedNode
+
 	var err error
 	if t == SourceTypeURL {
 		format, nodes, err = FetchURL(ctx, req.URL)
@@ -182,9 +183,10 @@ func (m *Manager) Create(ctx context.Context, req CreateRequest) (*PublicSource,
 
 	var format string
 	var nodes []ParsedNode
+	var usage *Usage
 	var err error
 	if t == SourceTypeURL {
-		format, nodes, err = FetchURL(ctx, req.URL)
+		format, nodes, err = fetchSource(ctx, req.URL, &usage)
 	} else {
 		format, nodes, err = ParseContent([]byte(req.RawURIs))
 	}
@@ -224,6 +226,7 @@ func (m *Manager) Create(ctx context.Context, req CreateRequest) (*PublicSource,
 		RegionCounts:    rc,
 		ProtoCounts:     pc,
 		LastFetchedAt:   now,
+		Usage:           usage,
 		CreatedAt:       now,
 		UpdatedAt:       now,
 	}
@@ -273,8 +276,9 @@ func (m *Manager) Update(ctx context.Context, id string, req UpdateRequest) (*Pu
 		var format string
 		var err error
 		if existing.Type == SourceTypeURL {
-			format, updatedNodes, err = FetchURL(ctx, existing.URL)
+			format, updatedNodes, err = fetchSource(ctx, existing.URL, &existing.Usage)
 		} else {
+			existing.Usage = nil
 			format, updatedNodes, err = ParseContent([]byte(existing.RawURIs))
 		}
 		if err != nil {
@@ -352,9 +356,10 @@ func (m *Manager) Refresh(ctx context.Context, id string) (*PublicSource, error)
 	}
 	var format string
 	var nodes []ParsedNode
+	var usage *Usage
 	var err error
 	if src.Type == SourceTypeURL {
-		format, nodes, err = FetchURL(ctx, src.URL)
+		format, nodes, err = fetchSource(ctx, src.URL, &usage)
 	} else {
 		format, nodes, err = ParseContent([]byte(src.RawURIs))
 	}
@@ -388,6 +393,7 @@ func (m *Manager) Refresh(ctx context.Context, id string) (*PublicSource, error)
 	list[idx].NodeCount = len(nodes)
 	list[idx].RegionCounts = rc
 	list[idx].ProtoCounts = pc
+	list[idx].Usage = usage
 	list[idx].LastFetchedAt = now
 	list[idx].LastError = ""
 	list[idx].UpdatedAt = now
@@ -500,6 +506,7 @@ func toPublicSource(src Source, nodes []ParsedNode) PublicSource {
 		RegionCounts:    src.RegionCounts,
 		ProtoCounts:     src.ProtoCounts,
 		LastFetchedAt:   src.LastFetchedAt,
+		Usage:           src.Usage,
 		LastError:       src.LastError,
 		CreatedAt:       src.CreatedAt,
 		UpdatedAt:       src.UpdatedAt,

@@ -373,6 +373,7 @@ export interface SubscriptionPublicNode {
 }
 
 export interface SubscriptionSource {
+  usage?: { remaining_bytes?: number; expires_at?: number };
   id: string;
   name: string;
   type: 'subscription_url' | 'manual_nodes';

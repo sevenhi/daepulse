@@ -15,12 +15,13 @@ export function useLiveStream(enabled = true) {
   const [streamState, setStreamState] = useState<'connecting' | 'open' | 'error'>('connecting');
 
   useEffect(() => {
-    if (!enabled) return;
+    if (!enabled) {
+      setTick(null);
+      setStreamState('connecting');
+      return;
+    }
     let closed = false;
     const es = new EventSource('/api/stream');
-    es.onopen = () => {
-      if (!closed) setStreamState('open');
-    };
     es.addEventListener('tick', (ev) => {
       if (closed) return;
       try {
@@ -32,6 +33,7 @@ export function useLiveStream(enabled = true) {
     });
     es.addEventListener('offline', (ev) => {
       if (closed) return;
+      setStreamState('open');
       try {
         setTick(JSON.parse((ev as MessageEvent).data));
       } catch {
@@ -39,7 +41,10 @@ export function useLiveStream(enabled = true) {
       }
     });
     es.onerror = () => {
-      if (!closed) setStreamState('error');
+      if (!closed) {
+        setTick(null);
+        setStreamState('error');
+      }
     };
     return () => {
       closed = true;

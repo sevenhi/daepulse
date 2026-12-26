@@ -21,6 +21,7 @@ var (
 	filterNameRe = regexp.MustCompile(`^(\s*)filter:\s*name\(([^)]*)\)(.*)$`)
 	quotedNameRe = regexp.MustCompile(`'([^']*)'|"([^"]*)"`)
 	nodeURILine  = regexp.MustCompile(`^(\s*[a-zA-Z0-9_.-]+\s*:\s*)(['"]).*(['"].*)$`)
+	apiSecretRe  = regexp.MustCompile(`^(\s*secret\s*:\s*).*$`)
 )
 
 // groupMinCount defines minimum member counts required per managed group.
@@ -320,7 +321,19 @@ func RedactConfigForPreview(cfgText string) string {
 		out.WriteString(cfgText)
 	}
 
-	masked := ipv4Re.ReplaceAllStringFunc(out.String(), func(ip string) string {
+	res := out.String()
+	if aOpen, aClose, hasAPI := findBlockBounds(res, "api"); hasAPI {
+		apiInner := res[aOpen+1 : aClose]
+		lines := strings.Split(apiInner, "\n")
+		for i, line := range lines {
+			if m := apiSecretRe.FindStringSubmatch(line); m != nil {
+				lines[i] = m[1] + "'<redacted>'"
+			}
+		}
+		res = res[:aOpen+1] + strings.Join(lines, "\n") + res[aClose:]
+	}
+
+	masked := ipv4Re.ReplaceAllStringFunc(res, func(ip string) string {
 		switch ip {
 		case "1.1.1.1", "8.8.8.8", "223.5.5.5", "127.0.0.1":
 			return ip
@@ -579,6 +592,7 @@ func PatchCustomRules(cfgText string, rules []CustomRule) (string, int, bool, er
 		}
 		// Pick a safe insertion anchor after anti-loop & private LAN direct rules
 		anchors := []string{
+			"domain(geosite: category-ads-all) -> block",
 			"domain(geosite: private)",
 			"dip(geoip: private)",
 			"dscp(4)",

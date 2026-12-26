@@ -19,8 +19,12 @@ interface SettingsData {
 export function SettingsPage({
   adminUnlocked,
   onAuthChanged,
+  theme,
+  setTheme,
 }: {
   adminUnlocked: boolean;
+  theme: 'system' | 'light' | 'dark';
+  setTheme: (value: 'system' | 'light' | 'dark') => void;
   onAuthChanged: () => Promise<unknown>;
 }) {
   const [tab, setTab] = useState<SettingsTab>('general');
@@ -79,10 +83,10 @@ export function SettingsPage({
   }, [loadSettings]);
 
   useEffect(() => {
-    if (tab === 'audit') {
+    if (tab === 'audit' && adminUnlocked) {
       loadAudit();
     }
-  }, [tab, loadAudit]);
+  }, [tab, loadAudit, adminUnlocked]);
 
   const detect = async () => {
     setDetecting(true);
@@ -129,7 +133,7 @@ export function SettingsPage({
         <div>
           <h1 className="text-xl font-bold tracking-tight">系统设置</h1>
           <p className="text-xs muted-text mt-0.5">
-            {tab === 'general'
+            {!adminUnlocked ? '观察者模式 · 外观偏好仅保存在当前浏览器' : tab === 'general'
               ? '全部保存至本地状态文件并即时生效，无需手动修改 config.yaml'
               : '管理操作审计记录与当前 DAE 控制面 API 能力矩阵'}
           </p>
@@ -158,8 +162,16 @@ export function SettingsPage({
         )}
       </div>
 
+      <section className="card p-5 flex flex-wrap items-center justify-between gap-3">
+        <h2>外观</h2>
+        <div className="segmented-track" role="group" aria-label="外观">
+          {([['system','跟随系统'],['light','浅色'],['dark','深色']] as const).map(([id, label]) => (
+            <button key={id} aria-pressed={theme === id} className={`segmented-item cursor-pointer ${theme === id ? 'segmented-item-active' : ''}`} onClick={() => setTheme(id)}>{label}</button>
+          ))}
+        </div>
+      </section>
       {/* Apple-style Segmented Control */}
-      <div className="segmented-track" role="tablist" aria-label="设置分类">
+      {adminUnlocked && <div className="segmented-track" role="tablist" aria-label="设置分类">
         <button
           type="button"
           role="tab"
@@ -173,17 +185,18 @@ export function SettingsPage({
           type="button"
           role="tab"
           aria-selected={tab === 'audit'}
+          disabled={!adminUnlocked}
           onClick={() => setTab('audit')}
           className={`segmented-item cursor-pointer ${tab === 'audit' ? 'segmented-item-active' : ''}`}
         >
           审计日志与系统能力
         </button>
-      </div>
+      </div>}
 
-      {tab === 'general' ? (
+      {tab === 'general' || !adminUnlocked ? (
         !adminUnlocked ? (
           <div className="card p-6 text-sm muted-text">
-            当前处于只读模式。请先点击侧栏或顶部锁图标登录管理模式后修改常规设置；仍可切换到「审计日志与系统能力」查看只读记录。
+            观察者可以更改本机外观。请退出并以管理员身份登录后修改网络设置或查看审计日志。
           </div>
         ) : (
           <div className="space-y-4">

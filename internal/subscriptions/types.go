@@ -23,6 +23,7 @@ type Source struct {
 	NodeCount       int            `json:"node_count"`
 	RegionCounts    map[string]int `json:"region_counts,omitempty"`
 	ProtoCounts     map[string]int `json:"proto_counts,omitempty"`
+	Usage           *Usage         `json:"usage,omitempty"`
 	LastFetchedAt   string         `json:"last_fetched_at,omitempty"`
 	LastError       string         `json:"last_error,omitempty"`
 	CreatedAt       string         `json:"created_at"`
@@ -64,6 +65,7 @@ type PublicSource struct {
 	NodeCount       int            `json:"node_count"`
 	RegionCounts    map[string]int `json:"region_counts,omitempty"`
 	ProtoCounts     map[string]int `json:"proto_counts,omitempty"`
+	Usage           *Usage         `json:"usage,omitempty"`
 	LastFetchedAt   string         `json:"last_fetched_at,omitempty"`
 	LastError       string         `json:"last_error,omitempty"`
 	CreatedAt       string         `json:"created_at"`

@@ -42,20 +42,20 @@ type DetectCandidate struct {
 }
 
 type Client struct {
-	mu             sync.RWMutex
-	apiURL         string
-	hostHeader     string
-	apiSecret      string
-	timeout        time.Duration
-	nodeCacheTTL   time.Duration
-	httpClient     *http.Client
-	streamClient   *http.Client
-	nodesFetchMu   sync.Mutex
-	nodesCache     []map[string]any
-	nodeMap        map[string]map[string]any
-	nodesCachedAt  time.Time
-	nodesObserved  string
-	groupMap       map[string]string
+	mu            sync.RWMutex
+	apiURL        string
+	hostHeader    string
+	apiSecret     string
+	timeout       time.Duration
+	nodeCacheTTL  time.Duration
+	httpClient    *http.Client
+	streamClient  *http.Client
+	nodesFetchMu  sync.Mutex
+	nodesCache    []map[string]any
+	nodeMap       map[string]map[string]any
+	nodesCachedAt time.Time
+	nodesObserved string
+	groupMap      map[string]string
 }
 
 func NewClient(apiURL, hostHeader, apiSecret string, timeoutSec float64, nodeCacheTTLSec int) *Client {
@@ -342,6 +342,12 @@ func (c *Client) GetAllNodes(ctx context.Context, forceRefresh bool) ([]map[stri
 	c.nodesObserved = observedAt
 	c.mu.Unlock()
 	return collected, observedAt, nil
+}
+
+func (c *Client) CachedTCPHealth(id string) any {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return SummarizeNodeHealth(c.nodeMap[id]["health"])["tcp4"]
 }
 
 func (c *Client) ResolveMemberName(memberID string) string {

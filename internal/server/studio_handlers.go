@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"net/http"
+	"path"
 	"time"
 
 	"github.com/sevenhi/daepulse/internal/auth"
@@ -216,4 +217,56 @@ func (s *Server) handleStudioGeoDataUpdate(w http.ResponseWriter, r *http.Reques
 		"last_updated": st.Config.LastUpdated,
 	})
 	writeJSON(w, http.StatusOK, st)
+}
+
+func (s *Server) handleRouteCatalog(w http.ResponseWriter, _ *http.Request) {
+	d := studio.DefaultRouteDraft()
+	plan, err := studio.CompileRoutes(d)
+	if err != nil {
+		writeAPIError(w, err)
+		return
+	}
+	writeJSON(w, 200, map[string]any{"services": studio.ServiceRoutes, "defaults": d, "baseline": plan})
+}
+
+func (s *Server) handleRoutePreview(w http.ResponseWriter, r *http.Request) {
+	var d studio.RouteDraft
+	if err := decodeJSON(r, &d); err != nil {
+		writeJSON(w, 400, map[string]string{"detail": "草稿格式无效"})
+		return
+	}
+	plan, err := studio.CompileRoutes(d)
+	if err != nil {
+		writeJSON(w, 400, map[string]string{"detail": err.Error()})
+		return
+	}
+	writeJSON(w, 200, plan)
+}
+
+func (s *Server) handleRoutingChange(w http.ResponseWriter, r *http.Request) {
+	if !s.ensureStudio(w) {
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	action := path.Base(r.URL.Path)
+	var change studio.RouteChange
+	if action != "status" && decodeJSON(r, &change) != nil {
+		writeJSON(w, 400, map[string]string{"detail": "无效的规则变更"})
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 150*time.Second)
+	defer cancel()
+	res, err := s.studio.Routing(ctx, action, change)
+	if action == "publish" || action == "rollback" {
+		status := "ok"
+		if err != nil {
+			status = "failed"
+		}
+		s.store.RecordAudit("studio.routing."+action, "config", status, auth.ClientIP(r), map[string]any{"sha": res.Base})
+	}
+	if err != nil {
+		writeJSON(w, 409, map[string]string{"detail": err.Error()})
+		return
+	}
+	writeJSON(w, 200, res)
 }

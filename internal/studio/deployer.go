@@ -357,7 +357,12 @@ func (d *commandDeployer) publishLocalManaged(ctx context.Context, payload Deplo
 	t0 = time.Now()
 	var backupBytes []byte
 	hadExisting := false
-	if existing, err := os.ReadFile(target); err == nil {
+	existing, readErr := os.ReadFile(target)
+	if payload.ExpectedLiveSHA != "" && (readErr != nil || sha256Short(existing) != payload.ExpectedLiveSHA) {
+		res.Message = "本地配置已变化，请重新生成候选配置"
+		return res, fmt.Errorf("%s", res.Message)
+	}
+	if readErr == nil {
 		hadExisting = true
 		backupBytes = existing
 		if sd := d.studioDir(); sd != "" {

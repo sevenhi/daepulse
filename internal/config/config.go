@@ -120,7 +120,8 @@ type DaeConfig struct {
 }
 
 type AuthConfig struct {
-	AdminToken string `yaml:"admin_token"`
+	ViewerToken string `yaml:"viewer_token"`
+	AdminToken  string `yaml:"admin_token"`
 }
 
 type DevicesConfig struct {
@@ -149,6 +150,7 @@ type QualityConfig struct {
 }
 
 type StudioConfig struct {
+	RoutingChanges bool `yaml:"routing_changes"`
 	// Deprecated: write permission is now controlled by quality policy publish_mode when deploy_mode has a valid target.
 	DeployEnabled bool     `yaml:"deploy_enabled"`
 	DeployMode    string   `yaml:"deploy_mode"` // "readonly" | "local" | "ssh_manager"
@@ -262,6 +264,12 @@ func Load(path string, addrOverride, dataDirOverride string) (*Config, error) {
 	}
 	if v, ok := os.LookupEnv("DAEPULSE_ADMIN_TOKEN"); ok {
 		cfg.Auth.AdminToken = v
+	}
+	if v, ok := os.LookupEnv("DAEPULSE_VIEWER_TOKEN"); ok {
+		cfg.Auth.ViewerToken = v
+	}
+	if cfg.Auth.ViewerToken != "" && cfg.Auth.ViewerToken == cfg.Auth.AdminToken {
+		return nil, fmt.Errorf("viewer_token must differ from admin_token")
 	}
 	if v := os.Getenv("DAEPULSE_DATA_DIR"); v != "" {
 		cfg.Storage.DataDir = v

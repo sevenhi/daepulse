@@ -10,6 +10,7 @@ export function LivePage({ adminUnlocked }: { adminUnlocked: boolean }) {
   const [tab, setTab] = useState<TabId>('connections');
   const [paused, setPaused] = useState(false);
   const [search, setSearch] = useState('');
+  const [network, setNetwork] = useState('all');
   const [groupFilter, setGroupFilter] = useState('all');
   const [deviceFilter, setDeviceFilter] = useState('all');
   const [conns, setConns] = useState<ConnectionItem[]>([]);
@@ -98,6 +99,7 @@ export function LivePage({ adminUnlocked }: { adminUnlocked: boolean }) {
   const visibleConns = useMemo(() => {
     const q = search.trim().toLowerCase();
     return conns.filter((c) => {
+      if (network !== 'all' && c.network !== network) return false;
       if (groupFilter !== 'all' && c.outbound !== groupFilter) return false;
       if (deviceFilter !== 'all' && c.device_name !== deviceFilter) return false;
       if (q) {
@@ -106,7 +108,7 @@ export function LivePage({ adminUnlocked }: { adminUnlocked: boolean }) {
       }
       return true;
     });
-  }, [conns, search, groupFilter, deviceFilter]);
+  }, [conns, search, groupFilter, deviceFilter, network]);
 
   const visibleDns = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -182,10 +184,10 @@ export function LivePage({ adminUnlocked }: { adminUnlocked: boolean }) {
 
   return (
     <div className="space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-3">
+      <div className="compact-heading flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-xl font-bold tracking-tight">实时诊断台</h1>
-          <p className="text-xs muted-text mt-0.5">活跃连接 · 15 分钟短流历史 · DNS 监视与查询 · 路由追踪模拟与日志流</p>
+          <p className="text-xs muted-text mt-0.5">查看当前连接、最近 15 分钟的短流和路由日志。</p>
         </div>
         <div className="flex items-center gap-2">
           {tab !== 'trace' && (
@@ -205,12 +207,12 @@ export function LivePage({ adminUnlocked }: { adminUnlocked: boolean }) {
       {msg && <div className="rounded-xl bg-teal-500/12 border border-teal-500/25 px-4 py-2 text-xs text-teal-800 dark:text-teal-200">{msg}</div>}
 
       {/* 4-Tab Bar */}
-      <div className="flex flex-wrap gap-1.5 p-1 rounded-xl pill-surface w-fit">
+      <div className="grid grid-cols-2 sm:flex sm:flex-wrap gap-1.5 p-1 rounded-xl pill-surface sm:w-fit">
         {([
           ['connections', '活跃连接'],
           ['flows', '历史短流'],
           ['dns', 'DNS 监视'],
-          ['trace', '路由追踪 & 日志'],
+          ['trace', '追踪与日志'],
         ] as [TabId, string][]).map(([id, label]) => (
           <button
             key={id}
@@ -228,8 +230,8 @@ export function LivePage({ adminUnlocked }: { adminUnlocked: boolean }) {
       {tab === 'connections' && (
         <section className="card p-4 space-y-3">
           <div className="flex flex-wrap items-center gap-2">
-            <div className="relative flex-1 min-w-[180px] max-w-xs">
-              <Search className="h-3.5 w-3.5 muted-text absolute left-2.5 top-2" />
+            <div className="relative flex-1 min-w-[180px] max-sm:basis-full sm:max-w-xs">
+              <Search className="h-3.5 w-3.5 muted-text absolute left-2.5 top-1/2 -translate-y-1/2" />
               <input
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
@@ -237,19 +239,22 @@ export function LivePage({ adminUnlocked }: { adminUnlocked: boolean }) {
                 className="w-full rounded-lg border border-[var(--border)] bg-[var(--surface-muted)] pl-8 pr-3 py-1.5 text-xs outline-none focus:border-[var(--accent)]"
               />
             </div>
-            <select value={groupFilter} onChange={(e) => setGroupFilter(e.target.value)} className="rounded-lg border border-[var(--border)] bg-[var(--surface-muted)] px-2.5 py-1.5 text-xs">
+            <select aria-label="协议" value={network} onChange={e => setNetwork(e.target.value)} className="rounded-lg pill-surface px-2.5 py-1.5 text-xs">
+              <option value="all">全部协议</option><option value="tcp">TCP</option><option value="udp">UDP</option>
+            </select>
+            <select aria-label="分组" value={groupFilter} onChange={(e) => setGroupFilter(e.target.value)} className="rounded-lg border border-[var(--border)] bg-[var(--surface-muted)] px-2.5 py-1.5 text-xs">
               <option value="all">全部分组</option>
               {groupChoices.map((g) => <option key={g} value={g}>{g}</option>)}
             </select>
-            <select value={deviceFilter} onChange={(e) => setDeviceFilter(e.target.value)} className="rounded-lg border border-[var(--border)] bg-[var(--surface-muted)] px-2.5 py-1.5 text-xs">
+            <select aria-label="设备" value={deviceFilter} onChange={(e) => setDeviceFilter(e.target.value)} className="rounded-lg border border-[var(--border)] bg-[var(--surface-muted)] px-2.5 py-1.5 text-xs">
               <option value="all">全部设备</option>
               {deviceChoices.map((d) => <option key={d} value={d}>{d}</option>)}
             </select>
-            <span className="ml-auto text-xs muted-text">{visibleConns.length} 条</span>
+            <span className="ml-auto text-xs muted-text">{visibleConns.length > 120 ? "显示前 120 / " : ""}{visibleConns.length} 条</span>
           </div>
 
           <div className="overflow-x-auto">
-            <table className="w-full text-left text-xs min-w-[760px]">
+            <table className="connections w-full text-left text-xs sm:min-w-[760px]">
               <thead>
                 <tr className="border-b border-[var(--border)] muted-text">
                   <th className="py-2 pr-2 font-medium">设备</th>
@@ -264,13 +269,13 @@ export function LivePage({ adminUnlocked }: { adminUnlocked: boolean }) {
                 {visibleConns.slice(0, 120).map((c) => (
                   <tr key={c.id} className="border-b border-[var(--border)]/60 last:border-0 hover:bg-[var(--surface-muted)]/60">
                     <td className="py-2 pr-2 font-medium whitespace-nowrap">{c.device_name}</td>
-                    <td className="py-2 px-2 max-w-[260px] truncate" title={c.domain || c.dst}>{c.domain || c.dst}</td>
+                    <td className="py-2 px-2 sm:max-w-[260px] sm:truncate max-sm:break-all" title={c.domain || c.dst}>{c.domain || c.dst}</td>
                     <td className="py-2 px-2"><StatusBadge tone={c.network === 'tcp' ? 'accent' : 'warn'}>{c.network.toUpperCase()}</StatusBadge></td>
                     <td className="py-2 px-2 muted-text truncate max-w-[220px]">{c.chain.map((x) => x.name).join(' → ') || c.outbound || '—'}</td>
-                    <td className="py-2 px-2 whitespace-nowrap">{formatBytes(c.download_bytes)} / {formatBytes(c.upload_bytes)}</td>
+                    <td className="py-2 px-2 whitespace-nowrap">↓ {formatBytes(c.download_bytes)} · ↑ {formatBytes(c.upload_bytes)}</td>
                     {adminUnlocked && (
                       <td className="py-2 pl-2 text-right">
-                        <button onClick={() => closeConn(c.id)} className="rounded-md p-1 muted-text hover:text-rose-600 cursor-pointer" title="断开连接">
+                        <button onClick={() => closeConn(c.id)} className="rounded-md p-1 muted-text hover:text-rose-600 cursor-pointer" title="断开连接" aria-label={`断开到 ${c.domain || c.dst} 的连接`}>
                           <Trash2 className="h-3.5 w-3.5" />
                         </button>
                       </td>
@@ -316,7 +321,7 @@ export function LivePage({ adminUnlocked }: { adminUnlocked: boolean }) {
       {tab === 'dns' && (
         <div className="space-y-4">
           <section className="card p-4">
-            <form onSubmit={runDnsQuery} className="flex flex-wrap items-center gap-2">
+            {adminUnlocked ? (<form onSubmit={runDnsQuery} className="flex flex-wrap items-center gap-2">
               <input
                 value={dnsQueryDomain}
                 onChange={(e) => setDnsQueryDomain(e.target.value)}
@@ -336,7 +341,7 @@ export function LivePage({ adminUnlocked }: { adminUnlocked: boolean }) {
                   清空 DNS 缓存 ({dnsCache.length})
                 </button>
               )}
-            </form>
+            </form>) : <p className="text-xs muted-text">此操作需要管理员权限。</p>}
             {dnsQueryResult && (
               <pre className="mt-3 rounded-xl bg-[var(--surface-muted)] p-3 text-[11px] overflow-x-auto max-h-56">
                 {JSON.stringify(dnsQueryResult, null, 2)}
@@ -404,7 +409,7 @@ export function LivePage({ adminUnlocked }: { adminUnlocked: boolean }) {
         <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
           <section className="card p-4 space-y-3">
             <h2 className="font-semibold text-sm">路由模拟追踪（不发真实流量）</h2>
-            <form onSubmit={runTrace} className="grid grid-cols-2 gap-2 text-xs">
+            {adminUnlocked ? (<form onSubmit={runTrace} className="grid grid-cols-2 gap-2 text-xs">
               <input value={traceDomain} onChange={(e) => setTraceDomain(e.target.value)} placeholder="域名，如 www.google.com" className="col-span-2 rounded-lg border border-[var(--border)] bg-[var(--surface-muted)] px-3 py-1.5 outline-none" />
               <select value={traceNet} onChange={(e) => setTraceNet(e.target.value as 'tcp' | 'udp')} className="rounded-lg border border-[var(--border)] bg-[var(--surface-muted)] px-2.5 py-1.5">
                 <option value="tcp">TCP</option>
@@ -416,7 +421,7 @@ export function LivePage({ adminUnlocked }: { adminUnlocked: boolean }) {
                 <RefreshCw className="h-3.5 w-3.5" />
                 模拟追踪
               </button>
-            </form>
+            </form>) : <p className="text-xs muted-text">此操作需要管理员权限。</p>}
             <div className="max-h-[420px] overflow-y-auto space-y-1.5">
               {traceRules.map((r) => (
                 <div

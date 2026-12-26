@@ -28,9 +28,6 @@ type Service struct {
 	rules    *RulesStore
 	geo      *GeoDataManager
 	last     *CandidateReport
-	// cached in-memory full config for Publish (never returned to UI/API)
-	lastFullConfig      string
-	lastExpectedLiveSHA string
 }
 
 func NewService(cfg config.StudioConfig, subs *subscriptions.Manager, qm *quality.Manager, daeCli *dae.Client, dataDir ...string) *Service {
@@ -58,8 +55,8 @@ func (s *Service) SetDeployer(d Deployer) {
 	s.mu.Unlock()
 }
 
-func (s *Service) State() *StateStore  { return s.state }
-func (s *Service) Rules() *RulesStore  { return s.rules }
+func (s *Service) State() *StateStore   { return s.state }
+func (s *Service) Rules() *RulesStore   { return s.rules }
 func (s *Service) Geo() *GeoDataManager { return s.geo }
 
 func (s *Service) Start() {
@@ -130,6 +127,12 @@ func (s *Service) Candidate(ctx context.Context) CandidateReport {
 }
 
 func (s *Service) Rebuild(ctx context.Context) CandidateReport {
+	report, _ := s.build(ctx)
+	return report
+}
+
+// A publish must use the payload from its own validation, never another concurrent rebuild.
+func (s *Service) build(ctx context.Context) (CandidateReport, DeployPayload) {
 	configMode := subscriptions.ConfigModeFreshManaged
 	if s.subs != nil {
 		subMode := s.subs.Summary().ConfigMode
@@ -183,7 +186,7 @@ func (s *Service) Rebuild(ctx context.Context) CandidateReport {
 			}
 		}
 	}
-	if fullConfig == "" {
+	if fullConfig == "" && configMode == subscriptions.ConfigModeFreshManaged {
 		fullConfig, redactedPreview, _ = GenerateStarterConfig(nodes, pinnedAI)
 	}
 	if groupDiffs == nil {
@@ -217,7 +220,7 @@ func (s *Service) Rebuild(ctx context.Context) CandidateReport {
 		}
 	}
 
-	checks := RunInvariantLint(redactedPreview, redactedPreview, pinnedAI, configMode == subscriptions.ConfigModeExistingLayered)
+	checks := RunInvariantLint(fullConfig, redactedPreview, pinnedAI, configMode == subscriptions.ConfigModeExistingLayered)
 	passed := 0
 	allRequiredOK := true
 	for _, c := range checks {
@@ -247,7 +250,8 @@ func (s *Service) Rebuild(ctx context.Context) CandidateReport {
 	targetOK := rb.DeployEnabled && rb.State != "READONLY"
 	targetReachable := rb.State != "ERROR"
 	needUpdate := configMode != subscriptions.ConfigModeExistingLayered || hasChanges
-	deployReady := targetOK && targetReachable && allRequiredOK && needUpdate
+	missingBase := configMode == subscriptions.ConfigModeExistingLayered && (livePatchedBase == "" || expectedSHA == "")
+	deployReady := targetOK && targetReachable && allRequiredOK && needUpdate && !missingBase
 	blockMsg := ""
 	switch {
 	case !targetOK:
@@ -258,43 +262,43 @@ func (s *Service) Rebuild(ctx context.Context) CandidateReport {
 		} else {
 			blockMsg = "无法连接路由器管理脚本"
 		}
+	case missingBase:
+		blockMsg = "未能读取已有配置及其指纹，已阻止发布"
 	case !allRequiredOK:
 		blockMsg = "配置校验未通过，请展开校验明细查看原因"
 	}
 
 	report := CandidateReport{
-		GeneratedAt:       time.Now().Format(time.RFC3339),
-		ConfigMode:        configMode,
-		PublishMode:       publishMode,
-		AutoPaused:        st.AutoPaused,
-		AutoPauseReason:   st.AutoPauseReason,
-		LastAutoPublishAt: st.LastAutoPublishAt,
+		GeneratedAt:        time.Now().Format(time.RFC3339),
+		ConfigMode:         configMode,
+		PublishMode:        publishMode,
+		AutoPaused:         st.AutoPaused,
+		AutoPauseReason:    st.AutoPauseReason,
+		LastAutoPublishAt:  st.LastAutoPublishAt,
 		CooldownHours:      defaultCooldownHours,
 		HasChanges:         hasChanges,
 		CustomRuleCount:    enabledRuleCount,
 		CustomRulesChanged: customRulesChanged,
 		CustomGroupCount:   len(rbBundle.CustomGroups),
 		DeployReady:        deployReady,
-		DeployBlockMsg:    blockMsg,
-		LintPassed:        passed,
-		LintTotal:         len(checks),
-		LintChecks:        checks,
-		Rollback:          rb,
-		Recommendations:   recs,
-		GroupDiffs:        groupDiffs,
-		LastDeploy:        st.LastDeploy,
-		StarterPreview:    redactedPreview,
-		NodeCount:         len(nodes),
-		PinnedAINodes:     pinnedAI,
+		DeployBlockMsg:     blockMsg,
+		LintPassed:         passed,
+		LintTotal:          len(checks),
+		LintChecks:         checks,
+		Rollback:           rb,
+		Recommendations:    recs,
+		GroupDiffs:         groupDiffs,
+		LastDeploy:         st.LastDeploy,
+		StarterPreview:     redactedPreview,
+		NodeCount:          len(nodes),
+		PinnedAINodes:      pinnedAI,
 	}
 
 	s.mu.Lock()
 	cp := report
 	s.last = &cp
-	s.lastFullConfig = fullConfig
-	s.lastExpectedLiveSHA = expectedSHA
 	s.mu.Unlock()
-	return report
+	return report, DeployPayload{ConfigMode: report.ConfigMode, FullConfig: fullConfig, RedactedPreview: report.StarterPreview, PinnedAINodes: report.PinnedAINodes, ExpectedLiveSHA: expectedSHA}
 }
 
 func (s *Service) Publish(ctx context.Context) (PublishResult, error) {
@@ -302,7 +306,10 @@ func (s *Service) Publish(ctx context.Context) (PublishResult, error) {
 }
 
 func (s *Service) PublishWithTrigger(ctx context.Context, trigger string) (PublishResult, error) {
-	rep := s.Rebuild(ctx)
+	rep, payload := s.build(ctx)
+	if trigger == "auto_safe" && rep.ConfigMode == subscriptions.ConfigModeFreshManaged {
+		return PublishResult{}, fmt.Errorf("新机模板仅允许手动发布")
+	}
 	if !rep.DeployReady {
 		msg := rep.DeployBlockMsg
 		if msg == "" && !rep.HasChanges {
@@ -319,18 +326,9 @@ func (s *Service) PublishWithTrigger(ctx context.Context, trigger string) (Publi
 
 	s.mu.RLock()
 	dep := s.deployer
-	fullCfg := s.lastFullConfig
-	expSHA := s.lastExpectedLiveSHA
 	s.mu.RUnlock()
-
-	res, err := dep.Publish(ctx, DeployPayload{
-		ConfigMode:      rep.ConfigMode,
-		Trigger:         trigger,
-		FullConfig:      fullCfg,
-		RedactedPreview: rep.StarterPreview,
-		PinnedAINodes:   rep.PinnedAINodes,
-		ExpectedLiveSHA: expSHA,
-	})
+	payload.Trigger = trigger
+	res, err := dep.Publish(ctx, payload)
 
 	_ = s.state.Update(func(st *StudioState) {
 		cp := res
@@ -425,5 +423,6 @@ func (s *Service) hasLiveGroups(ctx context.Context) bool {
 	gctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	groups, err := s.dae.GetGroups(gctx)
-	return err == nil && len(groups) > 0
+	// Unknown means preserve existing configuration, never infer a fresh router.
+	return err != nil || len(groups) > 0
 }

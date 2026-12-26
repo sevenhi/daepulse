@@ -46,6 +46,7 @@ func TestSetupLoginSettingsAndSelectionFlow(t *testing.T) {
 	defer mock.Close()
 
 	cfg := config.Default()
+	cfg.Auth.ViewerToken = "test-viewer-token"
 	dir := t.TempDir()
 	cfg.Storage.DataDir = dir
 	cfg.Dae.APIURL = mock.URL + "/api/v1"
@@ -58,7 +59,9 @@ func TestSetupLoginSettingsAndSelectionFlow(t *testing.T) {
 	defer ts.Close()
 
 	// 1. Overview works read-only
-	r, err := http.Get(ts.URL + "/api/overview")
+	request, _ := http.NewRequest("GET", ts.URL+"/api/overview", nil)
+	request.Header.Set("Authorization", "Bearer "+cfg.Auth.ViewerToken)
+	r, err := http.DefaultClient.Do(request)
 	if err != nil || r.StatusCode != 200 {
 		t.Fatalf("overview failed: %v", err)
 	}

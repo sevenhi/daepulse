@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -16,6 +17,43 @@ const maxSubscriptionBytes = 10 * 1024 * 1024
 
 // FetchURL downloads and parses a subscription URL without leaking raw URLs/tokens in errors.
 func FetchURL(ctx context.Context, rawURL string) (string, []ParsedNode, error) {
+	return fetchSource(ctx, rawURL, nil)
+}
+
+type Usage struct {
+	Remaining *int64 `json:"remaining_bytes,omitempty"`
+	Expires   int64  `json:"expires_at,omitempty"`
+}
+
+func parseUsage(header string) *Usage {
+	values := map[string]int64{}
+	for _, field := range strings.Split(header, ";") {
+		k, v, ok := strings.Cut(field, "=")
+		if !ok {
+			continue
+		}
+		n, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+		if err == nil && n >= 0 {
+			values[strings.TrimSpace(strings.ToLower(k))] = n
+		}
+	}
+	u := &Usage{}
+	if exp := values["expire"]; exp > 0 && exp <= 253402300799 {
+		u.Expires = exp
+	}
+	up, okUp := values["upload"]
+	down, okDown := values["download"]
+	if total := values["total"]; total > 0 && okUp && okDown {
+		left := max(0, max(0, total-up)-down)
+		u.Remaining = &left
+	}
+	if u.Remaining == nil && u.Expires == 0 {
+		return nil
+	}
+	return u
+}
+
+func fetchSource(ctx context.Context, rawURL string, usage **Usage) (string, []ParsedNode, error) {
 	u := strings.TrimSpace(rawURL)
 	if u == "" {
 		return "", nil, fmt.Errorf("订阅地址不能为空")
@@ -41,6 +79,9 @@ func FetchURL(ctx context.Context, rawURL string) (string, []ParsedNode, error) 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxSubscriptionBytes))
 	if err != nil {
 		return "", nil, fmt.Errorf("读取订阅内容失败")
+	}
+	if usage != nil {
+		*usage = parseUsage(resp.Header.Get("Subscription-Userinfo"))
 	}
 	return ParseContent(body)
 }

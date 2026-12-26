@@ -1,6 +1,8 @@
 package studio
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"net"
 	"regexp"
@@ -104,7 +106,17 @@ func GenerateStarterConfig(nodes []subscriptions.ParsedNode, pinnedAINodes []str
 		aiAliases = append([]string(nil), proxyAliases[:min(len(proxyAliases), 4)]...)
 	}
 
-	build := func(nodeLines, directLines []string) string {
+	plan, err := CompileRoutes(DefaultRouteDraft())
+	if err != nil {
+		return "", "", err
+	}
+	if len(streamAliases) == 0 {
+		streamAliases = proxyAliases
+	}
+	secretBytes := make([]byte, 16)
+	_, _ = rand.Read(secretBytes)
+	apiSecret := hex.EncodeToString(secretBytes)
+	build := func(nodeLines, directLines []string, secretLine string) string {
 		var b strings.Builder
 		b.WriteString(`global {
     lan_interface: br-lan
@@ -123,6 +135,7 @@ func GenerateStarterConfig(nodes []subscriptions.ParsedNode, pinnedAINodes []str
 api {
     enabled: true
     listen: '127.0.0.1:9527'
+    secret: '` + secretLine + `'
 }
 
 dns {
@@ -132,8 +145,7 @@ dns {
     }
     routing {
         request {
-            qname(geosite: cn) -> cndns
-            fallback: googledns
+            ` + strings.Join(plan.DNS, "\n            ") + `
         }
         response {
             upstream(cndns) -> accept
@@ -174,20 +186,14 @@ node {
 			b.WriteString(dl + "\n")
 		}
 		b.WriteString(`    dip(geoip: private) && !dport(53) -> must_direct
-    dip(geoip: cn) && !dport(53) -> must_direct
-    domain(geosite: cn) -> must_direct
-    domain(full: dl.google.com, suffix: gvt1.com, suffix: gvt2.com, suffix: gvt3.com, suffix: storage.googleapis.com) -> download
-    domain(suffix: drive.google.com, suffix: photos.google.com) -> proxy
-    domain(geosite: youtube, geosite: netflix) -> streaming
-    domain(geosite: google) -> ai_service
-    domain(geosite: openai, geosite: anthropic) -> ai_service
-    fallback: proxy
+    domain(geosite: private) -> direct
+    ` + strings.Join(plan.Traffic, "\n    ") + `
 }
 `)
 		return b.String()
 	}
 
-	return build(nodeLinesFull, directHostsFull), build(nodeLinesRedacted, directHostsRedacted), nil
+	return build(nodeLinesFull, directHostsFull, apiSecret), build(nodeLinesRedacted, directHostsRedacted, "<redacted>"), nil
 }
 
 func quoteList(items []string) string {

@@ -1,61 +1,93 @@
-import { useCallback, useEffect, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useState } from 'react';
 import { apiFetch } from './api/client';
 import { Layout, type PageId } from './components/Layout';
 import { SetupWizard } from './components/SetupWizard';
 import { useAdmin } from './hooks/useAdmin';
 import { useLiveStream } from './hooks/useSSE';
 import { useTheme } from './hooks/useTheme';
-import { GroupsPage } from './pages/GroupsPage';
-import { LivePage } from './pages/LivePage';
 import { OverviewPage } from './pages/OverviewPage';
-import { SettingsPage } from './pages/SettingsPage';
-import { StudioPage } from './pages/StudioPage';
-import { SubscriptionsPage } from './pages/SubscriptionsPage';
-import { TelemetryPage } from './pages/TelemetryPage';
 import type { OverviewResponse, TelemetrySummary } from './types/api';
 
+import type { Draft, Service } from './pages/routing';
+const RoutingReview = lazy(() => import('./pages/RoutingReview'));
+const RulesPage = lazy(() => import('./pages/RulesPage'));
+
+const GroupsPage = lazy(() => import('./pages/GroupsPage').then(m => ({ default: m.GroupsPage })));
+
+const LivePage = lazy(() => import('./pages/LivePage').then(m => ({ default: m.LivePage })));
+
+const TelemetryPage = lazy(() => import('./pages/TelemetryPage').then(m => ({ default: m.TelemetryPage })));
+
+const StudioPage = lazy(() => import('./pages/StudioPage').then(m => ({ default: m.StudioPage })));
+
+const SettingsPage = lazy(() => import('./pages/SettingsPage').then(m => ({ default: m.SettingsPage })));
+
+const SubscriptionsPage = lazy(() => import('./pages/SubscriptionsPage').then(m => ({ default: m.SubscriptionsPage })));
+
 export function App() {
+  const [review, setReview] = useState(false);
+  const [transfer, setTransfer] = useState<{draft: Draft; services: Service[]}>();
   const [page, setPage] = useState<PageId>('overview');
-  const { mode: themeMode, cycle: cycleTheme } = useTheme();
+  const { mode: themeMode, cycle: cycleTheme, setMode } = useTheme();
   const admin = useAdmin();
-  const { tick, streamState } = useLiveStream(true);
+  const [visible, setVisible] = useState(!document.hidden);
+  useEffect(() => {
+    const change = () => setVisible(!document.hidden);
+    document.addEventListener('visibilitychange', change);
+    return () => document.removeEventListener('visibilitychange', change);
+  }, []);
+  const active = admin.canRead && visible && admin.setupCompleted;
+  const { tick, streamState } = useLiveStream(active);
   const [overview, setOverview] = useState<OverviewResponse | null>(null);
+  const [telemetryError, setTelemetryError] = useState(false);
   const [telemetry, setTelemetry] = useState<TelemetrySummary | null>(null);
 
   const loadOverview = useCallback(() => {
     apiFetch<OverviewResponse>('/api/overview')
       .then(setOverview)
-      .catch(() => {});
+      .catch(() => setOverview(null));
   }, []);
 
   const loadTelemetry = useCallback(() => {
+    setTelemetryError(false);
     apiFetch<TelemetrySummary>('/api/telemetry/summary')
       .then(setTelemetry)
-      .catch(() => {});
+      .catch(() => setTelemetryError(true));
   }, []);
 
   useEffect(() => {
+    if (!active || page !== 'overview') return;
     loadOverview();
-    loadTelemetry();
     const timer = window.setInterval(loadOverview, 15000);
     return () => window.clearInterval(timer);
-  }, [loadOverview, loadTelemetry]);
+  }, [active, page, loadOverview]);
 
-  const connected = tick ? tick.connected : overview?.connected ?? false;
+  useEffect(() => {
+    window.scrollTo(0, 0);
+  }, [page]);
+
+  useEffect(() => {
+    if (!admin.canRead) {
+      setPage('overview');
+      setTelemetry(null);
+      setOverview(null);
+    }
+    if (active && page === 'telemetry') loadTelemetry();
+  }, [page, loadTelemetry, active, admin.canRead]);
+
+  const liveTick = streamState === 'error' ? { connected: false, error: 'stream' } : tick;
+  const connected = liveTick?.connected ?? overview?.connected ?? false;
 
   return (
     <>
       {admin.loaded && !admin.setupCompleted && (
         <SetupWizard
-          onComplete={async () => {
-            await admin.refreshStatus();
-            loadOverview();
-          }}
+          onComplete={async () => { await admin.refreshStatus(); }}
         />
       )}
-      <Layout
+      {admin.setupCompleted && <Layout
         page={page}
-        onNavigate={setPage}
+        onNavigate={p => { setReview(false); setPage(p); }}
         themeMode={themeMode}
         onCycleTheme={cycleTheme}
         connected={connected}
@@ -63,27 +95,38 @@ export function App() {
         streamState={streamState}
         admin={admin}
       >
-        {page === 'overview' && <OverviewPage overview={overview} tick={tick} onReload={loadOverview} />}
-        {page === 'subscriptions' && <SubscriptionsPage adminUnlocked={admin.unlocked} />}
-        {page === 'groups' && <GroupsPage adminUnlocked={admin.unlocked} />}
-        {page === 'studio' && (
-          <StudioPage
-            adminUnlocked={admin.unlocked}
-            onNavigateSubscriptions={() => setPage('subscriptions')}
-          />
-        )}
-        {page === 'live' && <LivePage adminUnlocked={admin.unlocked} />}
-        {page === 'telemetry' && <TelemetryPage adminUnlocked={admin.unlocked} summary={telemetry} onReload={loadTelemetry} />}
-        {page === 'settings' && (
-          <SettingsPage
-            adminUnlocked={admin.unlocked}
-            onAuthChanged={async () => {
-              await admin.refreshStatus();
-              loadOverview();
-            }}
-          />
-        )}
-      </Layout>
+        <Suspense fallback={<p role="status">正在加载…</p>}>
+          {page === 'overview' && <OverviewPage visible={visible} onGroups={() => setPage('groups')} overview={overview} tick={liveTick} onReload={loadOverview} />}
+          {page === 'subscriptions' && <SubscriptionsPage adminUnlocked={admin.unlocked} />}
+          {page === 'rules' && <RulesPage onReview={(draft, services) => {
+            setTransfer({draft, services}); setReview(true); setPage('studio');
+          }} groups={liveTick?.groups ?? []} />}
+          {page === 'groups' && <GroupsPage adminUnlocked={admin.unlocked} />}
+          {page === 'studio' && review && (
+            <RoutingReview transfer={transfer} admin={admin.unlocked}
+              onEdit={() => {setReview(false); setPage('rules');}}
+              onBack={() => setReview(false)} />
+          )}
+          {page === 'studio' && !review && (
+            <StudioPage onRouting={() => setReview(true)}
+              adminUnlocked={admin.unlocked}
+              onNavigateSubscriptions={() => setPage('subscriptions')}
+            />
+          )}
+          {page === 'live' && <LivePage adminUnlocked={admin.unlocked} />}
+          {page === 'telemetry' && telemetryError && <button onClick={loadTelemetry}>巡检数据读取失败，点击重试</button>}
+          {page === 'telemetry' && !telemetryError && <TelemetryPage adminUnlocked={admin.unlocked} summary={telemetry} onReload={loadTelemetry} />}
+          {page === 'settings' && (
+            <SettingsPage theme={themeMode} setTheme={setMode}
+              adminUnlocked={admin.unlocked}
+              onAuthChanged={async () => {
+                await admin.refreshStatus();
+                loadOverview();
+              }}
+            />
+          )}
+        </Suspense>
+      </Layout>}
     </>
   );
 }

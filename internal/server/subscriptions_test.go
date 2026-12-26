@@ -20,6 +20,7 @@ func TestSubscriptionsEndpointsAndQualityIntegration(t *testing.T) {
 			w.WriteHeader(http.StatusForbidden)
 			return
 		}
+		w.Header().Set("Subscription-Userinfo", "upload=10; download=200; total=300; expire=2000000000")
 		_, _ = w.Write([]byte(`
 proxies:
   - name: "US_Edge_01"
@@ -61,7 +62,7 @@ proxies:
 
 	// 2. Empty summary works publicly
 	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/subscriptions", nil))
+	h.ServeHTTP(rec, authGet("/api/subscriptions", cfg.Auth.AdminToken))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("GET /api/subscriptions expected 200, got %d", rec.Code)
 	}
@@ -93,6 +94,9 @@ proxies:
 	if err := json.Unmarshal(rec.Body.Bytes(), &created); err != nil {
 		t.Fatalf("decode created: %v", err)
 	}
+	if !strings.Contains(rec.Body.String(), `"remaining_bytes":90`) {
+		t.Fatal("subscription usage missing")
+	}
 	if created.NodeCount != 2 {
 		t.Fatalf("expected 2 nodes, got %d", created.NodeCount)
 	}
@@ -100,7 +104,7 @@ proxies:
 	// 5. Verify zero leakage in GET /api/subscriptions and GET /api/audit
 	for _, ep := range []string{"/api/subscriptions", "/api/audit"} {
 		rec = httptest.NewRecorder()
-		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, ep, nil))
+		h.ServeHTTP(rec, authGet(ep, cfg.Auth.AdminToken))
 		body := rec.Body.String()
 		for _, forbidden := range []string{subToken, "secret-node-password", "secret-anytls-password", "198.51.100.40", "198.51.100.41"} {
 			if strings.Contains(body, forbidden) {
@@ -111,7 +115,7 @@ proxies:
 
 	// 6. Verify /api/quality/status sees unified subscription automatically
 	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/quality/status", nil))
+	h.ServeHTTP(rec, authGet("/api/quality/status", cfg.Auth.AdminToken))
 	var qs struct {
 		SubscriptionCount  int  `json:"subscription_count"`
 		SubStoreConfigured bool `json:"substore_configured"`
@@ -143,7 +147,7 @@ proxies:
 
 	// 9. After delete, quality count is 0
 	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/quality/status", nil))
+	h.ServeHTTP(rec, authGet("/api/quality/status", cfg.Auth.AdminToken))
 	if err := json.Unmarshal(rec.Body.Bytes(), &qs); err != nil {
 		t.Fatalf("decode quality status 2: %v", err)
 	}

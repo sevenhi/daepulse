@@ -184,3 +184,13 @@ func TestParseSSWithTrailingSlashPluginAndSpacedFragment(t *testing.T) {
 		t.Fatalf("base64 SS plugin URI parse failed: format=%s len=%d err=%v", format2, len(nodes2), err)
 	}
 }
+
+func TestUsageHeader(t *testing.T) {
+	u := parseUsage("upload=12; download=27; total=100; expire=2000000000")
+	if u == nil || u.Remaining == nil || *u.Remaining != 61 || u.Expires != 2000000000 {
+		t.Fatalf("unexpected usage %+v", u)
+	}
+	if parseUsage("total=123; download=bad; expire=0") != nil {
+		t.Fatal("incomplete data should not imply a quota")
+	}
+}

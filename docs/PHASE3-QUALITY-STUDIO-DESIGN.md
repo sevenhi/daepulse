@@ -231,7 +231,7 @@ internal/studio/
 
 ### 5.1 四层配置模型
 1. **锁定基线层**：保留线上 `global`、`dns`（A+F 结构）、基础直连/拦截规则与当前网络边界。
-2. **固定覆盖层**：用户置顶节点（如 `SELF_SG_GCP_01 [add_latency: -1000ms]`）与个人前置规则（如 `sg-node.zbin.me` 直连、`dl.google.com`/`storage.googleapis.com` → `download`、`drive/photos.google.com` → `proxy`）。
+2. **固定覆盖层**：用户置顶节点（如 `My_SelfHost_01 [add_latency: -1000ms]`）与个人前置规则（如 `node.example.com` 直连、`dl.google.com`/`storage.googleapis.com` → `download`、`drive/photos.google.com` → `proxy`）。
 3. **自动节点与分组层**：Sub-Store 最新节点池 + `internal/quality` 按分组评分与滞回防抖产出的推荐 `filter: name(...)`。
 4. **渲染与校验层**：在受限临时目录生成候选 `.dae`（`0600`），通过全部 Linter 和 `dae validate` 后才允许进入发布。
 

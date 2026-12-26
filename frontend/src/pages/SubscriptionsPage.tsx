@@ -11,10 +11,9 @@ import {
   RefreshCw,
   Rss,
   ShieldCheck,
-  Sparkles,
   Trash2,
 } from 'lucide-react';
-import { apiFetch, formatTime } from '../api/client';
+import { apiFetch, formatBytes, formatTime } from '../api/client';
 import { StatusBadge } from '../components/StatusBadge';
 import type {
   ConnectivityResult,
@@ -278,7 +277,7 @@ export function SubscriptionsPage({ adminUnlocked }: { adminUnlocked: boolean })
       )}
 
       {/* Header */}
-      <div className="flex flex-wrap items-start justify-between gap-3">
+      <div className={`flex flex-wrap items-start justify-between gap-3 ${adminUnlocked ? '' : 'compact-heading'}`}>
         <div>
           <div className="flex items-center gap-2.5">
             <h1 className="text-xl font-bold tracking-tight flex items-center gap-2">
@@ -292,8 +291,9 @@ export function SubscriptionsPage({ adminUnlocked }: { adminUnlocked: boolean })
         <div className="flex items-center gap-2">
           <button
             type="button"
+            hidden={!adminUnlocked}
             onClick={handleConnectivity}
-            disabled={checkingConn}
+            disabled={checkingConn || !adminUnlocked}
             className="inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-medium pill-surface hover:border-[var(--accent)] cursor-pointer disabled:opacity-50"
           >
             <Activity className={`h-3.5 w-3.5 ${checkingConn ? 'animate-spin' : ''}`} />
@@ -347,7 +347,7 @@ export function SubscriptionsPage({ adminUnlocked }: { adminUnlocked: boolean })
         </div>
         <div className="card p-4">
           <div className="text-xs muted-text">配置保护模式</div>
-          <div className="flex items-center gap-1.5 mt-2">
+          {!adminUnlocked ? <p className="text-sm font-semibold mt-2">{modeMeta.label}</p> : <div className="flex flex-wrap items-center gap-1.5 mt-2">
             <button
               type="button"
               onClick={() => handleSwitchMode('existing_layered')}
@@ -370,11 +370,11 @@ export function SubscriptionsPage({ adminUnlocked }: { adminUnlocked: boolean })
             >
               新机托管
             </button>
-          </div>
+          </div>}
         </div>
       </div>
 
-      {/* Add Subscription Card */}
+      {adminUnlocked && (
       <div className="card p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="text-sm font-semibold flex items-center gap-2">
@@ -511,10 +511,9 @@ export function SubscriptionsPage({ adminUnlocked }: { adminUnlocked: boolean })
             >
               {saving ? '保存中…' : '保存订阅'}
             </button>
-            {!adminUnlocked && <span className="text-xs muted-text">请先在左下角解锁管理模式后操作</span>}
           </div>
         </form>
-      </div>
+      </div>)}
 
       {/* Existing Subscriptions */}
       <div className="space-y-3">
@@ -526,7 +525,7 @@ export function SubscriptionsPage({ adminUnlocked }: { adminUnlocked: boolean })
             <Rss className="h-8 w-8 mx-auto muted-text opacity-50" />
             <div className="text-sm font-medium">尚未添加任何订阅源</div>
             <p className="text-xs muted-text max-w-md mx-auto">
-              添加后，「节点评测」将自动复用这里的节点列表，无需重复填写；后续 Step 2 还将支持一键生成配置并自动回滚。
+              {adminUnlocked ? '添加订阅后，节点评测会自动使用这里的节点。' : '管理员添加订阅后，可在这里查看节点和剩余流量。'}
             </p>
           </div>
         ) : (
@@ -550,6 +549,12 @@ export function SubscriptionsPage({ adminUnlocked }: { adminUnlocked: boolean })
                       <StatusBadge tone="neutral">{src.node_count} 节点</StatusBadge>
                     </div>
                     <div className="flex flex-wrap items-center gap-1.5 text-[11px] muted-text">
+                      {src.usage?.remaining_bytes != null && <StatusBadge tone={src.usage.remaining_bytes ? 'accent' : 'warn'}>剩余 {formatBytes(src.usage.remaining_bytes)}</StatusBadge>}
+                      {src.usage?.expires_at && (
+                        <StatusBadge tone={src.usage.expires_at * 1000 <= Date.now() ? 'bad' : 'neutral'}>
+                          {src.usage.expires_at * 1000 <= Date.now() ? '已过期' : '到期日'} {new Date(src.usage.expires_at * 1000).toLocaleDateString()}
+                        </StatusBadge>
+                      )}
                       <span>上次更新：{src.last_fetched_at ? formatTime(src.last_fetched_at) : '—'}</span>
                       <span>·</span>
                       <span>
@@ -636,14 +641,6 @@ export function SubscriptionsPage({ adminUnlocked }: { adminUnlocked: boolean })
             );
           })
         )}
-      </div>
-
-      {/* Roadmap callout */}
-      <div className="rounded-xl border border-[var(--border)] bg-[var(--surface-muted)] px-4 py-3 text-xs muted-text flex items-start gap-2.5">
-        <Sparkles className="h-4 w-4 text-[var(--accent)] shrink-0 mt-0.5" />
-        <span>
-          这里的订阅库是 DaePulse 的<strong>唯一数据源</strong>：已添加的订阅会自动供「节点评测」使用。下一步（Step 2）将在此基础上增加「一键生成安全基线配置 / 分层热重载与自动回滚」引擎，同时继续严格保护现有 MT6000 生产规则。
-        </span>
       </div>
     </div>
   );

@@ -264,7 +264,7 @@ export function RulesAndGroupsTab({
       <div className="rounded-xl border border-teal-500/35 bg-teal-500/8 px-4 py-3 text-xs text-teal-800 dark:text-teal-200 flex items-center gap-2">
         <ShieldCheck className="h-4 w-4 shrink-0" />
         <span>
-          所有自定义规则与分组均写入 <code className="font-mono">daepulse</code> 受管标记区（位于系统防环与局域网直连之后、默认分流之前），不会改动你手写的其他配置。保存后切回「更新与差异」点击「校验并更新配置」即可安全生效。
+          此处保存会写入受管配置，自动托管可能发布这些改动。仅试算分流时，请使用「规则中心」中的本地草稿。
         </span>
       </div>
 
@@ -277,7 +277,7 @@ export function RulesAndGroupsTab({
               <span>自定义路由规则（{rules.length} 条）</span>
             </h2>
             <p className="text-xs muted-text mt-0.5">
-              自上而下依次匹配，优先级高于默认 geosite 分流；适合快速处理新域名、特定设备或端口分流。
+              按顺序匹配。已有标记区保留原位置，新增标记区优先放在广告阻断规则之后。发布前请核对实际顺序。
             </p>
           </div>
           <button

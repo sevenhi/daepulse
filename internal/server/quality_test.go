@@ -25,7 +25,7 @@ func TestQualityEndpointsRequireAdmin(t *testing.T) {
 
 	// Read-only status endpoints return 200
 	for _, p := range []string{"/api/quality/status", "/api/quality/core/status", "/api/quality/scores", "/api/quality/runs"} {
-		req := httptest.NewRequest(http.MethodGet, p, nil)
+		req := authGet(p, cfg.Auth.AdminToken)
 		rr := httptest.NewRecorder()
 		h.ServeHTTP(rr, req)
 		if rr.Code != http.StatusOK {

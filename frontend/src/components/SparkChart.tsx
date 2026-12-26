@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { formatBytes, formatRate, formatTime } from '../api/client';
 
 export interface DualPoint {
@@ -11,8 +11,8 @@ export function DualAreaChart({
   points,
   labelA,
   labelB,
-  colorA = '#0f766e',
-  colorB = '#2563eb',
+  colorA = 'var(--accent)',
+  colorB = 'var(--upload)',
   unit = 'rate',
   height = 190,
 }: {
@@ -25,9 +25,16 @@ export function DualAreaChart({
   height?: number;
 }) {
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
-  const W = 720;
-  const padL = 62;
-  const padR = 14;
+  const plot = useRef<HTMLDivElement>(null);
+  const [W, setWidth] = useState(720);
+  useEffect(() => {
+    if (!plot.current) return;
+    const observer = new ResizeObserver(([entry]) => setWidth(Math.max(220, entry.contentRect.width)));
+    observer.observe(plot.current);
+    return () => observer.disconnect();
+  }, [points.length > 0]);
+  const padL = W < 460 ? 71 : 82;
+  const padR = 19;
   const padT = 16;
   const padB = 28;
   const fmt = unit === 'rate' ? formatRate : formatBytes;
@@ -51,12 +58,13 @@ export function DualAreaChart({
   const areaA = `${lineA}L${xAt(points.length - 1).toFixed(1)},${(padT + innerH).toFixed(1)}L${xAt(0).toFixed(1)},${(padT + innerH).toFixed(1)}Z`;
 
   const hovered = hoverIdx != null ? points[hoverIdx] : null;
+  const describe = (p: DualPoint) => `${formatTime(p.at)} · ${labelA} ${fmt(p.a)} · ${labelB} ${fmt(p.b)}`;
   const gridTicks = [0, 0.25, 0.5, 0.75, 1];
-  const labelTicks = points.length <= 4 ? points.map((_, i) => i) : [0, Math.floor((points.length - 1) / 3), Math.floor(((points.length - 1) * 2) / 3), points.length - 1];
+  const labelTicks = W < 460 && points.length > 1 ? [0, points.length - 1] : points.length <= 4 ? points.map((_, i) => i) : [0, Math.floor((points.length - 1) / 3), Math.floor(((points.length - 1) * 2) / 3), points.length - 1];
 
   return (
-    <div className="relative select-none">
-      <div className="mb-2 flex items-center gap-4 text-xs muted-text">
+    <div ref={plot} className="relative select-none">
+      <div className="mb-2 flex flex-wrap items-center gap-2 text-xs muted-text">
         <span className="inline-flex items-center gap-1.5">
           <span className="h-2.5 w-2.5 rounded-full" style={{ background: colorA }} />
           {labelA}
@@ -72,6 +80,22 @@ export function DualAreaChart({
         )}
       </div>
       <svg
+        role="slider"
+        tabIndex={0}
+        aria-label={labelA + '和' + labelB + '历史采样'}
+        aria-valuemin={0}
+        aria-valuemax={points.length - 1}
+        aria-valuenow={hovered ? hoverIdx! : points.length - 1}
+        aria-valuetext={describe(hovered ?? points[points.length - 1])}
+        onFocus={() => setHoverIdx(points.length - 1)}
+        onBlur={() => setHoverIdx(null)}
+        onKeyDown={e => {
+          const i = hovered ? hoverIdx! : points.length - 1;
+          const next = { ArrowLeft: i - 1, ArrowRight: i + 1, ArrowDown: i - 1, ArrowUp: i + 1, Home: 0, End: points.length - 1 }[e.key];
+          if (next === undefined) return;
+          e.preventDefault();
+          setHoverIdx(Math.max(0, Math.min(points.length - 1, next)));
+        }}
         viewBox={`0 0 ${W} ${height}`}
         className="w-full h-auto overflow-visible"
         onPointerMove={(e) => {
@@ -94,7 +118,7 @@ export function DualAreaChart({
             <g key={t}>
               <line x1={padL} x2={W - padR} y1={y} y2={y} stroke="var(--border)" strokeDasharray={t === 0 ? undefined : '3 3'} />
               <text x={padL - 8} y={y + 4} textAnchor="end" fontSize="11" fill="var(--text-muted)">
-                {fmt(maxVal * t).replace('/s', '')}
+                {fmt(Math.round(maxVal * t))}
               </text>
             </g>
           );
@@ -106,8 +130,8 @@ export function DualAreaChart({
         ))}
         <path d={areaA} fill={`url(#grad-${unit})`} />
         <path d={lineA} fill="none" stroke={colorA} strokeWidth="2.1" strokeLinejoin="round" />
-        <path d={lineB} fill="none" stroke={colorB} strokeWidth="1.9" strokeLinejoin="round" />
-        {hoverIdx != null && (
+        <path d={lineB} fill="none" stroke={colorB} strokeDasharray="6 3" strokeWidth="1.9" strokeLinejoin="round" />
+        {hovered && hoverIdx != null && (
           <g>
             <line x1={xAt(hoverIdx)} x2={xAt(hoverIdx)} y1={padT} y2={padT + innerH} stroke="var(--border)" strokeWidth="1.5" />
             <circle cx={xAt(hoverIdx)} cy={yAt(points[hoverIdx].a)} r="4" fill={colorA} />

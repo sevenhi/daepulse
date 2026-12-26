@@ -26,7 +26,7 @@ func TestStudioEndpointsReadonlyGuard(t *testing.T) {
 
 	// Candidate endpoint is readable and redacted
 	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/studio/candidate", nil))
+	h.ServeHTTP(rec, authGet("/api/studio/candidate", cfg.Auth.AdminToken))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("GET /api/studio/candidate expected 200, got %d: %s", rec.Code, rec.Body.String())
 	}
@@ -91,12 +91,12 @@ func TestStudioEndpointsReadonlyGuard(t *testing.T) {
 		t.Fatalf("POST /api/studio/geodata/update expected 401 without auth, got %d", rec.Code)
 	}
 	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/studio/rules", nil))
+	h.ServeHTTP(rec, authGet("/api/studio/rules", cfg.Auth.AdminToken))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("GET /api/studio/rules expected 200, got %d", rec.Code)
 	}
 	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/studio/geodata", nil))
+	h.ServeHTTP(rec, authGet("/api/studio/geodata", cfg.Auth.AdminToken))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("GET /api/studio/geodata expected 200, got %d", rec.Code)
 	}

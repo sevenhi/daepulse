@@ -124,12 +124,20 @@ func VerifyBearerHeader(expectedToken, authHeader string) bool {
 	return subtle.ConstantTimeCompare([]byte(expectedToken), []byte(provided)) == 1
 }
 
+// Token sessions expire when either the role credential or the installation secret changes.
+func TokenSessionKey(secret, role, token string) string {
+	if secret == "" || !IsTokenConfigured(token) {
+		return ""
+	}
+	return signPayload(secret, role+"\x00"+token)
+}
+
 func IsAuthorized(r *http.Request, st state.AppState, configToken string) bool {
 	if st.SetupCompleted && st.AuthMode == "lan_open" {
 		return true
 	}
 	if c, err := r.Cookie(CookieName); err == nil {
-		if VerifySessionValue(st.SessionSecret, c.Value, time.Now()) {
+		if VerifySessionValue(st.SessionSecret, c.Value, time.Now()) || VerifySessionValue(TokenSessionKey(st.SessionSecret, "admin", configToken), c.Value, time.Now()) {
 			return true
 		}
 	}

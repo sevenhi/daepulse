@@ -115,15 +115,22 @@ export function GroupsPage({
     });
   }, [detail, query, hideUnavailable, sortBy]);
 
+  const distribution = [0, 0, 0, 0];
+  for (const member of filteredMembers) {
+    const health = member.health.tcp4;
+    const ms = health?.moving_avg_ms ?? health?.latency_ms;
+    distribution[ms == null || health?.state !== 'healthy' ? 3 : ms < 100 ? 0 : ms < 250 ? 1 : 2]++;
+  }
+
   return (
     <div className="space-y-5">
-      <div className="flex flex-wrap items-center justify-between gap-3">
+      <div className="compact-heading flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-xl font-bold tracking-tight">分组与节点</h1>
           <p className="text-xs muted-text mt-0.5">
             {adminUnlocked
               ? '管理模式已解锁：支持一键热切 TCP/UDP 出口（仅内存态，不改动 config.dae）及主动探活。'
-              : '只读模式：右上角或侧栏解锁后可进行节点临时热切与主动探活。'}
+              : '选择策略组查看成员与延迟。切换和探活需管理员权限。'}
           </p>
         </div>
         <button onClick={() => { loadGroups(); if (expandedId) loadDetail(expandedId); }} className="inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-medium pill-surface cursor-pointer">
@@ -139,7 +146,7 @@ export function GroupsPage({
       )}
 
       {/* Group Cards */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3 sm:gap-4">
+      <div className="grid grid-cols-2 xl:grid-cols-4 gap-3 sm:gap-4">
         {groups.map((g) => {
           const active = expandedId === g.id;
           const tcpMs = g.selection.tcp_health?.moving_avg_ms ?? g.selection.tcp_health?.latency_ms;
@@ -156,16 +163,16 @@ export function GroupsPage({
                   setExpandedId(active ? null : g.id);
                 }
               }}
-              className={`card p-4 text-left transition cursor-pointer ${active ? 'ring-2 ring-[var(--accent)]/60' : 'hover:border-[var(--accent)]/50'}`}
+              className={`card min-w-0 p-3 sm:p-4 text-left transition cursor-pointer ${active ? 'ring-2 ring-[var(--accent)]/60' : 'hover:border-[var(--accent)]/50'}`}
             >
-              <div className="flex items-center justify-between gap-2">
-                <span className="font-bold text-sm">{g.name}</span>
+              <div className="flex flex-wrap items-center justify-between gap-1 max-[380px]:flex-col max-[380px]:items-start">
+                <span className="font-bold text-sm truncate max-w-full">{g.name}</span>
                 <span className="inline-flex items-center gap-1 text-[11px] muted-text">
                   {g.member_count} 节点
                   {active ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
                 </span>
               </div>
-              <div className="mt-1 text-[11px] muted-text">{g.policy || 'auto'}</div>
+              <div className="mt-1 text-[11px] truncate muted-text">{g.policy || 'auto'}</div>
               <div className="mt-3 space-y-1.5 text-xs">
                 <div className="flex items-center justify-between gap-2">
                   <span className="muted-text">TCP</span>
@@ -176,7 +183,7 @@ export function GroupsPage({
                   <span className="font-medium truncate">{g.selection.udp_member_name}</span>
                 </div>
               </div>
-              <div className="mt-3 flex items-center justify-between">
+              <div className="mt-3 flex flex-wrap gap-1 items-center justify-between">
                 <StatusBadge tone={latencyTone(tcpMs)}>{tcpMs != null ? `${tcpMs} ms` : '未测'}</StatusBadge>
                 {adminUnlocked && (
                   <button
@@ -203,16 +210,20 @@ export function GroupsPage({
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
               <h2 className="font-semibold text-sm">{detail.name} 成员节点 ({filteredMembers.length}/{detail.members.length})</h2>
-              <p className="text-xs muted-text">策略：{detail.policy || '—'} · 可按健康状态筛选去噪</p>
+              <p className="text-xs muted-text">{detail.policy || '—'} · TCP IPv4 延迟</p>
+              <p className="flex flex-wrap gap-2 mt-2 text-xs muted-text">
+                {['低于 100 ms', '100–249 ms', '250 ms 及以上', '无有效样本'].map((label, i) => (
+                  <span key={label}>{label} <b className="text-[var(--text)]">{distribution[i]}</b></span>
+                ))}</p>
             </div>
             <div className="flex flex-wrap items-center gap-2">
-              <div className="relative">
-                <Search className="h-3.5 w-3.5 muted-text absolute left-2.5 top-2" />
+              <div className="relative min-w-0 max-sm:w-full">
+                <Search className="h-3.5 w-3.5 muted-text absolute left-2.5 top-1/2 -translate-y-1/2" />
                 <input
                   value={query}
                   onChange={(e) => setQuery(e.target.value)}
                   placeholder="搜索节点或协议…"
-                  className="rounded-lg border border-[var(--border)] bg-[var(--surface-muted)] pl-8 pr-3 py-1.5 text-xs outline-none focus:border-[var(--accent)]"
+                  className="w-full rounded-lg border border-[var(--border)] bg-[var(--surface-muted)] pl-8 pr-3 py-1.5 text-xs outline-none focus:border-[var(--accent)]"
                 />
               </div>
               <button

@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useState } from 'react';
-import { apiFetch, getStoredToken, setStoredToken } from '../api/client';
+import { apiFetch } from '../api/client';
 
 export interface AuthStatusResponse {
   setup_completed: boolean;
   auth_mode: 'password' | 'lan_open';
   is_lan_open: boolean;
   authenticated: boolean;
+  can_read: boolean;
+  viewer_token_configured: boolean;
   password_configured: boolean;
   admin_token_configured: boolean;
 }
@@ -24,7 +26,15 @@ export function useAdmin() {
   }, []);
 
   useEffect(() => {
+    try { localStorage.removeItem('daepulse_admin_token'); } catch { /* storage unavailable */ }
     refreshStatus();
+    const sync = () => { if (!document.hidden) void refreshStatus(); };
+    const timer = window.setInterval(sync, 60000);
+    document.addEventListener('visibilitychange', sync);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', sync);
+    };
   }, [refreshStatus]);
 
   const login = useCallback(async (password: string) => {
@@ -37,18 +47,16 @@ export function useAdmin() {
 
   const loginWithToken = useCallback(async (token: string) => {
     const trimmed = token.trim();
-    await apiFetch<{ ok: boolean }>('/api/auth/verify', { method: 'POST', token: trimmed });
-    setStoredToken(trimmed);
+    await apiFetch<{ ok: boolean }>('/api/auth/token', { method: 'POST', token: trimmed });
     await refreshStatus();
   }, [refreshStatus]);
 
   const logout = useCallback(async () => {
-    setStoredToken('');
     await apiFetch('/api/auth/logout', { method: 'POST' }).catch(() => {});
     await refreshStatus();
   }, [refreshStatus]);
 
-  const hasStoredToken = Boolean(getStoredToken());
+
 
   return {
     loaded: status !== null,
@@ -57,8 +65,8 @@ export function useAdmin() {
     isLanOpen: status?.is_lan_open ?? false,
     unlocked: status?.authenticated ?? false,
     passwordConfigured: status?.password_configured ?? false,
-    tokenConfigured: status?.admin_token_configured ?? false,
-    hasStoredToken,
+    tokenConfigured: Boolean(status?.admin_token_configured || status?.viewer_token_configured),
+    canRead: status?.can_read ?? false,
     login,
     loginWithToken,
     logout,

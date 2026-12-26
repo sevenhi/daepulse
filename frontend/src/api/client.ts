@@ -6,25 +6,6 @@ export class ApiError extends Error {
   }
 }
 
-const TOKEN_KEY = 'daepulse_admin_token';
-
-export function getStoredToken(): string {
-  try {
-    return localStorage.getItem(TOKEN_KEY) || '';
-  } catch {
-    return '';
-  }
-}
-
-export function setStoredToken(token: string): void {
-  try {
-    if (token) localStorage.setItem(TOKEN_KEY, token);
-    else localStorage.removeItem(TOKEN_KEY);
-  } catch {
-    // ignore storage errors
-  }
-}
-
 export async function apiFetch<T>(
   path: string,
   options: RequestInit & { token?: string } = {},
@@ -34,7 +15,7 @@ export async function apiFetch<T>(
   if (rest.body && !hdrs.has('Content-Type')) {
     hdrs.set('Content-Type', 'application/json');
   }
-  const auth = token ?? getStoredToken();
+  const auth = token;
   if (auth) {
     hdrs.set('Authorization', `Bearer ${auth}`);
   }

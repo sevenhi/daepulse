@@ -6,9 +6,9 @@ import (
 )
 
 var (
-	uuidRe         = regexp.MustCompile(`(?i)[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}`)
-	ipv4Re         = regexp.MustCompile(`\b(?:\d{1,3}\.){3}\d{1,3}\b`)
-	proxySchemeRe  = regexp.MustCompile(`(?i)\b(?:ss|vless|vmess|trojan|anytls|hysteria2|hy2|tuic)://`)
+	uuidRe        = regexp.MustCompile(`(?i)[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}`)
+	ipv4Re        = regexp.MustCompile(`\b(?:\d{1,3}\.){3}\d{1,3}\b`)
+	proxySchemeRe = regexp.MustCompile(`(?i)\b(?:ss|vless|vmess|trojan|anytls|hysteria2|hy2|tuic)://`)
 )
 
 // RunInvariantLint executes the 8 mandatory safety checks on a candidate or redacted config preview.
@@ -37,7 +37,23 @@ func RunInvariantLint(cfgText, previewText string, pinnedAINodes []string, exist
 	})
 
 	// 3. Google AI fallback
-	googleOK := strings.Contains(lower, "geosite: google") && strings.Contains(lower, "ai_service")
+	routes := routeLines(lower)
+	googleOK := false
+scanGoogle:
+	for _, line := range routes {
+		if strings.HasPrefix(line, "fallback:") {
+			break
+		}
+		cond, action, ok := strings.Cut(line, "->")
+		if ok && strings.HasPrefix(cond, "domain(") && strings.HasSuffix(cond, ")") {
+			for _, entry := range strings.Split(cond[7:len(cond)-1], ",") {
+				if entry == "geosite:google" {
+					googleOK = action == "ai_service"
+					break scanGoogle
+				}
+			}
+		}
+	}
 	checks = append(checks, LintCheck{
 		ID:       "google_ai_fallback",
 		Title:    "Google 全域名兜底 AI 组",
@@ -47,7 +63,7 @@ func RunInvariantLint(cfgText, previewText string, pinnedAINodes []string, exist
 	})
 
 	// 4. DSCP bypass for DaePulse quality prober
-	dscpOK := strings.Contains(lower, "dscp(4)") && strings.Contains(lower, "must_direct")
+	dscpOK := hasRoute(routes, "dscp(4)->must_direct")
 	checks = append(checks, LintCheck{
 		ID:       "dscp_bypass",
 		Title:    "评测直连防套娃 (DSCP 4)",
@@ -57,7 +73,7 @@ func RunInvariantLint(cfgText, previewText string, pinnedAINodes []string, exist
 	})
 
 	// 5. CN & Private direct
-	cnOK := strings.Contains(lower, "geoip: private") && strings.Contains(lower, "geoip: cn")
+	cnOK := hasRoute(routes, "dip(geoip:private)&&!dport(53)->must_direct") && hasRoute(routes, "dip(geoip:cn)&&!dport(53)->must_direct")
 	checks = append(checks, LintCheck{
 		ID:       "cn_private_direct",
 		Title:    "内网与国内直连",
@@ -94,7 +110,7 @@ func RunInvariantLint(cfgText, previewText string, pinnedAINodes []string, exist
 	})
 
 	// 7. Tailscale UDP direct
-	tsOK := strings.Contains(lower, "tailscaled") && strings.Contains(lower, "must_direct")
+	tsOK := hasRoute(routes, "pname(tailscaled)&&l4proto(udp)->must_direct")
 	checks = append(checks, LintCheck{
 		ID:       "tailscale_udp_direct",
 		Title:    "Tailscale UDP 直连",
@@ -123,7 +139,48 @@ func RunInvariantLint(cfgText, previewText string, pinnedAINodes []string, exist
 		Detail:   detailBool(safePreview, "脱敏预览不含明文 URI、UUID 或节点 IP", "预览文本中检测到潜在敏感地址或凭据"),
 	})
 
+	if !existingMode {
+		request := ""
+		if a, b, found := findBlockBounds(lower, "dns"); found {
+			dns := lower[a+1 : b]
+			if x, y, ok := findNestedBlockBounds(dns, "request"); ok {
+				request = dns[x+1 : y]
+			}
+		}
+		ok := hasRoute(cleanLines(request), "qname(geosite:category-ads-all)->reject") && hasRoute(routes, "domain(geosite:category-ads-all)->block")
+		checks = append(checks, LintCheck{ID: "starter_ads", Title: "新机双层广告防护", Required: true, Status: statusBool(ok, true), Detail: detailBool(ok, "DNS 拒绝与路由拦截均已配置", "新机模板缺少广告防护")})
+	}
 	return checks
+}
+
+func cleanLines(text string) []string {
+	var out []string
+	for _, line := range strings.Split(text, "\n") {
+		line, _, _ = strings.Cut(line, "#")
+		if v := strings.Join(strings.Fields(line), ""); v != "" {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+func routeLines(text string) []string {
+	a, b, ok := findBlockBounds(text, "routing")
+	if !ok {
+		return nil
+	}
+	return cleanLines(text[a+1 : b])
+}
+func hasRoute(lines []string, rule string) bool {
+	cond, _, _ := strings.Cut(rule, "->")
+	for _, line := range lines {
+		if strings.HasPrefix(line, "fallback:") {
+			return false
+		}
+		if strings.HasPrefix(line, cond+"->") {
+			return line == rule
+		}
+	}
+	return false
 }
 
 func statusBool(ok, required bool) string {

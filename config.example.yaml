@@ -18,8 +18,9 @@ dae:
   node_cache_ttl_seconds: 60
 
 auth:
-  # Required for Phase 2 runtime actions (node switch, close conn, flush DNS cache, probes, refresh).
-  # Read-only monitoring & read-only diagnostics work without a token.
+  # Optional read-only monitoring credential, distinct from admin_token.
+  viewer_token: ""
+  # Optional administrator credential.
   # Generate with: python3 -c "import secrets; print(secrets.token_urlsafe(24))"
   admin_token: "change-me-to-a-long-random-token"
 
@@ -51,3 +52,8 @@ infra:
 
 storage:
   sqlite_path: "data/daepulse.sqlite"
+
+studio:
+  deploy_mode: readonly
+  # Manual rule changes require an explicitly enabled local target without a manager script.
+  routing_changes: false
