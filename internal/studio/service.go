@@ -91,12 +91,12 @@ func (s *Service) Rebuild(ctx context.Context) CandidateReport {
 
 	var pinnedAI []string
 	var recs []quality.GroupRecommendation
-	publishMode := "assisted"
+	publishMode := "manual"
 	if s.quality != nil {
 		pol := s.quality.PublicPolicy()
 		pinnedAI = pol.PinnedAINodes
-		if pol.PublishMode != "" {
-			publishMode = pol.PublishMode
+		if pol.PublishMode == "auto_safe" {
+			publishMode = "auto_safe"
 		}
 		recs = s.quality.Status().Recommendations
 	}
@@ -161,16 +161,13 @@ func (s *Service) Rebuild(ctx context.Context) CandidateReport {
 
 	st := s.state.Get()
 	targetOK := rb.DeployEnabled && rb.State != "READONLY"
-	publishAllowed := publishMode != "manual"
 	targetReachable := rb.State != "ERROR"
 	needUpdate := configMode != subscriptions.ConfigModeExistingLayered || hasChanges
-	deployReady := targetOK && publishAllowed && targetReachable && allRequiredOK && needUpdate
+	deployReady := targetOK && targetReachable && allRequiredOK && needUpdate
 	blockMsg := ""
 	switch {
 	case !targetOK:
 		blockMsg = "未配置路由器写入目标（deploy_mode: readonly），仅支持只读预览"
-	case !publishAllowed:
-		blockMsg = "当前为「仅评测预览」模式，切换为「手动确认更新」或「评测后自动更新」后即可写入配置"
 	case !targetReachable:
 		if strings.TrimSpace(rb.Detail) != "" {
 			blockMsg = rb.Detail

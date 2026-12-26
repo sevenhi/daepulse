@@ -339,7 +339,7 @@ export interface QualityStatus {
   schedule_interval_h: number;
   blackout_windows: string[];
   in_blackout_now: boolean;
-  publish_mode: 'auto_safe' | 'assisted' | 'manual';
+  publish_mode: 'auto_safe' | 'manual';
   substore_configured: boolean;
   subscription_count?: number;
   total_scored: number;
@@ -361,7 +361,7 @@ export interface QualityPolicy {
   schedule_time_hhmm: string;
   schedule_interval_h: number;
   blackout_windows: string[];
-  publish_mode: 'auto_safe' | 'assisted' | 'manual';
+  publish_mode: 'auto_safe' | 'manual';
   excluded_ai_countries: string[];
   pinned_ai_nodes: string[];
   min_score_delta: number;
@@ -476,7 +476,7 @@ export interface StudioRollbackInfo {
 export interface StudioCandidateReport {
   generated_at: string;
   config_mode: 'fresh_managed' | 'existing_layered';
-  publish_mode?: 'auto_safe' | 'assisted' | 'manual';
+  publish_mode?: 'auto_safe' | 'manual';
   auto_paused?: boolean;
   auto_pause_reason?: string;
   last_auto_publish_at?: string;

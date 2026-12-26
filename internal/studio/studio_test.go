@@ -103,7 +103,7 @@ func TestPublishBlockedWhenReadonlyOrStale(t *testing.T) {
 		t.Fatalf("expected publish blocked when deploy_mode=readonly")
 	}
 
-	// Blocked when publish_mode == manual
+	// Manual mode ALLOWS manual Publish (when target configured) and blocks MaybeAutoPublish
 	dirManual := t.TempDir()
 	qmManual, err := quality.NewManager(dirManual, config.QualityConfig{Enabled: true}, nil)
 	if err != nil {
@@ -116,24 +116,27 @@ func TestPublishBlockedWhenReadonlyOrStale(t *testing.T) {
 	}
 	svcManual := NewService(config.StudioConfig{DeployMode: "ssh_manager", SSHCommand: []string{"echo"}}, nil, qmManual, nil, dirManual)
 	svcManual.SetDeployer(mockDeployer{state: "SYNCED"})
-	if _, err := svcManual.Publish(context.Background()); err == nil {
-		t.Fatalf("expected publish blocked when publish_mode=manual")
+	if res, err := svcManual.Publish(context.Background()); err != nil || !res.OK {
+		t.Fatalf("expected manual publish allowed when publish_mode=manual, got res=%+v err=%v", res, err)
+	}
+	if ok, reason := svcManual.MaybeAutoPublish(context.Background(), quality.QualityRun{}); ok {
+		t.Fatalf("expected MaybeAutoPublish blocked in manual mode, got ok=%v reason=%q", ok, reason)
 	}
 
-	// Allowed when rollback-status is STALE and publish_mode == assisted
+	// Allowed when rollback-status is STALE and publish_mode == manual
 	dirStale := t.TempDir()
 	qmStale, err := quality.NewManager(dirStale, config.QualityConfig{Enabled: true}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	pol2 := qmStale.Store().Policy()
-	pol2.PublishMode = "assisted"
+	pol2.PublishMode = "manual"
 	if err := qmStale.Store().SavePolicy(pol2); err != nil {
 		t.Fatal(err)
 	}
 	svc2 := NewService(config.StudioConfig{DeployMode: "ssh_manager", SSHCommand: []string{"echo"}}, nil, qmStale, nil, dirStale)
 	svc2.SetDeployer(mockDeployer{state: "STALE"})
 	if res, err := svc2.Publish(context.Background()); err != nil || !res.OK {
-		t.Fatalf("expected publish allowed when STALE in assisted mode, got res=%+v err=%v", res, err)
+		t.Fatalf("expected publish allowed when STALE in manual mode, got res=%+v err=%v", res, err)
 	}
 }

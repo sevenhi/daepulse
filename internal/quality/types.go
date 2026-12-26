@@ -18,7 +18,7 @@ type Policy struct {
 	ScheduleTimeHHMM    string   `json:"schedule_time_hhmm"`   // default "03:00"
 	ScheduleIntervalH   int      `json:"schedule_interval_h"`  // default 168
 	BlackoutWindows     []string `json:"blackout_windows"`     // default ["19:30-23:30"]
-	PublishMode         string   `json:"publish_mode"`         // "auto_safe" | "assisted" | "manual"
+	PublishMode         string   `json:"publish_mode"`         // "auto_safe" | "manual"
 	ExcludedAICountries []string `json:"excluded_ai_countries"`// default ["HK","CN","RU","MO"]
 	PinnedAINodes       []string `json:"pinned_ai_nodes"`      // default ["SELF_SG_GCP_01"]
 	MinScoreDelta       float64  `json:"min_score_delta"`      // default 15
@@ -55,7 +55,7 @@ func DefaultPolicy(cfg config.QualityConfig) Policy {
 		ScheduleTimeHHMM:    "03:00",
 		ScheduleIntervalH:   168,
 		BlackoutWindows:     []string{"19:30-23:30"},
-		PublishMode:         "assisted",
+		PublishMode:         "manual",
 		ExcludedAICountries: []string{"HK", "CN", "RU", "MO"},
 		PinnedAINodes:       []string{"SELF_SG_GCP_01"},
 		MinScoreDelta:       15,
@@ -90,9 +90,11 @@ func (p *Policy) Normalize() {
 		p.ScheduleIntervalH = 168
 	}
 	switch p.PublishMode {
-	case "auto_safe", "assisted", "manual":
+	case "auto_safe":
+	case "manual", "assisted":
+		p.PublishMode = "manual"
 	default:
-		p.PublishMode = "assisted"
+		p.PublishMode = "manual"
 	}
 	if p.MinScoreDelta <= 0 {
 		p.MinScoreDelta = 15
