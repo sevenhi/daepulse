@@ -182,6 +182,9 @@ export interface DnsCacheEntry {
 export interface TelemetrySummary {
   enabled: boolean;
   available: boolean;
+  builtin?: boolean;
+  can_toggle?: boolean;
+  interval_minutes?: number;
   generated_at?: number;
   snapshot_count?: number;
   last_attempt_failed?: boolean;

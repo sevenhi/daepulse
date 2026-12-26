@@ -21,7 +21,7 @@ import (
 
 const (
 	minDiskFreeMB   = 150
-	minMemAvailMB   = 256
+	minMemAvailMB   = 128
 	maxArchiveBytes = 100 * 1024 * 1024
 )
 
@@ -34,25 +34,49 @@ func DefaultMirrors() []MirrorPreset {
 	}
 }
 
-func CoreCatalog() []CoreCatalogEntry {
+func isMuslSystem() bool {
+	musl, _ := filepath.Glob("/lib/ld-musl-*.so*")
+	if len(musl) == 0 {
+		return false
+	}
+	gnu1, _ := filepath.Glob("/lib/ld-linux*.so*")
+	gnu2, _ := filepath.Glob("/lib64/ld-linux*.so*")
+	return len(gnu1) == 0 && len(gnu2) == 0
+}
+
+func coreCatalogFor(musl bool) []CoreCatalogEntry {
+	sbAMD64URL := "https://github.com/SagerNet/sing-box/releases/download/v1.14.11/sing-box-1.14.11-linux-amd64.tar.gz"
+	sbAMD64SHA := "4ee312005becc6cdb9315508f42238d2908eac62cde895d2000aa278ec7feeec"
+	sbARM64URL := "https://github.com/SagerNet/sing-box/releases/download/v1.14.11/sing-box-1.14.11-linux-arm64.tar.gz"
+	sbARM64SHA := "ec4d676f4f92b6f75065eb9b8e5ea9a3f4181d0624ba1517b5bebd4409bf4182"
+	sbAMD64Note := "推荐，兼容 Xray v26 REALITY 与 AnyTLS"
+	sbARM64Note := "适用于 ARM64 Linux / 软路由"
+	if musl {
+		sbAMD64URL = "https://github.com/SagerNet/sing-box/releases/download/v1.14.11/sing-box-1.14.11-linux-amd64-musl.tar.gz"
+		sbAMD64SHA = "95f82cd869cb8589c8f76964bfb9d6ec9eb60cfc16bcaf6ba9c16cba5378036e"
+		sbARM64URL = "https://github.com/SagerNet/sing-box/releases/download/v1.14.11/sing-box-1.14.11-linux-arm64-musl.tar.gz"
+		sbARM64SHA = "e3baa266d0cdc3e893802c49464455fc043cf0e2712946ea438d01aad2a0624a"
+		sbAMD64Note = "推荐（musl 版本，适配 OpenWrt / Alpine），兼容 Xray v26 REALITY 与 AnyTLS"
+		sbARM64Note = "推荐（musl 版本，适配 OpenWrt / GL-MT6000 等 ARM64 路由器）"
+	}
 	return []CoreCatalogEntry{
 		{
 			Type:          "sing-box",
 			Version:       "v1.14.11",
 			Arch:          "amd64",
-			URL:           "https://github.com/SagerNet/sing-box/releases/download/v1.14.11/sing-box-1.14.11-linux-amd64.tar.gz",
-			ArchiveSHA256: "4ee312005becc6cdb9315508f42238d2908eac62cde895d2000aa278ec7feeec",
+			URL:           sbAMD64URL,
+			ArchiveSHA256: sbAMD64SHA,
 			Status:        "supported",
-			Note:          "推荐，兼容 Xray v26 REALITY 与 AnyTLS",
+			Note:          sbAMD64Note,
 		},
 		{
 			Type:          "sing-box",
 			Version:       "v1.14.11",
 			Arch:          "arm64",
-			URL:           "https://github.com/SagerNet/sing-box/releases/download/v1.14.11/sing-box-1.14.11-linux-arm64.tar.gz",
-			ArchiveSHA256: "ec4d676f4f92b6f75065eb9b8e5ea9a3f4181d0624ba1517b5bebd4409bf4182",
+			URL:           sbARM64URL,
+			ArchiveSHA256: sbARM64SHA,
 			Status:        "supported",
-			Note:          "适用于 ARM64 Linux / 软路由",
+			Note:          sbARM64Note,
 		},
 		{
 			Type:          "mihomo",
@@ -75,6 +99,10 @@ func CoreCatalog() []CoreCatalogEntry {
 	}
 }
 
+func CoreCatalog() []CoreCatalogEntry {
+	return coreCatalogFor(isMuslSystem())
+}
+
 func isSupportedCoreType(coreType string) bool {
 	return coreType == "mihomo" || coreType == "sing-box"
 }
@@ -87,11 +115,11 @@ func CheckResources(dataDir string) HostResources {
 	rec := diskOK && memOK
 	msg := "设备资源充足，可流畅运行 300+ 节点评测"
 	if !diskOK && !memOK {
-		msg = fmt.Sprintf("磁盘（剩余 %d MB）与内存（可用 %d MB）偏紧，建议在旁路主机运行", disk, mem)
+		msg = fmt.Sprintf("磁盘（剩余 %d MB）与内存（可用 %d MB）偏紧，建议将评测并发批次调低至 5–10", disk, mem)
 	} else if !diskOK {
 		msg = fmt.Sprintf("剩余磁盘仅 %d MB（建议 ≥ %d MB），暂不建议下载评测内核", disk, minDiskFreeMB)
 	} else if !memOK {
-		msg = fmt.Sprintf("可用内存仅 %d MB（建议 ≥ %d MB），暂不建议在本机跑全量测速", mem, minMemAvailMB)
+		msg = fmt.Sprintf("可用内存仅 %d MB（建议 ≥ %d MB），建议将评测并发批次调低至 5–10", mem, minMemAvailMB)
 	}
 	return HostResources{
 		FreeDiskMB:  disk,

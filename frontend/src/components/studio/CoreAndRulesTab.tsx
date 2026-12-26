@@ -351,7 +351,7 @@ export function CoreAndRulesTab({
               <Gauge className={`h-4 w-4 ${res.mem_ok ? 'text-emerald-500' : 'text-amber-500'}`} />
               <div className="text-xs">
                 <div className="font-semibold">可用内存：{res.avail_mem_mb >= 0 ? `${res.avail_mem_mb} MB` : '未知'}</div>
-                <div className="muted-text">{res.mem_ok ? `架构 ${res.os}/${res.arch}，可流畅运行` : '内存偏紧，建议在旁路主机运行'}</div>
+                <div className="muted-text">{res.mem_ok ? `架构 ${res.os}/${res.arch}，可流畅运行` : '内存偏紧，建议调低并发批次'}</div>
               </div>
             </div>
           </div>

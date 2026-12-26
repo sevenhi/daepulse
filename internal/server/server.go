@@ -112,12 +112,15 @@ func New(cfg *config.Config, st *state.Store, distFS fs.FS) *Server {
 		})
 	}
 
+	tel := telemetry.NewAdapter(cfg.Telemetry, telemetry.WithDataDir(cfg.ResolvedDataDir()), telemetry.WithDAEClient(daeCli))
+	tel.Start()
+
 	s := &Server{
 		cfg:       cfg,
 		store:     st,
 		dae:       daeCli,
 		devices:   devices.NewResolver(cfg.Devices.Aliases, snap.DeviceAliases, cfg.Devices.DHCPCmd, cfg.Devices.DHCPCacheTTLSeconds),
-		telemetry: telemetry.NewAdapter(cfg.Telemetry),
+		telemetry: tel,
 		quality:   qm,
 		subs:      subsMgr,
 		studio:    studioSvc,
@@ -141,6 +144,9 @@ func (s *Server) Close() {
 	}
 	if s.studio != nil {
 		s.studio.Stop()
+	}
+	if s.telemetry != nil {
+		s.telemetry.Stop()
 	}
 }
 
@@ -200,6 +206,7 @@ func (s *Server) routes() {
 	// Telemetry
 	m.HandleFunc("GET /api/telemetry/summary", s.requireRead(s.handleTelemetrySummary))
 	m.HandleFunc("GET /api/telemetry/probes", s.requireRead(s.handleTelemetryProbes))
+	m.HandleFunc("PUT /api/telemetry/config", s.requireAdmin(s.handleTelemetryConfig))
 	m.HandleFunc("POST /api/actions/refresh", s.requireAdmin(s.handleRefresh))
 
 	// Unified Subscriptions
@@ -1524,6 +1531,30 @@ func (s *Server) handleTelemetrySummary(w http.ResponseWriter, _ *http.Request) 
 
 func (s *Server) handleTelemetryProbes(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, s.telemetry.GetProbes())
+}
+
+func (s *Server) handleTelemetryConfig(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Enabled         bool `json:"enabled"`
+		IntervalMinutes int  `json:"interval_minutes"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"detail": "请求参数格式错误"})
+		return
+	}
+	rc, err := s.telemetry.SetRuntimeConfig(r.Context(), body.Enabled, body.IntervalMinutes)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"detail": err.Error()})
+		return
+	}
+	s.store.RecordAudit("telemetry.config", "builtin", "ok", auth.ClientIP(r), map[string]any{
+		"enabled":          rc.Enabled,
+		"interval_minutes": rc.IntervalMinutes,
+	})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"config":  rc,
+		"summary": s.telemetry.GetSummary(s.dae.ResolveMemberName),
+	})
 }
 
 func (s *Server) handleRefresh(w http.ResponseWriter, r *http.Request) {

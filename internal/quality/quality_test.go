@@ -186,3 +186,30 @@ func TestNextScheduledRunAndBlackout(t *testing.T) {
 		t.Fatal("expected disabled policy to have no scheduled run")
 	}
 }
+
+func TestCoreCatalogMuslAndGlibc(t *testing.T) {
+	musl := coreCatalogFor(true)
+	glibc := coreCatalogFor(false)
+	for _, e := range musl {
+		if e.Type != "sing-box" {
+			continue
+		}
+		if !strings.Contains(e.URL, "-musl.tar.gz") || len(e.ArchiveSHA256) != 64 {
+			t.Fatalf("expected musl sing-box URL & sha256, got %+v", e)
+		}
+		if e.Arch == "arm64" && e.ArchiveSHA256 != "e3baa266d0cdc3e893802c49464455fc043cf0e2712946ea438d01aad2a0624a" {
+			t.Fatalf("unexpected arm64 musl sha256: %s", e.ArchiveSHA256)
+		}
+		if e.Arch == "amd64" && e.ArchiveSHA256 != "95f82cd869cb8589c8f76964bfb9d6ec9eb60cfc16bcaf6ba9c16cba5378036e" {
+			t.Fatalf("unexpected amd64 musl sha256: %s", e.ArchiveSHA256)
+		}
+	}
+	for _, e := range glibc {
+		if e.Type != "sing-box" {
+			continue
+		}
+		if strings.Contains(e.URL, "-musl.tar.gz") {
+			t.Fatalf("expected glibc sing-box URL, got %+v", e)
+		}
+	}
+}

@@ -38,6 +38,8 @@ export default function RulesPage({
   const [scope, setScope] = useState<(typeof keys)[number]>('traffic');
   const [query, setQuery] = useState('');
   const [test, setTest] = useState('');
+  const [svcFilter, setSvcFilter] = useState('');
+  const [onlyModified, setOnlyModified] = useState(false);
   const [epoch, reload] = useState(0);
   const [catalog, setCatalog] = useState<Catalog>();
   const [draft, setDraft] = useState<Draft>();
@@ -171,6 +173,30 @@ export default function RulesPage({
     ? referenced([...live.traffic, ...live.request, ...live.response].map((r) => r.expression).join(' '))
     : [];
   const unverified = referenced(after.join(' ')).filter((tag) => !observed.includes(tag));
+  const modifiedCount =
+    draft && catalog
+      ? catalog.services.filter((r) => (draft.targets[r.id] || r.target) !== r.target).length
+      : 0;
+  const serviceGroups = (() => {
+    if (!catalog || !draft) return [];
+    const aiIDs = new Set(['gemini', 'openai', 'claude', 'cursor', 'cn_ai', 'google_account', 'google_other']);
+    const streamIDs = new Set(['youtube', 'netflix', 'disney', 'spotify', 'bahamut']);
+    const q = svcFilter.trim().toLowerCase();
+    const visible = catalog.services.filter((r) => {
+      const cur = draft.targets[r.id] || r.target;
+      if (onlyModified && cur === r.target) return false;
+      if (q && !r.name.toLowerCase().includes(q) && !r.match.toLowerCase().includes(q)) return false;
+      return true;
+    });
+    const ai = visible.filter((r) => aiIDs.has(r.id) || r.target === 'ai_service');
+    const stream = visible.filter((r) => !ai.includes(r) && (streamIDs.has(r.id) || r.target === 'streaming'));
+    const other = visible.filter((r) => !ai.includes(r) && !stream.includes(r));
+    return [
+      { key: 'ai', title: 'AI 服务', items: ai },
+      { key: 'stream', title: '流媒体', items: stream },
+      { key: 'other', title: '开发与常用', items: other },
+    ].filter((g) => g.items.length > 0);
+  })();
   return (
     <div className="rule-center space-y-4">
       <header className="flex justify-between gap-3 items-center">
@@ -314,8 +340,14 @@ export default function RulesPage({
         <>
           <div className="flex flex-wrap gap-2 items-center justify-between">
             <div>
-              <strong>分流草稿{dirty ? ' · 未保存' : ''}</strong>
-              <p className="muted-text text-xs mt-1">基于新机模板。转到配置管理后，可选择要合并的项目。</p>
+              <div className="flex items-center gap-2 flex-wrap">
+                <strong>分流策略编辑</strong>
+                {modifiedCount > 0 && <StatusBadge tone="info">已修改 {modifiedCount} 项</StatusBadge>}
+                {dirty && <StatusBadge tone="warn">未保存</StatusBadge>}
+              </div>
+              <p className="muted-text text-xs mt-1">
+                调整常见服务的出口分组、广告拦截或 QUIC 策略；修改后点「保存并应用」预览差异并安全写入 DAE。
+              </p>
             </div>
             <div className="flex flex-wrap gap-2">
               {onReview && (
@@ -326,13 +358,13 @@ export default function RulesPage({
                     if (save()) onReview(draft, catalog.services);
                   }}
                 >
-                  保存并审查变更 <ArrowRight size={15} />
+                  保存并应用 <ArrowRight size={15} />
                 </button>
               )}
               <button
                 className="rc-btn pill-surface"
                 onClick={() => {
-                  if (confirm('将编辑区恢复为新机默认值？保存后才会覆盖浏览器草稿。'))
+                  if (confirm('将编辑区恢复为默认策略？保存后才会覆盖本地缓存。'))
                     change(catalog.defaults);
                 }}
               >
@@ -340,7 +372,7 @@ export default function RulesPage({
               </button>
               <button className="rc-btn pill-surface" disabled={!plan || !!error} onClick={save}>
                 <Save size={15} />
-                保存草稿
+                暂存
               </button>
             </div>
           </div>
@@ -350,58 +382,32 @@ export default function RulesPage({
             </p>
           )}
           {tab === 1 && (
-            <>
-              <section className="card p-4">
-                <h2>服务出口</h2>
-                <p className="muted-text mt-1 mb-3">
-                  下拉框编辑新机模板。线上参考仅列出含相同条件的独立域名规则，不代表所有流量的实际出口。
-                </p>
-                {catalog.services.map((r) => (
-                  <div key={r.id} className="rc-route">
-                    <div>
-                      <details>
-                        <summary>{r.name}</summary>
-                        <code>{r.match}</code>
-                      </details>
-                      <p className="text-xs mt-1 muted-text">
-                        线上参考 · {live ? relatedRules(r, live.traffic) || '无显式对应项' : unknown}
-                      </p>
-                    </div>
-                    <select
-                      aria-label={r.name + '出口'}
-                      value={draft.targets[r.id] || r.target}
-                      onChange={(e) => change({ targets: { ...draft.targets, [r.id]: e.target.value } })}
-                    >
-                      {[...new Set([...actions, draft.targets[r.id] || r.target])].map((a) => (
-                        <option key={a} value={a}>
-                          {labels[a]}
-                          {!actions.includes(a) ? '（缺少节点）' : ''}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                ))}
-              </section>
-              <section className="card p-4 space-y-3">
-                <h2>可选出口组</h2>
-                <p className="muted-text">
-                  输入新机配置中的节点别名，以逗号分隔。留空不生成该组。导出前请核对别名。
-                </p>
-                {extras.map((k) => (
-                  <label key={k} className="rc-route">
-                    {labels[k]}
-                    <input
-                      value={draft.groups[k] || ''}
-                      placeholder="例如 SG_01, JP_02"
-                      onChange={(e) => change({ groups: { ...draft.groups, [k]: e.target.value } })}
-                    />
-                  </label>
-                ))}
-              </section>
-              <section className="card p-4">
-                <label className="rc-route">
-                  QUIC 限制
-                  <select value={draft.quic} onChange={(e) => change({ quic: e.target.value })}>
+            <div className="space-y-3">
+              <section className="card p-3.5 flex flex-wrap items-center gap-2.5 justify-between">
+                <div className="flex flex-wrap items-center gap-2 flex-1 min-w-[200px]">
+                  <input
+                    type="search"
+                    value={svcFilter}
+                    aria-label="筛选服务"
+                    placeholder="筛选服务或域名…"
+                    onChange={(e) => setSvcFilter(e.target.value)}
+                  />
+                  <button
+                    type="button"
+                    aria-pressed={onlyModified}
+                    onClick={() => setOnlyModified((v) => !v)}
+                    className={'rc-btn shrink-0 ' + (onlyModified ? 'accent-badge' : 'pill-surface muted-text')}
+                  >
+                    仅看已修改{modifiedCount > 0 ? ` (${modifiedCount})` : ''}
+                  </button>
+                </div>
+                <label className="flex items-center gap-2 text-xs shrink-0">
+                  <span className="muted-text whitespace-nowrap">QUIC 限制</span>
+                  <select
+                    className="!w-auto min-w-[8.5rem]"
+                    value={draft.quic}
+                    onChange={(e) => change({ quic: e.target.value })}
+                  >
                     {Object.entries(modes).map(([k, n]) => (
                       <option key={k} value={k}>
                         {n}
@@ -410,9 +416,9 @@ export default function RulesPage({
                   </select>
                 </label>
                 {draft.quic === 'selected' && (
-                  <div className="grid sm:grid-cols-2">
+                  <div className="w-full pt-2 border-t border-[var(--border)] grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-x-3">
                     {catalog.services.map((r) => (
-                      <label className="rc-check" key={r.id}>
+                      <label className="rc-check text-xs" key={r.id}>
                         <input
                           type="checkbox"
                           checked={draft.limited.includes(r.id)}
@@ -430,7 +436,86 @@ export default function RulesPage({
                   </div>
                 )}
               </section>
-            </>
+
+              {serviceGroups.length === 0 ? (
+                <p className="card p-4 muted-text text-sm">没有匹配的服务项</p>
+              ) : (
+                serviceGroups.map((group) => (
+                  <section key={group.key} className="card p-4 space-y-2.5">
+                    <div className="flex items-center justify-between">
+                      <h2>{group.title}</h2>
+                      <span className="text-xs muted-text">{group.items.length} 项</span>
+                    </div>
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                      {group.items.map((r) => {
+                        const cur = draft.targets[r.id] || r.target;
+                        const changed = cur !== r.target;
+                        return (
+                          <div
+                            key={r.id}
+                            className={`rounded-xl border px-3 py-2.5 space-y-1.5 ${
+                              changed
+                                ? 'border-[var(--accent)]/60 bg-[var(--accent)]/5'
+                                : 'border-[var(--border)] bg-[var(--surface-muted)]/40'
+                            }`}
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <div className="flex items-center gap-1.5 min-w-0">
+                                <span className="font-medium truncate">{r.name}</span>
+                                {changed && <StatusBadge tone="info">已改</StatusBadge>}
+                              </div>
+                              <select
+                                className="!w-auto min-w-[7.5rem] !py-1.5 text-xs shrink-0"
+                                aria-label={r.name + '出口'}
+                                value={cur}
+                                onChange={(e) =>
+                                  change({ targets: { ...draft.targets, [r.id]: e.target.value } })
+                                }
+                              >
+                                {[...new Set([...actions, cur])].map((a) => (
+                                  <option key={a} value={a}>
+                                    {labels[a]}
+                                    {!actions.includes(a) ? '（缺少节点）' : ''}
+                                  </option>
+                                ))}
+                              </select>
+                            </div>
+                            <details>
+                              <summary className="text-xs muted-text">规则详情</summary>
+                              <div className="mt-1.5 space-y-1 text-xs">
+                                <code className="block muted-text">{r.match}</code>
+                                <p className="muted-text">
+                                  线上参考 · {live ? relatedRules(r, live.traffic) || '无显式对应项' : unknown}
+                                </p>
+                              </div>
+                            </details>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </section>
+                ))
+              )}
+
+              <details className="card p-4">
+                <summary className="font-semibold text-sm">高级：新增自定义出口组（留空不生成）</summary>
+                <p className="muted-text text-xs mt-2 mb-3">
+                  输入配置中的节点别名，以逗号分隔。留空不生成该组，发布前请核对别名。
+                </p>
+                <div className="space-y-2">
+                  {extras.map((k) => (
+                    <label key={k} className="rc-route">
+                      {labels[k]}
+                      <input
+                        value={draft.groups[k] || ''}
+                        placeholder="例如 SG_01, JP_02"
+                        onChange={(e) => change({ groups: { ...draft.groups, [k]: e.target.value } })}
+                      />
+                    </label>
+                  ))}
+                </div>
+              </details>
+            </div>
           )}
           {tab === 2 && (
             <>

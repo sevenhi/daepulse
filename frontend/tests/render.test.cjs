@@ -101,3 +101,21 @@ test('parseDraftJSON validates roundtrip and rejects malformed payloads', () => 
   assert.equal(routes.parseDraftJSON(JSON.stringify({ ...valid, quic: 'invalid' })), null);
   assert.equal(routes.parseDraftJSON(JSON.stringify({ ...valid, groups: [] })), null);
 });
+
+test('telemetry disabled view shows 1-click toggle for admin without config.yaml hint', () => {
+  const telemetry = component('pages/TelemetryPage', 'TelemetryPage');
+  const html = telemetry({
+    adminUnlocked: true,
+    summary: { enabled: false, available: false, builtin: true, can_toggle: true, interval_minutes: 10 },
+    onReload: () => {},
+  });
+  assert.match(html, /开启定时巡检/);
+  assert.doesNotMatch(html, /config\.yaml/);
+  const viewerHtml = telemetry({
+    adminUnlocked: false,
+    summary: { enabled: false, available: false, builtin: true, can_toggle: true, interval_minutes: 10 },
+    onReload: () => {},
+  });
+  assert.doesNotMatch(viewerHtml, /开启定时巡检/);
+  assert.match(viewerHtml, /解锁管理模式后可开启/);
+});

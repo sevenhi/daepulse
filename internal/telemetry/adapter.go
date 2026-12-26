@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/sevenhi/daepulse/internal/config"
+	"github.com/sevenhi/daepulse/internal/dae"
 )
 
 var (
@@ -45,12 +46,39 @@ var (
 
 type Adapter struct {
 	cfg        config.TelemetryConfig
+	dataDir    string
+	dae        *dae.Client
+	rcMu       sync.RWMutex
+	rc         RuntimeConfig
+	snapMu     sync.Mutex
 	refreshMu  sync.Mutex
 	refreshing bool
+	stopCh     chan struct{}
+	resetCh    chan struct{}
+	stopped    bool
 }
 
-func NewAdapter(cfg config.TelemetryConfig) *Adapter {
-	return &Adapter{cfg: cfg}
+type AdapterOption func(*Adapter)
+
+func WithDataDir(dir string) AdapterOption {
+	return func(a *Adapter) { a.dataDir = dir }
+}
+
+func WithDAEClient(cli *dae.Client) AdapterOption {
+	return func(a *Adapter) { a.dae = cli }
+}
+
+func NewAdapter(cfg config.TelemetryConfig, opts ...AdapterOption) *Adapter {
+	a := &Adapter{
+		cfg:     cfg,
+		stopCh:  make(chan struct{}),
+		resetCh: make(chan struct{}, 1),
+	}
+	for _, fn := range opts {
+		fn(a)
+	}
+	a.rc = a.loadRuntimeConfig()
+	return a
 }
 
 func (a *Adapter) reportsDir() string {
@@ -63,7 +91,12 @@ func (a *Adapter) reportsDir() string {
 	return ""
 }
 
-func (a *Adapter) IsAvailable() bool { return a.reportsDir() != "" }
+func (a *Adapter) IsAvailable() bool {
+	if a.reportsDir() != "" {
+		return true
+	}
+	return a.RuntimeConfig().Enabled
+}
 
 func readJSON(path string) map[string]any {
 	raw, err := os.ReadFile(path)
@@ -214,7 +247,7 @@ func (a *Adapter) backupNote(rdir string, now time.Time) string {
 func (a *Adapter) GetSummary(nodeResolver func(string) string) map[string]any {
 	rdir := a.reportsDir()
 	if rdir == "" {
-		return map[string]any{"enabled": false, "available": false}
+		return a.builtinSummary(nodeResolver)
 	}
 	now := time.Now().In(cstLoc)
 	checks := a.loadSnapshots(rdir, nodeResolver)
@@ -258,6 +291,8 @@ func (a *Adapter) GetSummary(nodeResolver func(string) string) map[string]any {
 	return map[string]any{
 		"enabled":             true,
 		"available":           len(checks) > 0,
+		"builtin":             false,
+		"can_toggle":          false,
 		"generated_at":        now.UnixMilli(),
 		"snapshot_count":      len(checks),
 		"current":             current,
@@ -273,7 +308,7 @@ func (a *Adapter) GetSummary(nodeResolver func(string) string) map[string]any {
 func (a *Adapter) GetProbes() map[string]any {
 	rdir := a.reportsDir()
 	if rdir == "" {
-		return map[string]any{"enabled": false, "probes": []any{}, "expected": ExpectedTargets}
+		return a.builtinProbes()
 	}
 	now := time.Now().In(cstLoc)
 	cutoff := now.UnixMilli() - 7*86400000
@@ -372,6 +407,12 @@ func (a *Adapter) GetProbes() map[string]any {
 
 func (a *Adapter) TriggerRefresh(ctx context.Context) map[string]any {
 	if len(a.cfg.RefreshCmd) == 0 {
+		if a.reportsDir() == "" && a.RuntimeConfig().Enabled {
+			if err := a.RunBuiltinCheck(ctx); err != nil {
+				return map[string]any{"ok": false, "message": err.Error()}
+			}
+			return map[string]any{"ok": true, "message": "巡检已完成"}
+		}
 		return map[string]any{"ok": false, "error": "refresh_cmd is not configured"}
 	}
 	a.refreshMu.Lock()
