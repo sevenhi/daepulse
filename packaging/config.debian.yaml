@@ -1,0 +1,40 @@
+# DaePulse default configuration (Debian / Ubuntu / Mint / Armbian)
+# Installed to /etc/daepulse/config.yaml (chmod 600) only if absent.
+
+server:
+  host: "0.0.0.0"
+  port: 8765
+  cors_origins: []
+
+dae:
+  api_url: "http://127.0.0.1:9527/api/v1"
+  api_secret: ""
+  host_header: ""
+  timeout_seconds: 6.0
+  node_cache_ttl_seconds: 60
+
+auth:
+  viewer_token: ""
+  admin_token: ""
+
+devices:
+  aliases: {}
+  dhcp_cmd: []
+  dhcp_cache_ttl_seconds: 60
+
+telemetry:
+  enabled: false
+
+quality:
+  enabled: false
+  core_type: "mihomo"
+  bypass_dscp: 4
+  batch_size: 20
+
+storage:
+  data_dir: "/var/lib/daepulse"
+
+studio:
+  deploy_mode: "readonly"
+  config_path: "/etc/dae/config.dae"
+  routing_changes: false

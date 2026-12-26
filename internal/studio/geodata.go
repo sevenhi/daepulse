@@ -1,7 +1,6 @@
 package studio
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -11,7 +10,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -116,7 +114,7 @@ func (g *GeoDataManager) canUpdate() bool {
 	if g.dep != nil {
 		return g.dep.hasTarget()
 	}
-	return g.cfg.DeployMode == "local" || (g.cfg.DeployMode == "ssh_manager" && len(g.cfg.SSHCommand) > 0)
+	return g.cfg.DeployMode == "local"
 }
 
 func (g *GeoDataManager) Start() {
@@ -196,63 +194,8 @@ func (g *GeoDataManager) Inspect(ctx context.Context) GeoDataStatus {
 		return st
 	}
 
-	if g.cfg.DeployMode == "local" {
-		for _, nm := range geoDataNames {
-			st.Files = append(st.Files, inspectLocalGeoFile(nm))
-		}
-		return st
-	}
-
-	// ssh_manager mode: portable BusyBox + GNU coreutils inspection command
-	script := `for f in geoip.dat geosite.dat; do
-  p="/usr/share/dae/$f"
-  [ -e "$p" ] || p="/usr/share/v2ray/$f"
-  [ -e "$p" ] || p="/etc/dae/$f"
-  if [ -e "$p" ]; then
-    rp=$(readlink -f "$p" 2>/dev/null || echo "$p")
-    sz=$(wc -c < "$rp" 2>/dev/null | tr -d ' ')
-    mt=$(date -u -r "$rp" '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || echo "")
-    sh=$(sha256sum "$rp" 2>/dev/null | awk '{print substr($1,1,12)}')
-    echo "FOUND|$f|$p|$rp|$sz|$mt|$sh"
-  else
-    echo "MISS|$f|/usr/share/dae/$f"
-  fi
-done`
-	cctx, cancel := context.WithTimeout(ctx, 12*time.Second)
-	defer cancel()
-	args := append(append([]string{}, g.cfg.SSHCommand[1:]...), script)
-	out, err := exec.CommandContext(cctx, g.cfg.SSHCommand[0], args...).Output()
-	if err != nil {
-		st.Detail = "读取路由器 GeoData 失败: " + config.RedactString(err.Error(), true, 120)
-		for _, nm := range geoDataNames {
-			st.Files = append(st.Files, GeoDataFileInfo{Name: nm, Path: "/usr/share/dae/" + nm})
-		}
-		return st
-	}
-	found := map[string]GeoDataFileInfo{}
-	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
-		parts := strings.Split(strings.TrimSpace(line), "|")
-		if len(parts) >= 7 && parts[0] == "FOUND" {
-			sz, _ := strconv.ParseInt(parts[4], 10, 64)
-			found[parts[1]] = GeoDataFileInfo{
-				Name:      parts[1],
-				Path:      parts[2],
-				RealPath:  parts[3],
-				Exists:    true,
-				SizeBytes: sz,
-				ModTime:   parts[5],
-				SHA12:     parts[6],
-			}
-		} else if len(parts) >= 3 && parts[0] == "MISS" {
-			found[parts[1]] = GeoDataFileInfo{Name: parts[1], Path: parts[2], Exists: false}
-		}
-	}
 	for _, nm := range geoDataNames {
-		if info, ok := found[nm]; ok {
-			st.Files = append(st.Files, info)
-		} else {
-			st.Files = append(st.Files, GeoDataFileInfo{Name: nm, Path: "/usr/share/dae/" + nm})
-		}
+		st.Files = append(st.Files, inspectLocalGeoFile(nm))
 	}
 	return st
 }
@@ -416,17 +359,11 @@ func (g *GeoDataManager) UpdateNow(ctx context.Context) (GeoDataStatus, error) {
 		}
 	}
 
-	var installErr error
-	if g.cfg.DeployMode == "local" {
-		installErr = g.installLocalGeoData(ctx, localPaths, targets)
-	} else {
-		installErr = g.installSSHGeoData(ctx, localPaths, targets)
-	}
-	if installErr != nil {
+	if err := g.installLocalGeoData(ctx, localPaths, targets); err != nil {
 		if g.rules != nil {
-			_ = g.rules.UpdateGeoStatus("", installErr.Error())
+			_ = g.rules.UpdateGeoStatus("", err.Error())
 		}
-		return g.Inspect(ctx), installErr
+		return g.Inspect(ctx), err
 	}
 
 	nowStr := time.Now().Format(time.RFC3339)
@@ -497,77 +434,6 @@ func (g *GeoDataManager) installLocalGeoData(ctx context.Context, localPaths, ta
 	}
 	for _, bak := range backups {
 		_ = os.Remove(bak)
-	}
-	return nil
-}
-
-func (g *GeoDataManager) installSSHGeoData(ctx context.Context, localPaths, targets map[string]string) error {
-	// Upload both files to /tmp/*.daepulse.tmp
-	for _, nm := range geoDataNames {
-		dst := targets[nm]
-		data, err := os.ReadFile(localPaths[nm])
-		if err != nil {
-			return err
-		}
-		tmpPath := dst + ".daepulse.tmp"
-		cmdStr := fmt.Sprintf("mkdir -p %s && cat > %s && chmod 644 %s", shellQuote(filepath.Dir(dst)), shellQuote(tmpPath), shellQuote(tmpPath))
-		args := append(append([]string{}, g.cfg.SSHCommand[1:]...), cmdStr)
-		cmd := exec.CommandContext(ctx, g.cfg.SSHCommand[0], args...)
-		cmd.Stdin = bytes.NewReader(data)
-		if out, err := cmd.CombinedOutput(); err != nil {
-			return fmt.Errorf("上传 %s 失败: %s", nm, config.RedactString(string(out), true, 140))
-		}
-	}
-
-	// Backup, atomic replace, validate, hot_reload, restore on failure
-	ipDst := shellQuote(targets["geoip.dat"])
-	siteDst := shellQuote(targets["geosite.dat"])
-	cfgPath := shellQuote(g.cfg.ConfigPath)
-	applyScript := fmt.Sprintf(`set -e
-rollback() {
-  [ -f %s.daepulse.bak ] && mv -f %s.daepulse.bak %s || true
-  [ -f %s.daepulse.bak ] && mv -f %s.daepulse.bak %s || true
-  rm -f %s.daepulse.tmp %s.daepulse.tmp
-}
-[ -f %s ] && cp -p %s %s.daepulse.bak || true
-[ -f %s ] && cp -p %s %s.daepulse.bak || true
-mv -f %s.daepulse.tmp %s
-mv -f %s.daepulse.tmp %s
-if ! dae validate -c %s >/dev/null 2>&1; then
-  rollback
-  echo "VALIDATE_FAILED"
-  exit 1
-fi
-if [ -x /etc/init.d/dae ]; then
-  if ! /etc/init.d/dae hot_reload >/dev/null 2>&1; then
-    rollback
-    /etc/init.d/dae hot_reload >/dev/null 2>&1 || true
-    echo "RELOAD_FAILED"
-    exit 1
-  fi
-fi
-rm -f %s.daepulse.bak %s.daepulse.bak
-echo "OK"
-`,
-		ipDst, ipDst, ipDst,
-		siteDst, siteDst, siteDst,
-		ipDst, siteDst,
-		ipDst, ipDst, ipDst,
-		siteDst, siteDst, siteDst,
-		ipDst, ipDst,
-		siteDst, siteDst,
-		cfgPath,
-		ipDst, siteDst,
-	)
-	args := append(append([]string{}, g.cfg.SSHCommand[1:]...), applyScript)
-	out, err := exec.CommandContext(ctx, g.cfg.SSHCommand[0], args...).CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("应用 GeoData 失败（已回滚）: %s", config.RedactString(strings.TrimSpace(string(out)), true, 160))
-	}
-	if g.dep != nil {
-		if _, ok := g.dep.VerifyConnectivity(ctx); !ok {
-			return fmt.Errorf("新规则库已热重载，但部分连通性自检未通过，请查看诊断")
-		}
 	}
 	return nil
 }

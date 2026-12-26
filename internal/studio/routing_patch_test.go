@@ -73,7 +73,7 @@ func TestRoutingUnavailableByDefault(t *testing.T) {
 	for _, cfg := range []config.StudioConfig{
 		{DeployMode: "local"},
 		{DeployMode: "readonly", RoutingChanges: true},
-		{DeployMode: "ssh_manager", RoutingChanges: false, SSHCommand: []string{"false"}},
+		{DeployMode: "unknown", RoutingChanges: true},
 	} {
 		s := NewService(cfg, nil, nil, nil, t.TempDir())
 		if r, err := s.Routing(context.Background(), "status", RouteChange{}); err != nil || r.Enabled {

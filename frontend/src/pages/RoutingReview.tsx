@@ -147,9 +147,7 @@ export default function RoutingReview({
           <>
             <div className="flex flex-wrap items-center justify-between gap-2">
               <strong>
-                {status.enabled
-                  ? (status.mode === 'ssh_manager' ? '远端配置 · ' : '本地配置 · ') + status.base
-                  : '仅限草稿'}
+                {status.enabled ? '本地配置 · ' + status.base : '仅限草稿'}
               </strong>
               {status.rollback && (
                 <button

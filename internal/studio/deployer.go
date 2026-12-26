@@ -98,7 +98,7 @@ func (d *commandDeployer) studioDir() string {
 }
 
 func (d *commandDeployer) hasTarget() bool {
-	return d.cfg.DeployMode == "local" || (d.cfg.DeployMode == "ssh_manager" && len(d.cfg.SSHCommand) > 0)
+	return d.cfg.DeployMode == "local"
 }
 
 func (d *commandDeployer) Inspect(ctx context.Context) RollbackInfo {
@@ -119,12 +119,7 @@ func (d *commandDeployer) Inspect(ctx context.Context) RollbackInfo {
 
 	var out string
 	var err error
-	if d.cfg.DeployMode == "ssh_manager" && len(d.cfg.SSHCommand) > 0 {
-		args := append(append([]string{}, d.cfg.SSHCommand[1:]...), "sh "+shellQuote(d.cfg.ManagerScript)+" rollback-status")
-		var b []byte
-		b, err = exec.CommandContext(cctx, d.cfg.SSHCommand[0], args...).CombinedOutput()
-		out = strings.TrimSpace(string(b))
-	} else if d.cfg.DeployMode == "local" {
+	if d.cfg.DeployMode == "local" {
 		raw, rerr := os.ReadFile(d.cfg.ConfigPath)
 		if rerr == nil {
 			info.LiveSHA = short12(sha256Short(raw))
@@ -184,20 +179,11 @@ func (d *commandDeployer) Inspect(ctx context.Context) RollbackInfo {
 	return info
 }
 
-func (d *commandDeployer) ReadLiveConfig(ctx context.Context) (string, string, error) {
-	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-
-	var data []byte
-	var err error
-	if d.cfg.DeployMode == "ssh_manager" && len(d.cfg.SSHCommand) > 0 {
-		args := append(append([]string{}, d.cfg.SSHCommand[1:]...), "cat "+shellQuote(d.cfg.ConfigPath))
-		data, err = exec.CommandContext(cctx, d.cfg.SSHCommand[0], args...).Output()
-	} else if d.cfg.DeployMode == "local" {
-		data, err = os.ReadFile(d.cfg.ConfigPath)
-	} else {
+func (d *commandDeployer) ReadLiveConfig(_ context.Context) (string, string, error) {
+	if d.cfg.DeployMode != "local" {
 		return "", "", fmt.Errorf("readonly mode")
 	}
+	data, err := os.ReadFile(d.cfg.ConfigPath)
 	if err != nil {
 		return "", "", err
 	}
@@ -572,21 +558,12 @@ func (d *commandDeployer) Rollback(ctx context.Context) (PublishResult, error) {
 
 func (d *commandDeployer) stageCandidate(ctx context.Context, fullConfig string) error {
 	validateBin := shellQuote(findDAEBinary())
-	if d.cfg.DeployMode == "ssh_manager" {
-		validateBin = "dae"
-	}
 	stageCmd := fmt.Sprintf(
 		"umask 077 && rm -f /root/dae-next.dae /root/dae-stage.sha256 && cat > /root/dae-next.dae && sha256sum %s > /root/dae-stage.sha256 && %s validate -c /root/dae-next.dae >/dev/null",
 		shellQuote(d.cfg.ConfigPath),
 		validateBin,
 	)
-	var cmd *exec.Cmd
-	if d.cfg.DeployMode == "ssh_manager" && len(d.cfg.SSHCommand) > 0 {
-		args := append(append([]string{}, d.cfg.SSHCommand[1:]...), stageCmd)
-		cmd = exec.CommandContext(ctx, d.cfg.SSHCommand[0], args...)
-	} else {
-		cmd = exec.CommandContext(ctx, "sh", "-c", stageCmd)
-	}
+	cmd := exec.CommandContext(ctx, "sh", "-c", stageCmd)
 	cmd.Stdin = strings.NewReader(fullConfig)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
@@ -603,13 +580,7 @@ func (d *commandDeployer) stageCandidate(ctx context.Context, fullConfig string)
 func (d *commandDeployer) runManager(ctx context.Context, subcmd string) (string, error) {
 	cctx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
-	var cmd *exec.Cmd
-	if d.cfg.DeployMode == "ssh_manager" && len(d.cfg.SSHCommand) > 0 {
-		args := append(append([]string{}, d.cfg.SSHCommand[1:]...), "sh "+shellQuote(d.cfg.ManagerScript)+" "+subcmd)
-		cmd = exec.CommandContext(cctx, d.cfg.SSHCommand[0], args...)
-	} else {
-		cmd = exec.CommandContext(cctx, "sh", d.cfg.ManagerScript, subcmd)
-	}
+	cmd := exec.CommandContext(cctx, "sh", d.cfg.ManagerScript, subcmd)
 	b, err := cmd.CombinedOutput()
 	return strings.TrimSpace(string(b)), err
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"maps"
 	"net/netip"
+	"os"
 	"os/exec"
 	"sort"
 	"strings"
@@ -132,7 +133,7 @@ func (r *Resolver) MergedAliases() map[string]string {
 
 func (r *Resolver) MaybeRefresh() {
 	r.mu.Lock()
-	if len(r.dhcpCmd) == 0 || r.refreshing || (!r.lastRefresh.IsZero() && time.Since(r.lastRefresh) < r.ttl) {
+	if r.refreshing || (!r.lastRefresh.IsZero() && time.Since(r.lastRefresh) < r.ttl) {
 		r.mu.Unlock()
 		return
 	}
@@ -140,12 +141,15 @@ func (r *Resolver) MaybeRefresh() {
 	cmdArgs := append([]string(nil), r.dhcpCmd...)
 	r.mu.Unlock()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, cmdArgs[0], cmdArgs[1:]...)
-	out, err := cmd.Output()
 	leases := map[string]string{}
-	if err == nil {
+	if len(cmdArgs) > 0 {
+		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, cmdArgs[0], cmdArgs[1:]...)
+		if out, err := cmd.Output(); err == nil {
+			leases = ParseDHCPLeases(string(out))
+		}
+	} else if out, err := os.ReadFile("/tmp/dhcp.leases"); err == nil {
 		leases = ParseDHCPLeases(string(out))
 	}
 

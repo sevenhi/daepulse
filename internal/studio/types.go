@@ -28,7 +28,7 @@ type GroupDiff struct {
 }
 
 type RollbackInfo struct {
-	Mode          string `json:"mode"`  // "readonly" | "local" | "ssh_manager"
+	Mode          string `json:"mode"`  // "readonly" | "local"
 	State         string `json:"state"` // "SYNCED" | "STALE" | "UNVERIFIED" | "FRESH_READY" | "READONLY" | "ERROR"
 	LiveSHA       string `json:"live_sha,omitempty"`
 	PrevSHA       string `json:"prev_sha,omitempty"`

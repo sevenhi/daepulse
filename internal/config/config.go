@@ -152,11 +152,10 @@ type QualityConfig struct {
 type StudioConfig struct {
 	RoutingChanges bool `yaml:"routing_changes"`
 	// Deprecated: write permission is now controlled by quality policy publish_mode when deploy_mode has a valid target.
-	DeployEnabled bool     `yaml:"deploy_enabled"`
-	DeployMode    string   `yaml:"deploy_mode"` // "readonly" | "local" | "ssh_manager"
-	ConfigPath    string   `yaml:"config_path"`
-	SSHCommand    []string `yaml:"ssh_cmd"`
-	ManagerScript string   `yaml:"manager_script"`
+	DeployEnabled bool   `yaml:"deploy_enabled"`
+	DeployMode    string `yaml:"deploy_mode"` // "readonly" | "local"
+	ConfigPath    string `yaml:"config_path"`
+	ManagerScript string `yaml:"manager_script"`
 }
 
 type StorageConfig struct {

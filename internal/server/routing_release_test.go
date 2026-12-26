@@ -207,7 +207,7 @@ func TestStarterConfigPassesRealDAEValidate(t *testing.T) {
 	}
 }
 
-func TestRoutingReleaseSSHMock(t *testing.T) {
+func TestRoutingReleaseMultiVersionHistory(t *testing.T) {
 	dir := t.TempDir()
 	fakeBin := t.TempDir()
 	if err := os.WriteFile(filepath.Join(fakeBin, "dae"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
@@ -218,9 +218,9 @@ func TestRoutingReleaseSSHMock(t *testing.T) {
 	mock := newMockDAE()
 	defer mock.Close()
 
-	cfgPath := filepath.Join(dir, "remote-config.dae")
+	cfgPath := filepath.Join(dir, "config.dae")
 	original, _, err := studio.GenerateStarterConfig([]subscriptions.ParsedNode{
-		{Name: "NodeA", Region: "SG", Proto: "trojan", OriginalURI: "trojan://fake-ssh-secret@192.0.2.1:443"},
+		{Name: "NodeA", Region: "SG", Proto: "trojan", OriginalURI: "trojan://fake-local-secret@192.0.2.1:443"},
 	}, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -232,12 +232,12 @@ func TestRoutingReleaseSSHMock(t *testing.T) {
 	cfg := config.Default()
 	cfg.Storage.DataDir = dir
 	cfg.Dae.APIURL = mock.URL + "/api/v1"
-	cfg.Auth.AdminToken = "isolated-ssh-admin-token"
+	cfg.Auth.AdminToken = "isolated-local-admin-token"
 	cfg.Studio = config.StudioConfig{
 		RoutingChanges: true,
-		DeployMode:     "ssh_manager",
+		DeployMode:     "local",
 		ConfigPath:     cfgPath,
-		SSHCommand:     []string{"sh", "-c"},
+		ManagerScript:  filepath.Join(dir, "absent"),
 	}
 
 	st, err := state.Open(dir)
@@ -251,13 +251,18 @@ func TestRoutingReleaseSSHMock(t *testing.T) {
 	defer srv.Close()
 
 	fail := 0
-	srv.studio.SetDeployer(studio.NewDeployer(cfg.Studio, studio.WithDataDir(dir), studio.WithVerifier(func(context.Context) ([]studio.StepResult, bool) {
-		if fail > 0 {
-			fail--
-			return nil, false
-		}
-		return nil, true
-	})))
+	srv.studio.SetDeployer(studio.NewDeployer(
+		cfg.Studio,
+		studio.WithDataDir(dir),
+		studio.WithReloader(func(context.Context, string) error { return nil }),
+		studio.WithVerifier(func(context.Context) ([]studio.StepResult, bool) {
+			if fail > 0 {
+				fail--
+				return nil, false
+			}
+			return nil, true
+		}),
+	))
 
 	call := func(op string, change studio.RouteChange, wantCode int) studio.RouteReview {
 		b, _ := json.Marshal(change)
@@ -266,7 +271,7 @@ func TestRoutingReleaseSSHMock(t *testing.T) {
 			method = "GET"
 		}
 		req := httptest.NewRequest(method, "/api/studio/routing/"+op, bytes.NewReader(b))
-		req.Header.Set("Authorization", "Bearer isolated-ssh-admin-token")
+		req.Header.Set("Authorization", "Bearer isolated-local-admin-token")
 		w := httptest.NewRecorder()
 		srv.Handler().ServeHTTP(w, req)
 		if w.Code != wantCode {
@@ -285,8 +290,8 @@ func TestRoutingReleaseSSHMock(t *testing.T) {
 	}
 
 	s0 := call("status", studio.RouteChange{}, 200)
-	if !s0.Enabled || s0.Mode != "ssh_manager" {
-		t.Fatalf("expected ssh_manager enabled, got %+v", s0)
+	if !s0.Enabled || s0.Mode != "local" {
+		t.Fatalf("expected local enabled, got %+v", s0)
 	}
 
 	// Release #1
@@ -300,7 +305,7 @@ func TestRoutingReleaseSSHMock(t *testing.T) {
 	fail = 1
 	call("publish", c1, 409)
 	if read() != original {
-		t.Fatal("ssh auto-recovery did not restore original config")
+		t.Fatal("local auto-recovery did not restore original config")
 	}
 
 	// Succeed release #1

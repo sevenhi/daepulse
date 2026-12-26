@@ -81,7 +81,7 @@ type mockDeployer struct {
 }
 
 func (m mockDeployer) Inspect(context.Context) RollbackInfo {
-	return RollbackInfo{Mode: "ssh_manager", State: m.state, DeployEnabled: true}
+	return RollbackInfo{Mode: "local", State: m.state, DeployEnabled: true}
 }
 func (m mockDeployer) ReadLiveConfig(context.Context) (string, string, error) {
 	return "", "", nil
@@ -114,7 +114,7 @@ func TestPublishBlockedWhenReadonlyOrStale(t *testing.T) {
 	if err := qmManual.Store().SavePolicy(pol); err != nil {
 		t.Fatal(err)
 	}
-	svcManual := NewService(config.StudioConfig{DeployMode: "ssh_manager", SSHCommand: []string{"echo"}}, nil, qmManual, nil, dirManual)
+	svcManual := NewService(config.StudioConfig{DeployMode: "local"}, nil, qmManual, nil, dirManual)
 	svcManual.SetDeployer(mockDeployer{state: "SYNCED"})
 	if res, err := svcManual.Publish(context.Background()); err != nil || !res.OK {
 		t.Fatalf("expected manual publish allowed when publish_mode=manual, got res=%+v err=%v", res, err)
@@ -134,7 +134,7 @@ func TestPublishBlockedWhenReadonlyOrStale(t *testing.T) {
 	if err := qmStale.Store().SavePolicy(pol2); err != nil {
 		t.Fatal(err)
 	}
-	svc2 := NewService(config.StudioConfig{DeployMode: "ssh_manager", SSHCommand: []string{"echo"}}, nil, qmStale, nil, dirStale)
+	svc2 := NewService(config.StudioConfig{DeployMode: "local"}, nil, qmStale, nil, dirStale)
 	svc2.SetDeployer(mockDeployer{state: "STALE"})
 	if res, err := svc2.Publish(context.Background()); err != nil || !res.OK {
 		t.Fatalf("expected publish allowed when STALE in manual mode, got res=%+v err=%v", res, err)

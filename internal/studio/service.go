@@ -85,7 +85,7 @@ func (s *Service) AvailableLiveNodes(ctx context.Context) []string {
 	s.mu.RLock()
 	dep := s.deployer
 	s.mu.RUnlock()
-	if s.cfg.DeployMode == "ssh_manager" || s.cfg.DeployMode == "local" {
+	if s.cfg.DeployMode == "local" {
 		if liveText, _, err := dep.ReadLiveConfig(ctx); err == nil && liveText != "" {
 			for _, a := range ExtractNodeAliases(liveText) {
 				add(a)
@@ -176,7 +176,7 @@ func (s *Service) build(ctx context.Context) (CandidateReport, DeployPayload) {
 	var groupDiffs []GroupDiff
 	var livePatchedBase string
 
-	if configMode == subscriptions.ConfigModeExistingLayered && (s.cfg.DeployMode == "ssh_manager" || s.cfg.DeployMode == "local") {
+	if configMode == subscriptions.ConfigModeExistingLayered && s.cfg.DeployMode == "local" {
 		if liveText, sha, err := dep.ReadLiveConfig(ctx); err == nil && liveText != "" {
 			expectedSHA = sha
 			if patched, diffs, perr := PatchManagedGroups(liveText, recs, pinnedAI); perr == nil {

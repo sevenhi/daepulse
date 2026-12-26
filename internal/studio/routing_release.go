@@ -1,7 +1,6 @@
 package studio
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -29,7 +28,7 @@ type RouteSnapshotMeta struct {
 
 type RouteReview struct {
 	Enabled  bool                `json:"enabled"`
-	Mode     string              `json:"mode,omitempty"` // "local" | "ssh_manager"
+	Mode     string              `json:"mode,omitempty"` // "local"
 	Base     string              `json:"base,omitempty"`
 	Revision string              `json:"revision,omitempty"`
 	Rollback string              `json:"rollback,omitempty"`
@@ -175,182 +174,15 @@ func clearPending(studioDir string) {
 	_ = os.Remove(filepath.Join(studioDir, "route-pending.json"))
 }
 
-// Remote SSH helpers for incremental routing release.
-func (d *commandDeployer) runRemoteScript(ctx context.Context, script string, stdin []byte) (string, error) {
-	args := append(append([]string{}, d.cfg.SSHCommand[1:]...), script)
-	cmd := exec.CommandContext(ctx, d.cfg.SSHCommand[0], args...)
-	if stdin != nil {
-		cmd.Stdin = bytes.NewReader(stdin)
-	}
-	out, err := cmd.CombinedOutput()
-	return strings.TrimSpace(string(out)), err
-}
-
-func (d *commandDeployer) readLiveWithRetry(ctx context.Context, attempts int) (string, string, error) {
-	var lastErr error
-	for i := 0; i < attempts; i++ {
-		content, sha, err := d.ReadLiveConfig(ctx)
-		if err == nil && content != "" {
-			return content, sha, nil
-		}
-		lastErr = err
-		if ctx.Err() != nil {
-			break
-		}
-		if i+1 < attempts {
-			time.Sleep(300 * time.Millisecond)
-		}
-	}
-	if lastErr == nil {
-		lastErr = errors.New("无法读取现有配置")
-	}
-	return "", "", lastErr
-}
-
-func (d *commandDeployer) validateRemoteRouting(ctx context.Context, content string) error {
-	cctx, cancel := context.WithTimeout(ctx, 25*time.Second)
-	defer cancel()
-	script := `set -e
-umask 077
-tmp=$(mktemp /tmp/daepulse-validate.XXXXXX.dae)
-trap 'rm -f "$tmp"' EXIT
-cat > "$tmp"
-dae validate -c "$tmp" >/dev/null 2>&1`
-	if _, err := d.runRemoteScript(cctx, script, []byte(content)); err != nil {
-		return errors.New("远端 dae validate 未通过，请检查目标机 dae、规则库和配置语法")
-	}
-	return nil
-}
-
-func (d *commandDeployer) swapRemoteRouting(ctx context.Context, expectedBaseSHA, nextContent string) error {
-	cctx, cancel := context.WithTimeout(ctx, 45*time.Second)
-	defer cancel()
-	cfgPath := shellQuote(d.cfg.ConfigPath)
-	cfgDir := shellQuote(filepath.Dir(d.cfg.ConfigPath))
-	exp := shellQuote(expectedBaseSHA)
-	script := fmt.Sprintf(`set -e
-umask 077
-CFG=%s
-DIR=%s
-EXP=%s
-LOCK=/tmp/daepulse-routing.lock
-acquire() {
-  i=0
-  while ! mkdir "$LOCK" 2>/dev/null; do
-    if [ -d "$LOCK" ]; then
-      now=$(date +%%s 2>/dev/null || echo 0)
-      mt=$(date -r "$LOCK" +%%s 2>/dev/null || echo "$now")
-      if [ "$((now - mt))" -gt 180 ]; then
-        rmdir "$LOCK" 2>/dev/null || true
-      fi
-    fi
-    i=$((i + 1))
-    if [ "$i" -ge 15 ]; then
-      echo "LOCK_BUSY"
-      exit 3
-    fi
-    sleep 1
-  done
-}
-acquire
-tmp=$(mktemp "$DIR/.daepulse-routing.XXXXXX.dae")
-trap 'rm -f "$tmp"; rmdir "$LOCK" 2>/dev/null || true' EXIT
-cat > "$tmp"
-chmod 600 "$tmp"
-[ -f "$CFG" ] && [ ! -L "$CFG" ] || { echo "NOT_REGULAR"; exit 4; }
-cur=$(sha256sum "$CFG" | awk '{print $1}')
-if [ "$cur" != "$EXP" ]; then
-  echo "DRIFT"
-  exit 5
-fi
-dae validate -c "$tmp" >/dev/null 2>&1 || { echo "VALIDATE_FAILED"; exit 6; }
-cp -p "$CFG" "$CFG.daepulse-routing.bak"
-mv -f "$tmp" "$CFG"
-if [ -x /etc/init.d/dae ]; then
-  /etc/init.d/dae hot_reload >/dev/null 2>&1 || { echo "RELOAD_FAILED"; exit 7; }
-else
-  dae reload >/dev/null 2>&1 || { echo "RELOAD_FAILED"; exit 7; }
-fi
-echo "OK"`, cfgPath, cfgDir, exp)
-	out, err := d.runRemoteScript(cctx, script, []byte(nextContent))
-	if err != nil {
-		switch {
-		case strings.Contains(out, "LOCK_BUSY"):
-			return errors.New("远端配置正被另一进程修改，请稍后重试")
-		case strings.Contains(out, "DRIFT"):
-			return errors.New("远端配置已在最终检查前发生变化，请重新预览")
-		case strings.Contains(out, "VALIDATE_FAILED"):
-			return errors.New("远端 dae validate 未通过，已拒绝写入")
-		case strings.Contains(out, "RELOAD_FAILED"):
-			return errors.New("REMOTE_RELOAD_FAILED")
-		default:
-			return errors.New("远端原子写入配置失败")
-		}
-	}
-	return nil
-}
-
-func (d *commandDeployer) restoreRemoteRouting(ctx context.Context, expectedPublishedSHA, recoveryContent string) error {
-	cctx, cancel := context.WithTimeout(ctx, 45*time.Second)
-	defer cancel()
-	cfgPath := shellQuote(d.cfg.ConfigPath)
-	cfgDir := shellQuote(filepath.Dir(d.cfg.ConfigPath))
-	exp := shellQuote(expectedPublishedSHA)
-	script := fmt.Sprintf(`set -e
-umask 077
-CFG=%s
-DIR=%s
-EXP=%s
-LOCK=/tmp/daepulse-routing.lock
-acquire() {
-  i=0
-  while ! mkdir "$LOCK" 2>/dev/null; do
-    i=$((i + 1))
-    if [ "$i" -ge 15 ]; then
-      echo "LOCK_BUSY"
-      exit 3
-    fi
-    sleep 1
-  done
-}
-acquire
-tmp=$(mktemp "$DIR/.daepulse-restore.XXXXXX.dae")
-trap 'rm -f "$tmp"; rmdir "$LOCK" 2>/dev/null || true' EXIT
-cat > "$tmp"
-chmod 600 "$tmp"
-cur=$(sha256sum "$CFG" | awk '{print $1}')
-if [ "$cur" != "$EXP" ]; then
-  echo "EXTERNAL_DRIFT"
-  exit 5
-fi
-dae validate -c "$tmp" >/dev/null 2>&1 || { echo "VALIDATE_FAILED"; exit 6; }
-mv -f "$tmp" "$CFG"
-if [ -x /etc/init.d/dae ]; then
-  /etc/init.d/dae hot_reload >/dev/null 2>&1 || { echo "RELOAD_FAILED"; exit 7; }
-else
-  dae reload >/dev/null 2>&1 || { echo "RELOAD_FAILED"; exit 7; }
-fi
-echo "OK"`, cfgPath, cfgDir, exp)
-	out, err := d.runRemoteScript(cctx, script, []byte(recoveryContent))
-	if err != nil {
-		if strings.Contains(out, "EXTERNAL_DRIFT") {
-			return errors.New("写入后配置发生外部变化，已停止覆盖，请人工核对")
-		}
-		return errors.New("远端自动恢复失败，请立即检查配置和服务")
-	}
-	return nil
-}
-
 // Routing releases are manual, independent of the recommendation build.
-// Supports local (no manager script) and ssh_manager when studio.routing_changes is enabled.
+// Supports local mode (no manager script) when studio.routing_changes is enabled.
 func (s *Service) Routing(ctx context.Context, op string, c RouteChange) (RouteReview, error) {
 	s.mu.RLock()
 	d, ok := s.deployer.(*commandDeployer)
 	s.mu.RUnlock()
 	var result RouteReview
 	isLocal := ok && d.cfg.RoutingChanges && d.cfg.DeployMode == "local" && !fileExists(d.cfg.ManagerScript) && d.studioDir() != ""
-	isSSH := ok && d.cfg.RoutingChanges && d.cfg.DeployMode == "ssh_manager" && len(d.cfg.SSHCommand) > 0 && d.studioDir() != ""
-	if !isLocal && !isSSH {
+	if !isLocal {
 		result.Message = "当前环境未启用规则增量发布。仅可编辑草稿，未连接写入目标。"
 		if op == "status" {
 			return result, nil
@@ -366,38 +198,25 @@ func (s *Service) Routing(ctx context.Context, op string, c RouteChange) (RouteR
 			return result, err
 		}
 		defer unlockStudio()
-		if isLocal {
-			unlockCfg, err := acquireLocalLock(filepath.Join(filepath.Dir(d.cfg.ConfigPath), ".daepulse-routing.lock"))
-			if err != nil {
-				return result, err
-			}
-			defer unlockCfg()
+		unlockCfg, err := acquireLocalLock(filepath.Join(filepath.Dir(d.cfg.ConfigPath), ".daepulse-routing.lock"))
+		if err != nil {
+			return result, err
 		}
+		defer unlockCfg()
 	}
 
 	path := d.cfg.ConfigPath
-	if isLocal {
-		info, err := os.Lstat(path)
-		if err != nil || !info.Mode().IsRegular() {
-			return result, errors.New("需要已有的本地普通配置文件")
-		}
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		return result, errors.New("需要已有的本地普通配置文件")
 	}
 
-	var original, base string
-	var err error
-	if isSSH {
-		original, base, err = d.readLiveWithRetry(ctx, 2)
-	} else {
-		original, base, err = d.ReadLiveConfig(ctx)
-	}
+	original, base, err := d.ReadLiveConfig(ctx)
 	if err != nil || original == "" {
 		return result, errors.New("无法读取现有配置")
 	}
 
 	mode := "local"
-	if isSSH {
-		mode = "ssh_manager"
-	}
 	result.Enabled = true
 	result.Mode = mode
 	result.Base = short12(base)
@@ -462,82 +281,7 @@ func (s *Service) Routing(ctx context.Context, op string, c RouteChange) (RouteR
 		return result, errors.New("未知操作")
 	}
 
-	// Validate candidate & recovery target
-	if isSSH {
-		if err = d.validateRemoteRouting(ctx, next); err != nil {
-			return result, err
-		}
-		if op == "preview" {
-			return result, nil
-		}
-		if err = d.validateRemoteRouting(ctx, original); err != nil {
-			return result, errors.New("原配置未通过校验，无法保证恢复")
-		}
-		published := sha256Short([]byte(next))
-		if err = os.MkdirAll(d.studioDir(), 0o700); err != nil {
-			return result, errors.New("备份目录不可用")
-		}
-		if op == "publish" {
-			data, err := json.Marshal(routeBackup{base, published, []byte(original)})
-			if err != nil {
-				return result, err
-			}
-			if err = writeAtomic0600(backupFor(published), data); err != nil {
-				return result, errors.New("保存备份失败")
-			}
-		}
-		if ctx.Err() != nil {
-			return result, errors.New("请求已取消，请重新预览")
-		}
-		writePending(d.studioDir(), base, published)
-		defer s.InvalidateCache()
-		swapErr := d.swapRemoteRouting(ctx, base, next)
-		if swapErr != nil && swapErr.Error() != "REMOTE_RELOAD_FAILED" {
-			clearPending(d.studioDir())
-			if op == "publish" {
-				_ = os.Remove(backupFor(published))
-			}
-			return result, swapErr
-		}
-		checkCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 45*time.Second)
-		_, ok := d.VerifyConnectivity(checkCtx)
-		cancel()
-		if swapErr != nil || !ok {
-			recCtx, recCancel := context.WithTimeout(context.WithoutCancel(ctx), 45*time.Second)
-			recErr := d.restoreRemoteRouting(recCtx, published, original)
-			_, recOK := d.VerifyConnectivity(recCtx)
-			recCancel()
-			if recErr != nil || !recOK {
-				return result, errors.New("发布或回滚失败，自动恢复未通过，请立即检查配置和服务")
-			}
-			clearPending(d.studioDir())
-			if op == "publish" {
-				_ = os.Remove(backupFor(published))
-			}
-			return result, errors.New("重载或自检失败，已自动恢复操作前配置并通过自检")
-		}
-		clearPending(d.studioDir())
-		if op == "publish" {
-			appendRouteSnapshot(d.studioDir(), base, published, []byte(original), summary)
-		} else if backup.Published == base && c.TargetID == "" {
-			_ = os.Remove(backupPath)
-		}
-		updatedHist := decorateHistoryTokens(loadRouteHistory(d.studioDir()), published)
-		result = RouteReview{
-			Enabled: true,
-			Mode:    mode,
-			Base:    short12(published),
-			History: updatedHist,
-			Message: "已回滚至上一版，重载和自检通过",
-		}
-		if op == "publish" {
-			result.Message = "规则已发布，重载和自检通过"
-			result.Rollback = sha256Short([]byte(published + base))
-		}
-		return result, nil
-	}
-
-	// Local mode
+	// Validate candidate & recovery target locally
 	dir := filepath.Dir(path)
 	tmp, err := stageRouting(dir, []byte(next))
 	if err != nil {

@@ -160,7 +160,7 @@ func TestAutoSafePauseAndResume(t *testing.T) {
 	pol.BlackoutWindows = []string{}
 	_ = qm.Store().SavePolicy(pol)
 
-	svc := NewService(config.StudioConfig{DeployMode: "ssh_manager", SSHCommand: []string{"echo"}}, nil, qm, nil, dir)
+	svc := NewService(config.StudioConfig{DeployMode: "local"}, nil, qm, nil, dir)
 	if err := svc.State().Update(func(st *StudioState) {
 		st.AutoPaused = true
 		st.AutoPauseReason = "previous auto-rollback"
