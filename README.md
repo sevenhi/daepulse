@@ -3,53 +3,38 @@
 A single-binary, Apple-inspired, zero-CDN real-time monitoring and safe runtime control dashboard for **`daeuniverse/dae` Native API v1**.
 
 Powered by a **pure-Go static binary (`CGO_ENABLED=0`)** with the **React 19 + TypeScript SPA embedded inside**, DaePulse is designed as a **single-host control plane** running right next to `dae`:
-- **OpenWrt 25** (`apk` packages, `aarch64_cortex-a53` / `aarch64_generic` / `x86_64`, native `procd`)
-- **OpenWrt 24** (`ipk` packages, `aarch64_cortex-a53` / `aarch64_generic` / `x86_64`, native `procd`)
-- **Debian / Ubuntu / Mint / Armbian** (`.deb` packages, `amd64` / `arm64`, `systemd`)
+- **OpenWrt 25 (`apk`) / OpenWrt 24 (`opkg`)** (`arm64` / `amd64`, native `procd`)
+- **Debian / Ubuntu / Mint / Armbian / Linux** (`arm64` / `amd64`, `systemd`)
 - **Docker All-in-One** (`dae` + `daepulse` via `docker compose up -d`)
 
 ## Quick Start
 
-### Option 1: Install Release Packages (Recommended)
+### Option 1: One-Click Installer (Recommended)
 
-Download the matching package from GitHub Releases and install directly:
-
-**OpenWrt 25 (`apk-tools v3`)**:
-```sh
-apk add --allow-untrusted ./daepulse-<version>-aarch64_cortex-a53.apk
-/etc/init.d/daepulse enable && /etc/init.d/daepulse start
-```
-
-**OpenWrt 24 (`opkg`)**:
-```sh
-opkg install ./daepulse_<version>_aarch64_cortex-a53.ipk
-/etc/init.d/daepulse enable && /etc/init.d/daepulse start
-```
-
-**Debian / Ubuntu / Linux Mint / Armbian (`.deb`)**:
-```sh
-sudo dpkg -i ./daepulse_<version>_amd64.deb
-sudo systemctl status daepulse
-```
-
-### Option 2: One-Click Installer (OpenWrt & Linux)
-Automatically installs `dae` if missing (official `daeuniverse/dae-installer` on Linux or package feed on OpenWrt) and sets up DaePulse as a system service:
+A single POSIX `install.sh` automatically detects your platform (OpenWrt 24/25 or Linux `systemd`), probes GitHub direct vs China acceleration mirrors (`gh-proxy.com` / `ghfast.top`), installs `dae` and GeoData (`geoip.dat` / `geosite.dat`) if missing, verifies SHA-256 checksums, enables `deploy_mode: local` + `routing_changes: true`, and starts the service:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/sevenhi/daepulse/main/scripts/install.sh | sudo sh
 ```
 
-To install only the panel:
+China network (mirror bootstrap):
 ```sh
-curl -fsSL https://raw.githubusercontent.com/sevenhi/daepulse/main/scripts/install.sh | sudo sh -s -- --panel-only
+curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/sevenhi/daepulse/main/scripts/install.sh | sudo sh
 ```
 
-### Option 3: Docker Compose All-in-One
+Useful flags:
+- `--panel-only`: Install DaePulse only (keep existing `dae` / GeoData untouched)
+- `--readonly`: Initialize with `deploy_mode: readonly` (monitoring-only)
+- `--binary /path/to/daepulse`: Install from a local prebuilt binary
+- `--mirror auto|direct|<prefix-url>`: Override GitHub download route
+- `--uninstall`: Stop, disable, and remove the service and binary (preserves config & data)
+
+### Option 2: Docker Compose All-in-One
 ```sh
 docker compose up -d
 ```
 
-### Option 4: Build from Source
+### Option 3: Build from Source
 ```sh
 make build
 ./bin/daepulse -addr 0.0.0.0:8765 -data-dir ./data
@@ -104,4 +89,4 @@ MIT — note that `dae` itself is licensed separately under AGPLv3 and is instal
 
 ### 智能分流与规则中心
 
-在「管理 → 规则中心」查看运行时流量、DNS 顺序和广告防护。草稿可保存到浏览器或导出。选择「保存并审查变更」进入配置管理，按勾选项生成相对现有文件的差异。管理员可在显式启用的本地环境（`deploy_mode: local` 且 `routing_changes: true`，无管理脚本）校验、发布、查看最近 5 版快照并回滚。默认关闭，不进入自动发布队列。详见[实施方案、优先级与验收记录](docs/RULE-CENTER.zh-CN.md)。
+在「管理 → 规则中心」查看运行时流量、DNS 顺序和广告防护。草稿可保存到浏览器或导出。选择「保存并审查变更」进入配置管理，按勾选项生成相对现有文件的差异。默认启用单机 `deploy_mode: local` 与 `routing_changes: true`（无管理脚本），可直接在面板校验、发布、查看最近 5 版快照并回滚；如需纯监控只读模式，安装时传 `--readonly` 或将 `deploy_mode` 改为 `readonly`。详见[实施方案、优先级与验收记录](docs/RULE-CENTER.zh-CN.md)。

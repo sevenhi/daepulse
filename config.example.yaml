@@ -51,8 +51,8 @@ storage:
   data_dir: "data"
 
 studio:
-  # "readonly" (default safe preview) or "local" (manage /etc/dae/config.dae on the same host)
-  deploy_mode: "readonly"
+  # "local" (default: manage /etc/dae/config.dae on the same host) or "readonly" (monitoring-only)
+  deploy_mode: "local"
   config_path: "/etc/dae/config.dae"
-  # Manual rule changes require deploy_mode: "local" without a manager script.
-  routing_changes: false
+  # Manual incremental rule changes require deploy_mode: "local" without a manager script.
+  routing_changes: true

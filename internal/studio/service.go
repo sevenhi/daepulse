@@ -55,6 +55,14 @@ func (s *Service) SetDeployer(d Deployer) {
 	s.mu.Unlock()
 }
 
+func (s *Service) SetSecretSync(fn SecretSyncFunc) {
+	s.mu.Lock()
+	if cd, ok := s.deployer.(*commandDeployer); ok {
+		cd.secretSync = fn
+	}
+	s.mu.Unlock()
+}
+
 func (s *Service) State() *StateStore   { return s.state }
 func (s *Service) Rules() *RulesStore   { return s.rules }
 func (s *Service) Geo() *GeoDataManager { return s.geo }

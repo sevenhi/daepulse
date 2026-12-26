@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/sevenhi/daepulse/internal/config"
+	"github.com/sevenhi/daepulse/internal/dae"
 	"github.com/sevenhi/daepulse/internal/quality"
 )
 
@@ -177,5 +178,74 @@ func TestAutoSafePauseAndResume(t *testing.T) {
 	}
 	if svc.State().Get().AutoPaused {
 		t.Fatal("expected AutoPaused=false after ResumeAuto")
+	}
+}
+
+func TestFreshPublishAutoSyncsAPISecret(t *testing.T) {
+	dir := t.TempDir()
+	cfgFile := filepath.Join(dir, "config.dae")
+	oldCfg := "api {\n    enabled: true\n    listen: '127.0.0.1:9527'\n    secret: 'oldsecret'\n}\n"
+	newCfg := "api {\n    enabled: true\n    listen: '127.0.0.1:9527'\n    secret: '0123456789abcdef0123456789abcdef'\n}\n"
+	if err := os.WriteFile(cfgFile, []byte(oldCfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	fakeBinDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(fakeBinDir, "dae"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", fakeBinDir+":"+os.Getenv("PATH"))
+
+	daeCli := dae.NewClient("http://127.0.0.1:9527/api/v1", "", "oldsecret", 2, 60)
+	var seenDuringVerify string
+	var syncedSecret string
+	shouldPass := false
+	verifier := func(context.Context) ([]StepResult, bool) {
+		seenDuringVerify = daeCli.Endpoint().APISecret
+		return []StepResult{{Name: "mock", Status: "ok"}}, shouldPass
+	}
+	syncFn := func(secret string) error {
+		syncedSecret = secret
+		return nil
+	}
+	d := NewDeployer(
+		config.StudioConfig{DeployMode: "local", ConfigPath: cfgFile, ManagerScript: filepath.Join(dir, "absent")},
+		WithDataDir(dir),
+		WithDAEClient(daeCli),
+		WithVerifier(verifier),
+		WithReloader(func(context.Context, string) error { return nil }),
+		WithSecretSync(syncFn),
+	)
+
+	// Failure path: must update during verify, then revert daeCli and NOT call secretSync
+	if res, err := d.Publish(context.Background(), DeployPayload{
+		ConfigMode: "fresh_managed",
+		Trigger:    "manual",
+		FullConfig: newCfg,
+	}); err == nil || !res.RolledBack {
+		t.Fatalf("expected rollback on failed verify, got res=%+v err=%v", res, err)
+	}
+	if seenDuringVerify != "0123456789abcdef0123456789abcdef" {
+		t.Fatalf("expected new secret active during verify, got %q", seenDuringVerify)
+	}
+	if daeCli.Endpoint().APISecret != "oldsecret" {
+		t.Fatalf("expected secret reverted to oldsecret on rollback, got %q", daeCli.Endpoint().APISecret)
+	}
+	if syncedSecret != "" {
+		t.Fatalf("secretSync must not be called on rollback, got %q", syncedSecret)
+	}
+
+	// Success path: updates daeCli and calls secretSync
+	shouldPass = true
+	res, err := d.Publish(context.Background(), DeployPayload{
+		ConfigMode: "fresh_managed",
+		Trigger:    "manual",
+		FullConfig: newCfg,
+	})
+	if err != nil || !res.OK {
+		t.Fatalf("expected fresh publish OK, got res=%+v err=%v", res, err)
+	}
+	if syncedSecret != "0123456789abcdef0123456789abcdef" || daeCli.Endpoint().APISecret != syncedSecret {
+		t.Fatalf("expected secret synced, got synced=%q client=%q", syncedSecret, daeCli.Endpoint().APISecret)
 	}
 }

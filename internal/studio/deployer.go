@@ -33,13 +33,17 @@ type VerifierFunc func(ctx context.Context) ([]StepResult, bool)
 // ReloaderFunc allows injecting deterministic reload/start behavior in tests.
 type ReloaderFunc func(ctx context.Context, daeBin string) error
 
+// SecretSyncFunc persists a newly generated DAE api.secret into panel state after a fresh publish succeeds.
+type SecretSyncFunc func(secret string) error
+
 type commandDeployer struct {
-	mu       sync.Mutex
-	cfg      config.StudioConfig
-	dataDir  string
-	dae      *dae.Client
-	verifier VerifierFunc
-	reloader ReloaderFunc
+	mu         sync.Mutex
+	cfg        config.StudioConfig
+	dataDir    string
+	dae        *dae.Client
+	verifier   VerifierFunc
+	reloader   ReloaderFunc
+	secretSync SecretSyncFunc
 }
 
 func NewDeployer(cfg config.StudioConfig, opts ...func(*commandDeployer)) Deployer {
@@ -64,6 +68,10 @@ func WithVerifier(fn VerifierFunc) func(*commandDeployer) {
 
 func WithReloader(fn ReloaderFunc) func(*commandDeployer) {
 	return func(d *commandDeployer) { d.reloader = fn }
+}
+
+func WithSecretSync(fn SecretSyncFunc) func(*commandDeployer) {
+	return func(d *commandDeployer) { d.secretSync = fn }
 }
 
 func (d *commandDeployer) reloadDAE(ctx context.Context, daeBin string) error {
@@ -372,6 +380,13 @@ func (d *commandDeployer) publishLocalManaged(ctx context.Context, payload Deplo
 	res.Steps = append(res.Steps, StepResult{Name: "write_config", Status: "ok", DurationMS: time.Since(t0).Milliseconds(), Detail: "已写入 " + res.NewLiveSHA})
 
 	// Step 4: Start or reload dae
+	prevSecret := ""
+	if d.dae != nil {
+		prevSecret = d.dae.Endpoint().APISecret
+	}
+	newSecret := ExtractAPISecret(payload.FullConfig)
+	secretUpdated := false
+
 	t0 = time.Now()
 	if err := d.reloadDAE(ctx, daeBin); err != nil {
 		res.Steps = append(res.Steps, StepResult{Name: "reload_dae", Status: "fail", DurationMS: time.Since(t0).Milliseconds(), Detail: err.Error()})
@@ -385,10 +400,21 @@ func (d *commandDeployer) publishLocalManaged(ctx context.Context, payload Deplo
 	}
 	res.Steps = append(res.Steps, StepResult{Name: "reload_dae", Status: "ok", DurationMS: time.Since(t0).Milliseconds(), Detail: "已完成热重载/启动"})
 
+	// Sync newly generated api.secret in-memory BEFORE VerifyConnectivity probes DAE API
+	if payload.ConfigMode == "fresh_managed" && newSecret != "" && newSecret != prevSecret && d.dae != nil {
+		ep := d.dae.Endpoint()
+		d.dae.UpdateEndpoint(ep.APIURL, ep.HostHeader, newSecret)
+		secretUpdated = true
+	}
+
 	// Step 5: Connectivity verification
 	verifySteps, ok := d.VerifyConnectivity(ctx)
 	res.Steps = append(res.Steps, verifySteps...)
 	if !ok {
+		if secretUpdated && d.dae != nil {
+			ep := d.dae.Endpoint()
+			d.dae.UpdateEndpoint(ep.APIURL, ep.HostHeader, prevSecret)
+		}
 		if hadExisting {
 			rbStart := time.Now()
 			_ = os.WriteFile(target, backupBytes, 0o600)
@@ -405,6 +431,18 @@ func (d *commandDeployer) publishLocalManaged(ctx context.Context, payload Deplo
 		}
 		res.Message = "发布后连通性自检未通过，已执行自动回滚"
 		return res, fmt.Errorf("%s", res.Message)
+	}
+
+	if payload.ConfigMode == "fresh_managed" && newSecret != "" && newSecret != prevSecret {
+		if d.secretSync != nil {
+			if err := d.secretSync(newSecret); err != nil {
+				res.Steps = append(res.Steps, StepResult{Name: "sync_api_secret", Status: "fail", Detail: "密钥已热更新，但持久化失败: " + err.Error()})
+			} else {
+				res.Steps = append(res.Steps, StepResult{Name: "sync_api_secret", Status: "ok", Detail: "已自动同步 DAE API 密钥"})
+			}
+		} else {
+			res.Steps = append(res.Steps, StepResult{Name: "sync_api_secret", Status: "ok", Detail: "已自动同步 DAE API 密钥"})
+		}
 	}
 
 	res.OK = true

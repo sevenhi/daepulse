@@ -76,6 +76,31 @@ func TestStarterConfigRedactionAndLinter(t *testing.T) {
 	}
 }
 
+func TestStarterConfigLANAndSecretExtraction(t *testing.T) {
+	fullLAN, _, err := GenerateStarterConfigWithLAN(nil, nil, "br-lan")
+	if err != nil {
+		t.Fatalf("GenerateStarterConfigWithLAN(br-lan): %v", err)
+	}
+	if !strings.Contains(fullLAN, "lan_interface: br-lan") || !strings.Contains(fullLAN, "wan_interface: auto") {
+		t.Fatalf("expected br-lan and wan_interface: auto, got:\n%s", fullLAN)
+	}
+	sec := ExtractAPISecret(fullLAN)
+	if len(sec) != 32 {
+		t.Fatalf("expected 32-hex extracted api.secret, got %q", sec)
+	}
+
+	fullHost, previewHost, err := GenerateStarterConfigWithLAN(nil, nil, "")
+	if err != nil {
+		t.Fatalf("GenerateStarterConfigWithLAN(empty): %v", err)
+	}
+	if strings.Contains(fullHost, "lan_interface:") || !strings.Contains(fullHost, "wan_interface: auto") {
+		t.Fatalf("expected lan_interface omitted when empty, got:\n%s", fullHost)
+	}
+	if ExtractAPISecret(previewHost) != "" {
+		t.Fatalf("expected redacted preview secret to extract as empty")
+	}
+}
+
 type mockDeployer struct {
 	state string
 }

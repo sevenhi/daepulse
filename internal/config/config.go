@@ -195,10 +195,11 @@ func Default() *Config {
 			BatchSize:  20,
 		},
 		Studio: StudioConfig{
-			DeployEnabled: false,
-			DeployMode:    "readonly",
-			ConfigPath:    "/etc/dae/config.dae",
-			ManagerScript: "/root/dae-manager.sh",
+			RoutingChanges: true,
+			DeployEnabled:  false,
+			DeployMode:     "local",
+			ConfigPath:     "/etc/dae/config.dae",
+			ManagerScript:  "",
 		},
 		Storage: StorageConfig{DataDir: "data"},
 		BaseDir: cwd,
@@ -316,13 +317,10 @@ func Load(path string, addrOverride, dataDirOverride string) (*Config, error) {
 		cfg.Quality.BatchSize = 20
 	}
 	if cfg.Studio.DeployMode == "" {
-		cfg.Studio.DeployMode = "readonly"
+		cfg.Studio.DeployMode = "local"
 	}
 	if cfg.Studio.ConfigPath == "" {
 		cfg.Studio.ConfigPath = "/etc/dae/config.dae"
-	}
-	if cfg.Studio.ManagerScript == "" {
-		cfg.Studio.ManagerScript = "/root/dae-manager.sh"
 	}
 	return cfg, nil
 }

@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"net"
+	"os"
 	"regexp"
 	"strings"
 
@@ -32,9 +33,105 @@ func sanitizeAlias(name string, used map[string]int) string {
 	return fmt.Sprintf("%s_%d", base, n+1)
 }
 
+// DetectLANInterface chooses the safest lan_interface value for a fresh starter config.
+//   - OpenWrt / bridges with br-lan -> "br-lan"
+//   - Linux router with ip_forward=1 -> first active non-WAN/non-virtual interface (preferring br*)
+//   - Single-NIC host without forwarding -> "" (omit lan_interface; wan_interface: auto covers local traffic)
+func DetectLANInterface() string {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return ""
+	}
+	for _, ifc := range ifaces {
+		if ifc.Name == "br-lan" {
+			return "br-lan"
+		}
+	}
+	fwd, err := os.ReadFile("/proc/sys/net/ipv4/ip_forward")
+	if err != nil || strings.TrimSpace(string(fwd)) != "1" {
+		return ""
+	}
+	wanIface := detectDefaultRouteIface()
+	var fallback string
+	for _, ifc := range ifaces {
+		if ifc.Flags&net.FlagUp == 0 || ifc.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		name := ifc.Name
+		if name == "lo" || name == wanIface {
+			continue
+		}
+		if strings.HasPrefix(name, "docker") ||
+			strings.HasPrefix(name, "veth") ||
+			strings.HasPrefix(name, "tailscale") ||
+			strings.HasPrefix(name, "wg") ||
+			strings.HasPrefix(name, "tun") ||
+			strings.HasPrefix(name, "tap") ||
+			strings.HasPrefix(name, "virbr") {
+			continue
+		}
+		if strings.HasPrefix(name, "br") {
+			return name
+		}
+		if fallback == "" {
+			fallback = name
+		}
+	}
+	return fallback
+}
+
+func detectDefaultRouteIface() string {
+	raw, err := os.ReadFile("/proc/net/route")
+	if err != nil {
+		return ""
+	}
+	for i, line := range strings.Split(string(raw), "\n") {
+		if i == 0 {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) >= 2 && fields[1] == "00000000" {
+			return fields[0]
+		}
+	}
+	return ""
+}
+
+// ExtractAPISecret returns the api.secret value from a DAE config text, or "" if absent/redacted.
+func ExtractAPISecret(cfgText string) string {
+	a, b, ok := findBlockBounds(strings.ToLower(cfgText), "api")
+	if !ok || a+1 >= b || b > len(cfgText) {
+		return ""
+	}
+	block := cfgText[a+1 : b]
+	for _, line := range strings.Split(block, "\n") {
+		line, _, _ = strings.Cut(line, "#")
+		trimmed := strings.TrimSpace(line)
+		if !strings.HasPrefix(strings.ToLower(trimmed), "secret") {
+			continue
+		}
+		k, v, hasColon := strings.Cut(trimmed, ":")
+		if !hasColon || strings.TrimSpace(strings.ToLower(k)) != "secret" {
+			continue
+		}
+		val := strings.TrimSpace(v)
+		val = strings.Trim(val, `"'`)
+		if val == "<redacted>" {
+			return ""
+		}
+		return val
+	}
+	return ""
+}
+
 // GenerateStarterConfig renders a beginner-safe config.dae template (fullConfig stays in memory only,
 // while redactedPreview omits all URIs/credentials/server IPs for UI display & Lint).
 func GenerateStarterConfig(nodes []subscriptions.ParsedNode, pinnedAINodes []string) (fullConfig, redactedPreview string, err error) {
+	return GenerateStarterConfigWithLAN(nodes, pinnedAINodes, DetectLANInterface())
+}
+
+// GenerateStarterConfigWithLAN renders a starter config with an explicit lan_interface (empty omits it).
+func GenerateStarterConfigWithLAN(nodes []subscriptions.ParsedNode, pinnedAINodes []string, lanIface string) (fullConfig, redactedPreview string, err error) {
 	pinnedSet := map[string]bool{}
 	for _, p := range pinnedAINodes {
 		if p = strings.TrimSpace(p); p != "" {
@@ -116,11 +213,13 @@ func GenerateStarterConfig(nodes []subscriptions.ParsedNode, pinnedAINodes []str
 	secretBytes := make([]byte, 16)
 	_, _ = rand.Read(secretBytes)
 	apiSecret := hex.EncodeToString(secretBytes)
+	lanLine := ""
+	if li := strings.TrimSpace(lanIface); li != "" {
+		lanLine = "    lan_interface: " + li + "\n"
+	}
 	build := func(nodeLines, directLines []string, secretLine string) string {
 		var b strings.Builder
-		b.WriteString(`global {
-    lan_interface: br-lan
-    wan_interface: auto
+		b.WriteString("global {\n" + lanLine + `    wan_interface: auto
     log_level: info
     allow_insecure: false
     auto_config_kernel_parameter: true
