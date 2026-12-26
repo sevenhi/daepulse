@@ -15,7 +15,7 @@ import type { OverviewResponse, TelemetrySummary } from './types/api';
 
 export function App() {
   const [page, setPage] = useState<PageId>('overview');
-  const { dark, toggle } = useTheme();
+  const { mode: themeMode, cycle: cycleTheme } = useTheme();
   const admin = useAdmin();
   const { tick, streamState } = useLiveStream(true);
   const [overview, setOverview] = useState<OverviewResponse | null>(null);
@@ -55,8 +55,8 @@ export function App() {
       <Layout
         page={page}
         onNavigate={setPage}
-        dark={dark}
-        onToggleTheme={toggle}
+        themeMode={themeMode}
+        onCycleTheme={cycleTheme}
         connected={connected}
         daeVersion={overview?.dae_version}
         streamState={streamState}
