@@ -34,7 +34,7 @@ const NAV_GROUPS: { section: string; items: NavItem[] }[] = [
   {
     section: '观测',
     items: [
-      { id: 'overview', label: '总览', short: '总览', icon: Activity },
+      { id: 'overview', label: '网络总览', short: '总览', icon: Activity },
       { id: 'groups', label: '分组节点', short: '节点', icon: Layers },
       { id: 'live', label: '实时诊断', short: '诊断', icon: Radio },
       { id: 'telemetry', label: '趋势巡检', short: '巡检', icon: BarChart3 },
