@@ -5,15 +5,17 @@ import {
   ChevronDown,
   ChevronUp,
   Cpu,
+  Database,
   Download,
   Gauge,
   HardDrive,
+  RefreshCw,
   ShieldCheck,
   SlidersHorizontal,
 } from 'lucide-react';
-import { apiFetch } from '../../api/client';
+import { apiFetch, formatTime } from '../../api/client';
 import { StatusBadge } from '../StatusBadge';
-import type { QualityCoreStatus, QualityPolicy, QualityStatus } from '../../types/api';
+import type { GeoDataStatus, QualityCoreStatus, QualityPolicy, QualityStatus } from '../../types/api';
 
 const WEEKDAYS = [
   { val: 1, label: '一' },
@@ -67,6 +69,73 @@ export function CoreAndRulesTab({
   const [editDelta, setEditDelta] = useState(15);
   const [editBlackout, setEditBlackout] = useState('19:30-23:30');
   const [editPinnedAI, setEditPinnedAI] = useState('');
+
+  // GeoData state
+  const [geoStatus, setGeoStatus] = useState<GeoDataStatus | null>(null);
+  const [geoAuto, setGeoAuto] = useState(false);
+  const [geoInterval, setGeoInterval] = useState(7);
+  const [geoMirror, setGeoMirror] = useState('auto');
+  const [geoUpdating, setGeoUpdating] = useState(false);
+  const [geoSaving, setGeoSaving] = useState(false);
+
+  const loadGeo = async () => {
+    try {
+      const g = await apiFetch<GeoDataStatus>('/api/studio/geodata');
+      setGeoStatus(g);
+      setGeoAuto(Boolean(g.config?.auto_update));
+      setGeoInterval(g.config?.interval_days || 7);
+      setGeoMirror(g.config?.mirror || 'auto');
+    } catch {
+      // ignore transient
+    }
+  };
+
+  useEffect(() => {
+    loadGeo();
+  }, []);
+
+  const handleGeoUpdate = async () => {
+    if (!adminUnlocked) {
+      onNotify('bad', '请先解锁管理模式');
+      return;
+    }
+    setGeoUpdating(true);
+    try {
+      const st = await apiFetch<GeoDataStatus>('/api/studio/geodata/update', { method: 'POST' });
+      setGeoStatus(st);
+      onNotify('good', 'geoip.dat 与 geosite.dat 已通过 SHA-256 校验、验证并热重载');
+    } catch (err) {
+      onNotify('bad', err instanceof Error ? err.message : '规则库更新失败');
+      await loadGeo();
+    } finally {
+      setGeoUpdating(false);
+    }
+  };
+
+  const handleGeoSaveConfig = async () => {
+    if (!adminUnlocked) {
+      onNotify('bad', '请先解锁管理模式');
+      return;
+    }
+    setGeoSaving(true);
+    try {
+      await apiFetch('/api/studio/geodata/config', {
+        method: 'PUT',
+        body: JSON.stringify({
+          auto_update: geoAuto,
+          interval_days: geoInterval,
+          mirror: geoMirror,
+          source: geoStatus?.config?.source || 'Loyalsoldier/v2ray-rules-dat',
+        }),
+      });
+      onNotify('good', 'GeoData 自动更新设置已保存');
+      await loadGeo();
+    } catch (err) {
+      onNotify('bad', err instanceof Error ? err.message : '保存失败');
+    } finally {
+      setGeoSaving(false);
+    }
+  };
 
   useEffect(() => {
     if (core?.detected_local?.length && !localPath) {
@@ -750,6 +819,103 @@ export function CoreAndRulesTab({
           </button>
         </div>
       </form>
+
+      {/* Card 3: GeoData (geoip.dat / geosite.dat) */}
+      <div className="card p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 className="text-sm font-semibold flex items-center gap-2">
+              <Database className="h-4 w-4 text-[var(--accent)]" />
+              <span>GeoData 规则库（geoip.dat / geosite.dat）</span>
+            </h2>
+            <p className="text-xs muted-text mt-0.5">
+              同步社区规则库（Loyalsoldier/v2ray-rules-dat），强制 SHA-256 校验、备份与 dae validate 验证，失败自动回滚。
+            </p>
+          </div>
+          <button
+            type="button"
+            disabled={!adminUnlocked || geoUpdating || !geoStatus?.can_update}
+            onClick={handleGeoUpdate}
+            className="inline-flex items-center gap-1.5 rounded-xl bg-teal-700 hover:bg-teal-800 disabled:opacity-45 text-white px-3.5 py-2 text-xs font-semibold cursor-pointer"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${geoUpdating ? 'animate-spin' : ''}`} />
+            {geoUpdating ? '下载校验并热重载中…' : '立即更新规则库'}
+          </button>
+        </div>
+
+        {geoStatus?.detail && (
+          <div className="rounded-xl border border-amber-500/35 bg-amber-500/8 px-3.5 py-2 text-xs text-amber-800 dark:text-amber-200">
+            {geoStatus.detail}
+          </div>
+        )}
+
+        <div className="grid sm:grid-cols-2 gap-3 text-xs">
+          {(geoStatus?.files || []).map((f) => (
+            <div key={f.name} className="rounded-xl border border-[var(--border)] bg-[var(--surface-muted)] p-3.5 space-y-1">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-semibold font-mono text-sm">{f.name}</span>
+                <StatusBadge tone={f.exists ? 'good' : 'warn'}>
+                  {f.exists ? `${(f.size_bytes / (1024 * 1024)).toFixed(2)} MB` : '未找到'}
+                </StatusBadge>
+              </div>
+              <div className="font-mono text-[10px] muted-text truncate">
+                目标路径：{f.real_path || f.path}
+              </div>
+              {f.exists && (
+                <div className="muted-text text-[11px]">
+                  更新时间：{f.mod_time ? formatTime(f.mod_time, true) : '—'}
+                  {f.sha12 ? ` · SHA ${f.sha12}` : ''}
+                </div>
+              )}
+            </div>
+          ))}
+        </div>
+
+        <div className="grid sm:grid-cols-3 gap-3 text-xs pt-2 border-t border-[var(--border)]">
+          <label className="flex items-center gap-2 cursor-pointer">
+            <input type="checkbox" checked={geoAuto} onChange={(e) => setGeoAuto(e.target.checked)} />
+            <span>开启定期自动更新</span>
+          </label>
+          <div className="flex items-center gap-2">
+            <span className="muted-text shrink-0">间隔（天）</span>
+            <input
+              type="number"
+              min={1}
+              max={90}
+              value={geoInterval}
+              onChange={(e) => setGeoInterval(Number(e.target.value) || 7)}
+              className="w-20 rounded-lg border border-[var(--border)] bg-[var(--surface-muted)] px-2.5 py-1.5"
+            />
+          </div>
+          <div className="flex items-center gap-2">
+            <select
+              value={geoMirror}
+              onChange={(e) => setGeoMirror(e.target.value)}
+              className="flex-1 rounded-lg border border-[var(--border)] bg-[var(--surface-muted)] px-2.5 py-1.5"
+            >
+              <option value="auto">自动优选加速源</option>
+              <option value="gh-proxy">gh-proxy.com</option>
+              <option value="ghfast">ghfast.top</option>
+              <option value="direct">GitHub 官方直连</option>
+            </select>
+            <button
+              type="button"
+              disabled={!adminUnlocked || geoSaving}
+              onClick={handleGeoSaveConfig}
+              className="rounded-lg pill-surface hover:border-[var(--accent)] disabled:opacity-45 px-3 py-1.5 font-medium cursor-pointer shrink-0"
+            >
+              {geoSaving ? '保存中' : '保存'}
+            </button>
+          </div>
+        </div>
+
+        {(geoStatus?.config?.last_updated || geoStatus?.config?.last_error) && (
+          <div className="text-[11px] muted-text flex flex-wrap gap-3">
+            {geoStatus.config.last_updated && <span>上次由 DaePulse 更新：{formatTime(geoStatus.config.last_updated, true)}</span>}
+            {geoStatus.config.last_error && <span className="text-rose-600 dark:text-rose-400">上次失败：{geoStatus.config.last_error}</span>}
+          </div>
+        )}
+      </div>
     </div>
   );
 }

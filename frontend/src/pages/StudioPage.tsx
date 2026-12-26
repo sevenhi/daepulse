@@ -12,6 +12,7 @@ import {
   Play,
   RefreshCw,
   RotateCcw,
+  Route,
   ShieldCheck,
   SlidersHorizontal,
   Sparkles,
@@ -22,6 +23,7 @@ import { apiFetch, formatTime } from '../api/client';
 import { StatusBadge } from '../components/StatusBadge';
 import { CoreAndRulesTab } from '../components/studio/CoreAndRulesTab';
 import { NodeScoresTab } from '../components/studio/NodeScoresTab';
+import { RulesAndGroupsTab } from '../components/studio/RulesAndGroupsTab';
 import type {
   NodeScore,
   QualityCoreStatus,
@@ -32,7 +34,7 @@ import type {
   StudioStepResult,
 } from '../types/api';
 
-type StudioTab = 'diff' | 'scores' | 'rules';
+type StudioTab = 'diff' | 'rules_groups' | 'scores' | 'core';
 
 const WEEKDAYS = [
   { val: 1, label: '一' },
@@ -388,8 +390,8 @@ export function StudioPage({
             )}
             <button
               type="button"
-              onClick={() => setTab('rules')}
-              title="点击切换或管理评测内核"
+              onClick={() => setTab('core')}
+              title="点击切换或管理评测内核与规则库"
               className="cursor-pointer hover:opacity-85 transition"
             >
               <StatusBadge tone={coreReady ? 'good' : 'warn'}>
@@ -425,7 +427,7 @@ export function StudioPage({
           ) : (
             <button
               type="button"
-              onClick={() => setTab('rules')}
+              onClick={() => setTab('core')}
               className="inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-medium pill-surface hover:border-[var(--accent)] cursor-pointer"
             >
               <Cpu className="h-3.5 w-3.5" />
@@ -509,7 +511,7 @@ export function StudioPage({
       </div>
 
       {/* Onboarding banner when core not ready */}
-      {qStatus && !coreReady && tab !== 'rules' && (
+      {qStatus && !coreReady && tab !== 'core' && (
         <div className="rounded-xl border border-teal-500/35 bg-teal-500/8 px-4 py-3 text-xs flex flex-wrap items-center justify-between gap-2">
           <span className="flex items-center gap-2">
             <Sparkles className="h-4 w-4 text-[var(--accent)] shrink-0" />
@@ -517,7 +519,7 @@ export function StudioPage({
           </span>
           <button
             type="button"
-            onClick={() => setTab('rules')}
+            onClick={() => setTab('core')}
             className="rounded-lg bg-teal-700 hover:bg-teal-800 text-white px-3 py-1 font-medium cursor-pointer"
           >
             前往启用
@@ -582,13 +584,14 @@ export function StudioPage({
             <span>
               校验通过（{report.lint_passed}/{report.lint_total}）·{' '}
               {changedGroupCount > 0 ? `发现 ${changedGroupCount} 个分组可优化，` : ''}
+              {report.custom_rules_changed ? '自定义规则待生效，' : ''}
               可安全更新（更新前自动备份，异常自动回滚）
             </span>
           </div>
         )
       )}
 
-      {/* 3 In-Page Tabs */}
+      {/* 4 In-Page Tabs */}
       <div className="flex flex-wrap items-center gap-1 border-b border-[var(--border)]">
         <button
           type="button"
@@ -601,7 +604,28 @@ export function StudioPage({
         >
           <Sparkles className="h-3.5 w-3.5" />
           <span>更新与差异</span>
-          {changedGroupCount > 0 && <StatusBadge tone="warn">{changedGroupCount}</StatusBadge>}
+          {(changedGroupCount > 0 || report?.custom_rules_changed) && (
+            <StatusBadge tone="warn">
+              {changedGroupCount + (report?.custom_rules_changed ? 1 : 0)}
+            </StatusBadge>
+          )}
+        </button>
+        <button
+          type="button"
+          onClick={() => setTab('rules_groups')}
+          className={`inline-flex items-center gap-1.5 px-4 py-2.5 text-xs font-semibold border-b-2 transition cursor-pointer ${
+            tab === 'rules_groups'
+              ? 'border-teal-600 text-[var(--accent)]'
+              : 'border-transparent muted-text hover:text-[var(--text)]'
+          }`}
+        >
+          <Route className="h-3.5 w-3.5" />
+          <span>分组与规则</span>
+          {((report?.custom_rule_count ?? 0) + (report?.custom_group_count ?? 0)) > 0 && (
+            <StatusBadge tone="neutral">
+              {(report?.custom_rule_count ?? 0) + (report?.custom_group_count ?? 0)}
+            </StatusBadge>
+          )}
         </button>
         <button
           type="button"
@@ -620,15 +644,15 @@ export function StudioPage({
         </button>
         <button
           type="button"
-          onClick={() => setTab('rules')}
+          onClick={() => setTab('core')}
           className={`inline-flex items-center gap-1.5 px-4 py-2.5 text-xs font-semibold border-b-2 transition cursor-pointer ${
-            tab === 'rules'
+            tab === 'core'
               ? 'border-teal-600 text-[var(--accent)]'
               : 'border-transparent muted-text hover:text-[var(--text)]'
           }`}
         >
           <Cpu className="h-3.5 w-3.5" />
-          <span>内核与规则</span>
+          <span>内核与规则库</span>
         </button>
       </div>
 
@@ -873,6 +897,14 @@ export function StudioPage({
         )
       )}
 
+      {tab === 'rules_groups' && (
+        <RulesAndGroupsTab
+          adminUnlocked={adminUnlocked}
+          onRulesUpdated={loadCandidate}
+          onNotify={notify}
+        />
+      )}
+
       {tab === 'scores' && (
         <NodeScoresTab
           scores={scores}
@@ -885,14 +917,14 @@ export function StudioPage({
           liveOnly={liveOnly}
           onLiveOnlyChange={setLiveOnly}
           coreReady={coreReady}
-          onGoToRules={() => setTab('rules')}
+          onGoToRules={() => setTab('core')}
           onStartRun={handleStartRun}
           running={Boolean(qStatus?.running)}
           adminUnlocked={adminUnlocked}
         />
       )}
 
-      {tab === 'rules' && (
+      {tab === 'core' && (
         <CoreAndRulesTab
           adminUnlocked={adminUnlocked}
           status={qStatus}

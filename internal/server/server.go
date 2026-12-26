@@ -92,6 +92,7 @@ func New(cfg *config.Config, st *state.Store, distFS fs.FS) *Server {
 	}
 
 	studioSvc := studio.NewService(cfg.Studio, subsMgr, qm, daeCli, cfg.ResolvedDataDir())
+	studioSvc.Start()
 	if qm != nil {
 		qm.OnRunCompleted(func(ctx context.Context, run quality.QualityRun) {
 			studioSvc.InvalidateCache()
@@ -128,6 +129,9 @@ func (s *Server) Close() {
 	}
 	if s.subs != nil {
 		s.subs.Stop()
+	}
+	if s.studio != nil {
+		s.studio.Stop()
 	}
 }
 
@@ -218,6 +222,12 @@ func (s *Server) routes() {
 	m.HandleFunc("POST /api/studio/rollback", s.requireAdmin(s.handleStudioRollback))
 	m.HandleFunc("POST /api/studio/auto/resume", s.requireAdmin(s.handleStudioAutoResume))
 	m.HandleFunc("POST /api/studio/verify", s.requireAdmin(s.handleStudioVerify))
+	m.HandleFunc("GET /api/studio/rules", s.handleStudioGetRules)
+	m.HandleFunc("PUT /api/studio/rules", s.requireAdmin(s.handleStudioPutRules))
+	m.HandleFunc("PUT /api/studio/groups", s.requireAdmin(s.handleStudioPutGroups))
+	m.HandleFunc("GET /api/studio/geodata", s.handleStudioGeoDataStatus)
+	m.HandleFunc("PUT /api/studio/geodata/config", s.requireAdmin(s.handleStudioGeoDataConfig))
+	m.HandleFunc("POST /api/studio/geodata/update", s.requireAdmin(s.handleStudioGeoDataUpdate))
 
 	// Embedded SPA fallback
 	m.HandleFunc("/", s.handleSPA)

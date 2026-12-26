@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/sevenhi/daepulse/internal/auth"
+	"github.com/sevenhi/daepulse/internal/studio"
 )
 
 func (s *Server) ensureStudio(w http.ResponseWriter) bool {
@@ -102,4 +103,117 @@ func (s *Server) handleStudioVerify(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	steps, ok := s.studio.VerifyNow(ctx)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": ok, "steps": steps})
+}
+
+func (s *Server) handleStudioGetRules(w http.ResponseWriter, r *http.Request) {
+	if !s.ensureStudio(w) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+	bundle := s.studio.Rules().Get()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"custom_rules":    bundle.CustomRules,
+		"custom_groups":   bundle.CustomGroups,
+		"geodata":         bundle.GeoData,
+		"available_nodes": s.studio.AvailableLiveNodes(ctx),
+	})
+}
+
+func (s *Server) handleStudioPutRules(w http.ResponseWriter, r *http.Request) {
+	if !s.ensureStudio(w) {
+		return
+	}
+	var req struct {
+		CustomRules []studio.CustomRule `json:"custom_rules"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"detail": "请求参数无效"})
+		return
+	}
+	if err := s.studio.Rules().SaveRules(req.CustomRules); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"detail": err.Error()})
+		return
+	}
+	s.studio.InvalidateCache()
+	s.store.RecordAudit("studio.rules.update", "custom_rules", "ok", auth.ClientIP(r), map[string]any{
+		"count": len(req.CustomRules),
+	})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":           true,
+		"custom_rules": s.studio.Rules().Get().CustomRules,
+	})
+}
+
+func (s *Server) handleStudioPutGroups(w http.ResponseWriter, r *http.Request) {
+	if !s.ensureStudio(w) {
+		return
+	}
+	var req struct {
+		CustomGroups []studio.CustomGroup `json:"custom_groups"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"detail": "请求参数无效"})
+		return
+	}
+	if err := s.studio.Rules().SaveGroups(req.CustomGroups); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"detail": err.Error()})
+		return
+	}
+	s.studio.InvalidateCache()
+	s.store.RecordAudit("studio.groups.update", "custom_groups", "ok", auth.ClientIP(r), map[string]any{
+		"count": len(req.CustomGroups),
+	})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":            true,
+		"custom_groups": s.studio.Rules().Get().CustomGroups,
+	})
+}
+
+func (s *Server) handleStudioGeoDataStatus(w http.ResponseWriter, r *http.Request) {
+	if !s.ensureStudio(w) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+	writeJSON(w, http.StatusOK, s.studio.Geo().Inspect(ctx))
+}
+
+func (s *Server) handleStudioGeoDataConfig(w http.ResponseWriter, r *http.Request) {
+	if !s.ensureStudio(w) {
+		return
+	}
+	var req studio.GeoDataConfig
+	if err := decodeJSON(r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"detail": "请求参数无效"})
+		return
+	}
+	if err := s.studio.Rules().SaveGeoConfig(req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"detail": err.Error()})
+		return
+	}
+	s.store.RecordAudit("studio.geodata.config", "geodata", "ok", auth.ClientIP(r), map[string]any{
+		"auto_update":   req.AutoUpdate,
+		"interval_days": req.IntervalDays,
+		"mirror":        req.Mirror,
+	})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "config": s.studio.Rules().Get().GeoData})
+}
+
+func (s *Server) handleStudioGeoDataUpdate(w http.ResponseWriter, r *http.Request) {
+	if !s.ensureStudio(w) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Minute)
+	defer cancel()
+	st, err := s.studio.Geo().UpdateNow(ctx)
+	if err != nil {
+		s.store.RecordAudit("studio.geodata.update", "geodata", "error", auth.ClientIP(r), map[string]any{"error": err.Error()})
+		writeJSON(w, http.StatusConflict, map[string]any{"detail": err.Error(), "status": st})
+		return
+	}
+	s.store.RecordAudit("studio.geodata.update", "geodata", "ok", auth.ClientIP(r), map[string]any{
+		"last_updated": st.Config.LastUpdated,
+	})
+	writeJSON(w, http.StatusOK, st)
 }

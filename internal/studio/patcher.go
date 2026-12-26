@@ -3,9 +3,17 @@ package studio
 import (
 	"fmt"
 	"regexp"
+	"sort"
 	"strings"
 
 	"github.com/sevenhi/daepulse/internal/quality"
+)
+
+const (
+	customRulesStart  = "# >>> daepulse:custom-rules:start"
+	customRulesEnd    = "# <<< daepulse:custom-rules:end"
+	customGroupsStart = "# >>> daepulse:custom-groups:start"
+	customGroupsEnd   = "# <<< daepulse:custom-groups:end"
 )
 
 var (
@@ -339,5 +347,260 @@ func mapKeys(m map[string]bool) []string {
 	for k := range m {
 		out = append(out, k)
 	}
+	sort.Strings(out)
 	return out
+}
+
+// SelectNodesForCustomGroup picks live-compatible node aliases for a user-defined group.
+func SelectNodesForCustomGroup(g CustomGroup, scores []quality.NodeScore, exactSet map[string]bool, byKey map[string][]string) (selected []string, pinned []string, skipped []string) {
+	seen := map[string]bool{}
+	if g.Mode == "manual" {
+		for _, n := range g.ManualNodes {
+			alias := resolveAlias(n, exactSet, byKey)
+			if alias == "" {
+				skipped = append(skipped, n)
+				continue
+			}
+			if !seen[alias] {
+				seen[alias] = true
+				selected = append(selected, alias)
+			}
+		}
+		return selected, nil, skipped
+	}
+
+	// auto mode
+	include := map[string]bool{}
+	for _, cc := range g.IncludeCountries {
+		if c := strings.ToUpper(strings.TrimSpace(cc)); c != "" {
+			include[c] = true
+		}
+	}
+	exclude := map[string]bool{}
+	for _, cc := range g.ExcludeCountries {
+		if c := strings.ToUpper(strings.TrimSpace(cc)); c != "" {
+			exclude[c] = true
+		}
+	}
+
+	pinnedSet := map[string]bool{}
+	for _, p := range g.PinnedNodes {
+		alias := resolveAlias(p, exactSet, byKey)
+		if alias == "" {
+			skipped = append(skipped, p)
+			continue
+		}
+		if !pinnedSet[alias] {
+			pinnedSet[alias] = true
+			pinned = append(pinned, alias)
+		}
+	}
+
+	maxNodes := g.MaxNodes
+	if maxNodes <= 0 {
+		maxNodes = 5
+	}
+	cands := make([]quality.NodeScore, 0, len(scores))
+	for _, s := range scores {
+		if !s.Alive {
+			continue
+		}
+		ccCF := strings.ToUpper(strings.TrimSpace(s.CountryCF))
+		ccIP := strings.ToUpper(strings.TrimSpace(s.CountryIPInfo))
+		if len(include) > 0 && !include[ccCF] && !include[ccIP] {
+			continue
+		}
+		if exclude[ccCF] || exclude[ccIP] {
+			continue
+		}
+		if g.RequireAI && !s.AIReady {
+			continue
+		}
+		if g.RequireStream && !s.StreamReady {
+			continue
+		}
+		cands = append(cands, s)
+	}
+	sort.Slice(cands, func(i, j int) bool {
+		si := cands[i].GroupScores["proxy"]
+		sj := cands[j].GroupScores["proxy"]
+		if si != sj {
+			return si > sj
+		}
+		return cands[i].P50MS < cands[j].P50MS
+	})
+
+	for _, c := range cands {
+		if len(selected)+len(pinned) >= maxNodes {
+			break
+		}
+		alias := resolveAlias(c.Name, exactSet, byKey)
+		if alias == "" || pinnedSet[alias] || seen[alias] {
+			continue
+		}
+		seen[alias] = true
+		selected = append(selected, alias)
+	}
+	return selected, pinned, skipped
+}
+
+func replaceOrRemoveMarkerBlock(inner, startMarker, endMarker, newBlock string) (string, bool) {
+	sIdx := strings.Index(inner, startMarker)
+	eIdx := strings.Index(inner, endMarker)
+	if sIdx >= 0 && eIdx > sIdx {
+		lineStart := strings.LastIndexByte(inner[:sIdx], '\n') + 1
+		lineEnd := eIdx + len(endMarker)
+		if lineEnd < len(inner) && inner[lineEnd] == '\n' {
+			lineEnd++
+		}
+		if newBlock == "" {
+			return inner[:lineStart] + inner[lineEnd:], true
+		}
+		return inner[:lineStart] + newBlock + inner[lineEnd:], true
+	}
+	return inner, false
+}
+
+// PatchCustomGroups injects or updates user-defined groups strictly inside the managed marker
+// block in group { ... }, preserving all built-in and hand-written groups untouched.
+func PatchCustomGroups(cfgText string, groups []CustomGroup, scores []quality.NodeScore) (string, []GroupDiff, bool, error) {
+	open, closeIdx, ok := findBlockBounds(cfgText, "group")
+	if !ok {
+		return cfgText, nil, false, nil
+	}
+	aliases := ExtractNodeAliases(cfgText)
+	exactSet := make(map[string]bool, len(aliases))
+	byKey := map[string][]string{}
+	for _, a := range aliases {
+		exactSet[a] = true
+		if k := quality.CanonicalNodeKey(a); k != "" {
+			byKey[k] = append(byKey[k], a)
+		}
+	}
+
+	var diffs []GroupDiff
+	var blocks []string
+	for _, g := range groups {
+		ng, err := ValidateCustomGroup(g)
+		if err != nil {
+			continue
+		}
+		selected, pinned, skipped := SelectNodesForCustomGroup(ng, scores, exactSet, byKey)
+		effective := len(selected) + len(pinned)
+		if effective < ng.MinNodes || effective == 0 {
+			diffs = append(diffs, GroupDiff{
+				Group:   ng.Name,
+				Pinned:  pinned,
+				Skipped: skipped,
+				Reason:  fmt.Sprintf("自定义分组匹配节点 (%d) 不足下限 (%d)，暂未写入", effective, ng.MinNodes),
+			})
+			continue
+		}
+		var sb strings.Builder
+		sb.WriteString(fmt.Sprintf("    %s {\n", ng.Name))
+		for _, p := range pinned {
+			sb.WriteString(fmt.Sprintf("        filter: name('%s') [add_latency: -1000ms]\n", p))
+		}
+		allPool := append([]string(nil), pinned...)
+		allPool = append(allPool, selected...)
+		sb.WriteString(fmt.Sprintf("        filter: name(%s)\n", quoteList(allPool)))
+		sb.WriteString(fmt.Sprintf("        policy: %s\n", ng.Policy))
+		sb.WriteString("    }\n")
+		blocks = append(blocks, sb.String())
+
+		reason := "自定义分组（自动优选）"
+		if ng.Mode == "manual" {
+			reason = "自定义分组（手动指定）"
+		}
+		diffs = append(diffs, GroupDiff{
+			Group:   ng.Name,
+			Added:   selected,
+			Pinned:  pinned,
+			Skipped: skipped,
+			Reason:  reason,
+		})
+	}
+
+	var newSection string
+	if len(blocks) > 0 {
+		newSection = fmt.Sprintf("    %s\n%s    %s\n", customGroupsStart, strings.Join(blocks, ""), customGroupsEnd)
+	}
+
+	inner := cfgText[open+1 : closeIdx]
+	updatedInner, replaced := replaceOrRemoveMarkerBlock(inner, customGroupsStart, customGroupsEnd, newSection)
+	if !replaced {
+		if newSection == "" {
+			return cfgText, diffs, false, nil
+		}
+		if !strings.HasSuffix(updatedInner, "\n") {
+			updatedInner += "\n"
+		}
+		updatedInner += newSection
+	}
+	patched := cfgText[:open+1] + updatedInner + cfgText[closeIdx:]
+	return patched, diffs, patched != cfgText, nil
+}
+
+// PatchCustomRules injects or updates user-defined routing rules strictly inside the managed
+// marker block in routing { ... }, right after anti-loop/LAN direct rules and before defaults.
+func PatchCustomRules(cfgText string, rules []CustomRule) (string, int, bool, error) {
+	open, closeIdx, ok := findBlockBounds(cfgText, "routing")
+	if !ok {
+		return cfgText, 0, false, nil
+	}
+
+	var lines []string
+	enabledCount := 0
+	for _, r := range rules {
+		if !r.Enabled {
+			continue
+		}
+		rendered, err := ValidateAndRenderRule(r)
+		if err != nil {
+			continue
+		}
+		enabledCount++
+		if c := strings.TrimSpace(r.Comment); c != "" {
+			lines = append(lines, fmt.Sprintf("    # %s", c))
+		}
+		lines = append(lines, "    "+rendered)
+	}
+
+	var newSection string
+	if len(lines) > 0 {
+		newSection = fmt.Sprintf("    %s\n%s\n    %s\n", customRulesStart, strings.Join(lines, "\n"), customRulesEnd)
+	}
+
+	inner := cfgText[open+1 : closeIdx]
+	updatedInner, replaced := replaceOrRemoveMarkerBlock(inner, customRulesStart, customRulesEnd, newSection)
+	if !replaced {
+		if newSection == "" {
+			return cfgText, 0, false, nil
+		}
+		// Pick a safe insertion anchor after anti-loop & private LAN direct rules
+		anchors := []string{
+			"domain(geosite: private)",
+			"dip(geoip: private)",
+			"dscp(4)",
+		}
+		insertAt := -1
+		for _, anchor := range anchors {
+			if idx := strings.Index(inner, anchor); idx >= 0 {
+				if nl := strings.IndexByte(inner[idx:], '\n'); nl >= 0 {
+					insertAt = idx + nl + 1
+				} else {
+					insertAt = len(inner)
+				}
+				break
+			}
+		}
+		if insertAt < 0 {
+			updatedInner = "\n" + newSection + inner
+		} else {
+			updatedInner = inner[:insertAt] + newSection + inner[insertAt:]
+		}
+	}
+
+	patched := cfgText[:open+1] + updatedInner + cfgText[closeIdx:]
+	return patched, enabledCount, patched != cfgText, nil
 }

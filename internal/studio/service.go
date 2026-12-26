@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -24,6 +25,8 @@ type Service struct {
 	dae      *dae.Client
 	deployer Deployer
 	state    *StateStore
+	rules    *RulesStore
+	geo      *GeoDataManager
 	last     *CandidateReport
 	// cached in-memory full config for Publish (never returned to UI/API)
 	lastFullConfig      string
@@ -35,13 +38,17 @@ func NewService(cfg config.StudioConfig, subs *subscriptions.Manager, qm *qualit
 	if len(dataDir) > 0 {
 		dd = dataDir[0]
 	}
+	dep := NewDeployer(cfg, WithDataDir(dd), WithDAEClient(daeCli))
+	rs := OpenRulesStore(dd)
 	return &Service{
 		cfg:      cfg,
 		subs:     subs,
 		quality:  qm,
 		dae:      daeCli,
-		deployer: NewDeployer(cfg, WithDataDir(dd), WithDAEClient(daeCli)),
+		deployer: dep,
 		state:    OpenStateStore(dd),
+		rules:    rs,
+		geo:      NewGeoDataManager(cfg, rs, qm, dep),
 	}
 }
 
@@ -51,7 +58,53 @@ func (s *Service) SetDeployer(d Deployer) {
 	s.mu.Unlock()
 }
 
-func (s *Service) State() *StateStore { return s.state }
+func (s *Service) State() *StateStore  { return s.state }
+func (s *Service) Rules() *RulesStore  { return s.rules }
+func (s *Service) Geo() *GeoDataManager { return s.geo }
+
+func (s *Service) Start() {
+	if s.geo != nil {
+		s.geo.Start()
+	}
+}
+
+func (s *Service) Stop() {
+	if s.geo != nil {
+		s.geo.Stop()
+	}
+}
+
+// AvailableLiveNodes returns deduplicated node alias names from live config and subscriptions (zero URIs).
+func (s *Service) AvailableLiveNodes(ctx context.Context) []string {
+	seen := map[string]bool{}
+	var out []string
+	add := func(name string) {
+		n := strings.TrimSpace(name)
+		if n != "" && !seen[n] {
+			seen[n] = true
+			out = append(out, n)
+		}
+	}
+	s.mu.RLock()
+	dep := s.deployer
+	s.mu.RUnlock()
+	if s.cfg.DeployMode == "ssh_manager" || s.cfg.DeployMode == "local" {
+		if liveText, _, err := dep.ReadLiveConfig(ctx); err == nil && liveText != "" {
+			for _, a := range ExtractNodeAliases(liveText) {
+				add(a)
+			}
+		}
+	}
+	if s.subs != nil {
+		if mn, err := s.subs.MergedNodes(ctx); err == nil {
+			for _, n := range mn {
+				add(n.Name)
+			}
+		}
+	}
+	sort.Strings(out)
+	return out
+}
 
 func (s *Service) InvalidateCache() {
 	s.mu.Lock()
@@ -118,22 +171,50 @@ func (s *Service) Rebuild(ctx context.Context) CandidateReport {
 
 	var fullConfig, redactedPreview, expectedSHA string
 	var groupDiffs []GroupDiff
+	var livePatchedBase string
 
 	if configMode == subscriptions.ConfigModeExistingLayered && (s.cfg.DeployMode == "ssh_manager" || s.cfg.DeployMode == "local") {
 		if liveText, sha, err := dep.ReadLiveConfig(ctx); err == nil && liveText != "" {
 			expectedSHA = sha
 			if patched, diffs, perr := PatchManagedGroups(liveText, recs, pinnedAI); perr == nil {
+				livePatchedBase = patched
 				fullConfig = patched
 				groupDiffs = diffs
-				redactedPreview = RedactConfigForPreview(patched)
 			}
 		}
 	}
-	if redactedPreview == "" {
+	if fullConfig == "" {
 		fullConfig, redactedPreview, _ = GenerateStarterConfig(nodes, pinnedAI)
 	}
 	if groupDiffs == nil {
 		groupDiffs = []GroupDiff{}
+	}
+
+	// Stage 1 & 2: Inject user custom groups and custom routing rules inside managed markers
+	rbBundle := s.rules.Get()
+	var scores []quality.NodeScore
+	if s.quality != nil {
+		scores = s.quality.Store().Scores()
+	}
+	customGroupsChanged := false
+	customRulesChanged := false
+	enabledRuleCount := 0
+	if fullConfig != "" {
+		if pg, gDiffs, gChanged, err := PatchCustomGroups(fullConfig, rbBundle.CustomGroups, scores); err == nil {
+			fullConfig = pg
+			if len(gDiffs) > 0 {
+				groupDiffs = append(groupDiffs, gDiffs...)
+			}
+			customGroupsChanged = gChanged
+		}
+		if pr, rCount, rChanged, err := PatchCustomRules(fullConfig, rbBundle.CustomRules); err == nil {
+			fullConfig = pr
+			enabledRuleCount = rCount
+			customRulesChanged = rChanged
+		}
+		if livePatchedBase != "" || customGroupsChanged || customRulesChanged || redactedPreview == "" {
+			redactedPreview = RedactConfigForPreview(fullConfig)
+		}
 	}
 
 	checks := RunInvariantLint(redactedPreview, redactedPreview, pinnedAI, configMode == subscriptions.ConfigModeExistingLayered)
@@ -154,6 +235,9 @@ func (s *Service) Rebuild(ctx context.Context) CandidateReport {
 				hasChanges = true
 				break
 			}
+		}
+		if customGroupsChanged || customRulesChanged {
+			hasChanges = true
 		}
 	} else {
 		hasChanges = strings.TrimSpace(fullConfig) != ""
@@ -185,9 +269,12 @@ func (s *Service) Rebuild(ctx context.Context) CandidateReport {
 		AutoPaused:        st.AutoPaused,
 		AutoPauseReason:   st.AutoPauseReason,
 		LastAutoPublishAt: st.LastAutoPublishAt,
-		CooldownHours:     defaultCooldownHours,
-		HasChanges:        hasChanges,
-		DeployReady:       deployReady,
+		CooldownHours:      defaultCooldownHours,
+		HasChanges:         hasChanges,
+		CustomRuleCount:    enabledRuleCount,
+		CustomRulesChanged: customRulesChanged,
+		CustomGroupCount:   len(rbBundle.CustomGroups),
+		DeployReady:        deployReady,
 		DeployBlockMsg:    blockMsg,
 		LintPassed:        passed,
 		LintTotal:         len(checks),

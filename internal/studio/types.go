@@ -73,8 +73,11 @@ type CandidateReport struct {
 	AutoPauseReason   string                        `json:"auto_pause_reason,omitempty"`
 	LastAutoPublishAt string                        `json:"last_auto_publish_at,omitempty"`
 	CooldownHours     int                           `json:"cooldown_hours"`
-	HasChanges        bool                          `json:"has_changes"`
-	DeployReady       bool                          `json:"deploy_ready"`
+	HasChanges         bool                          `json:"has_changes"`
+	CustomRuleCount    int                           `json:"custom_rule_count"`
+	CustomRulesChanged bool                          `json:"custom_rules_changed"`
+	CustomGroupCount   int                           `json:"custom_group_count"`
+	DeployReady        bool                          `json:"deploy_ready"`
 	DeployBlockMsg    string                        `json:"deploy_block_msg,omitempty"`
 	LintPassed        int                           `json:"lint_passed"`
 	LintTotal         int                           `json:"lint_total"`
@@ -86,4 +89,61 @@ type CandidateReport struct {
 	StarterPreview    string                        `json:"starter_preview,omitempty"`
 	NodeCount         int                           `json:"node_count"`
 	PinnedAINodes     []string                      `json:"pinned_ai_nodes"`
+}
+
+type CustomRule struct {
+	ID        string `json:"id"`
+	Enabled   bool   `json:"enabled"`
+	MatchType string `json:"match_type"` // "domain_suffix"|"domain_full"|"domain_keyword"|"geosite"|"dip"|"sip"|"dport"|"raw"
+	Value     string `json:"value"`
+	Action    string `json:"action"` // "direct"|"must_direct"|"block"|<group_name>
+	Comment   string `json:"comment,omitempty"`
+}
+
+type CustomGroup struct {
+	ID               string   `json:"id"`
+	Name             string   `json:"name"`
+	Policy           string   `json:"policy"` // "min_moving_avg"|"min"|"min_avg10"|"fixed(0)"|"random"
+	Mode             string   `json:"mode"`   // "auto"|"manual"
+	ManualNodes      []string `json:"manual_nodes,omitempty"`
+	IncludeCountries []string `json:"include_countries,omitempty"`
+	ExcludeCountries []string `json:"exclude_countries,omitempty"`
+	RequireAI        bool     `json:"require_ai"`
+	RequireStream    bool     `json:"require_stream"`
+	MaxNodes         int      `json:"max_nodes"`
+	MinNodes         int      `json:"min_nodes"`
+	PinnedNodes      []string `json:"pinned_nodes,omitempty"`
+}
+
+type GeoDataFileInfo struct {
+	Name      string `json:"name"`
+	Path      string `json:"path"`
+	RealPath  string `json:"real_path,omitempty"`
+	Exists    bool   `json:"exists"`
+	SizeBytes int64  `json:"size_bytes"`
+	ModTime   string `json:"mod_time,omitempty"`
+	SHA12     string `json:"sha12,omitempty"`
+}
+
+type GeoDataConfig struct {
+	AutoUpdate   bool   `json:"auto_update"`
+	IntervalDays int    `json:"interval_days"`
+	Mirror       string `json:"mirror"`
+	Source       string `json:"source"`
+	LastUpdated  string `json:"last_updated,omitempty"`
+	LastError    string `json:"last_error,omitempty"`
+}
+
+type GeoDataStatus struct {
+	Files     []GeoDataFileInfo `json:"files"`
+	Config    GeoDataConfig     `json:"config"`
+	CanUpdate bool              `json:"can_update"`
+	Updating  bool              `json:"updating"`
+	Detail    string            `json:"detail,omitempty"`
+}
+
+type RulesBundle struct {
+	CustomRules  []CustomRule  `json:"custom_rules"`
+	CustomGroups []CustomGroup `json:"custom_groups"`
+	GeoData      GeoDataConfig `json:"geodata"`
 }

@@ -477,6 +477,9 @@ export interface StudioCandidateReport {
   last_auto_publish_at?: string;
   cooldown_hours?: number;
   has_changes?: boolean;
+  custom_rule_count?: number;
+  custom_rules_changed?: boolean;
+  custom_group_count?: number;
   deploy_ready: boolean;
   deploy_block_msg?: string;
   lint_passed: number;
@@ -489,4 +492,72 @@ export interface StudioCandidateReport {
   starter_preview?: string;
   node_count: number;
   pinned_ai_nodes?: string[];
+}
+
+export type StudioRuleMatchType =
+  | 'domain_suffix'
+  | 'domain_full'
+  | 'domain_keyword'
+  | 'geosite'
+  | 'dip'
+  | 'sip'
+  | 'dport'
+  | 'raw';
+
+export interface StudioCustomRule {
+  id: string;
+  enabled: boolean;
+  match_type: StudioRuleMatchType;
+  value: string;
+  action: string;
+  comment?: string;
+}
+
+export interface StudioCustomGroup {
+  id: string;
+  name: string;
+  policy: 'min_moving_avg' | 'min' | 'min_avg10' | 'fixed(0)' | 'random';
+  mode: 'auto' | 'manual';
+  manual_nodes?: string[];
+  include_countries?: string[];
+  exclude_countries?: string[];
+  require_ai?: boolean;
+  require_stream?: boolean;
+  max_nodes: number;
+  min_nodes: number;
+  pinned_nodes?: string[];
+}
+
+export interface GeoDataFileInfo {
+  name: string;
+  path: string;
+  real_path?: string;
+  exists: boolean;
+  size_bytes: number;
+  mod_time?: string;
+  sha12?: string;
+}
+
+export interface GeoDataConfig {
+  auto_update: boolean;
+  interval_days: number;
+  mirror: string;
+  source: string;
+  last_updated?: string;
+  last_error?: string;
+}
+
+export interface GeoDataStatus {
+  files: GeoDataFileInfo[];
+  config: GeoDataConfig;
+  can_update: boolean;
+  updating: boolean;
+  detail?: string;
+}
+
+export interface StudioRulesResponse {
+  custom_rules: StudioCustomRule[];
+  custom_groups: StudioCustomGroup[];
+  geodata: GeoDataConfig;
+  available_nodes: string[];
 }

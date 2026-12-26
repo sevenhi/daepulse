@@ -76,4 +76,28 @@ func TestStudioEndpointsReadonlyGuard(t *testing.T) {
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("POST /api/quality/core/switch expected 401 without auth, got %d", rec.Code)
 	}
+
+	// Stage 1-3 endpoints auth checks
+	for _, path := range []string{"/api/studio/rules", "/api/studio/groups"} {
+		rec = httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, path, nil))
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("PUT %s expected 401 without auth, got %d", path, rec.Code)
+		}
+	}
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/studio/geodata/update", nil))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("POST /api/studio/geodata/update expected 401 without auth, got %d", rec.Code)
+	}
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/studio/rules", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/studio/rules expected 200, got %d", rec.Code)
+	}
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/studio/geodata", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/studio/geodata expected 200, got %d", rec.Code)
+	}
 }
