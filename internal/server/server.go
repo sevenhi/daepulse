@@ -19,7 +19,6 @@ import (
 	"github.com/sevenhi/daepulse/internal/config"
 	"github.com/sevenhi/daepulse/internal/dae"
 	"github.com/sevenhi/daepulse/internal/devices"
-	"github.com/sevenhi/daepulse/internal/infra"
 	"github.com/sevenhi/daepulse/internal/quality"
 	"github.com/sevenhi/daepulse/internal/state"
 	"github.com/sevenhi/daepulse/internal/studio"
@@ -35,7 +34,6 @@ type Server struct {
 	dae       *dae.Client
 	devices   *devices.Resolver
 	telemetry *telemetry.Adapter
-	infra     *infra.Adapter
 	quality   *quality.Manager
 	subs      *subscriptions.Manager
 	studio    *studio.Service
@@ -108,7 +106,6 @@ func New(cfg *config.Config, st *state.Store, distFS fs.FS) *Server {
 		dae:       daeCli,
 		devices:   devices.NewResolver(cfg.Devices.Aliases, snap.DeviceAliases, cfg.Devices.DHCPCmd, cfg.Devices.DHCPCacheTTLSeconds),
 		telemetry: telemetry.NewAdapter(cfg.Telemetry),
-		infra:     infra.NewAdapter(cfg.Infra),
 		quality:   qm,
 		subs:      subsMgr,
 		studio:    studioSvc,
@@ -185,10 +182,9 @@ func (s *Server) routes() {
 	m.HandleFunc("GET /api/rules", s.handleRules)
 	m.HandleFunc("POST /api/routing/trace", s.handleRoutingTrace)
 
-	// Telemetry & Infra
+	// Telemetry
 	m.HandleFunc("GET /api/telemetry/summary", s.handleTelemetrySummary)
 	m.HandleFunc("GET /api/telemetry/probes", s.handleTelemetryProbes)
-	m.HandleFunc("GET /api/infra/health", s.handleInfraHealth)
 	m.HandleFunc("POST /api/actions/refresh", s.requireAdmin(s.handleRefresh))
 
 	// Unified Subscriptions
@@ -450,7 +446,6 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, _ *http.Request) {
 		"dae_host_header":     ep.HostHeader,
 		"device_aliases":      s.devices.MergedAliases(),
 		"telemetry_enabled":   s.telemetry.IsAvailable(),
-		"infra_enabled":       s.cfg.Infra.Enabled && len(s.cfg.Infra.SummaryCmd) > 0,
 	})
 }
 
@@ -1438,11 +1433,6 @@ func (s *Server) handleTelemetrySummary(w http.ResponseWriter, _ *http.Request) 
 
 func (s *Server) handleTelemetryProbes(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, s.telemetry.GetProbes())
-}
-
-func (s *Server) handleInfraHealth(w http.ResponseWriter, r *http.Request) {
-	force := r.URL.Query().Get("refresh") == "true"
-	writeJSON(w, http.StatusOK, s.infra.GetHealth(force))
 }
 
 func (s *Server) handleRefresh(w http.ResponseWriter, r *http.Request) {

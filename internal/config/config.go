@@ -136,12 +136,6 @@ type TelemetryConfig struct {
 	RefreshCmd []string `yaml:"refresh_cmd"`
 }
 
-type InfraConfig struct {
-	Enabled         bool     `yaml:"enabled"`
-	SummaryCmd      []string `yaml:"summary_cmd"`
-	CacheTTLSeconds int      `yaml:"cache_ttl_seconds"`
-}
-
 type QualityConfig struct {
 	Enabled        bool   `yaml:"enabled"`
 	SubStoreURL    string `yaml:"substore_url"`
@@ -174,7 +168,6 @@ type Config struct {
 	Auth      AuthConfig      `yaml:"auth"`
 	Devices   DevicesConfig   `yaml:"devices"`
 	Telemetry TelemetryConfig `yaml:"telemetry"`
-	Infra     InfraConfig     `yaml:"infra"`
 	Quality   QualityConfig   `yaml:"quality"`
 	Studio    StudioConfig    `yaml:"studio"`
 	Storage   StorageConfig   `yaml:"storage"`
@@ -194,7 +187,6 @@ func Default() *Config {
 			Aliases:             map[string]string{},
 			DHCPCacheTTLSeconds: 60,
 		},
-		Infra:   InfraConfig{CacheTTLSeconds: 60},
 		Quality: QualityConfig{
 			Enabled:    false,
 			CoreType:   "mihomo",
@@ -306,9 +298,6 @@ func Load(path string, addrOverride, dataDirOverride string) (*Config, error) {
 	}
 	if cfg.Devices.DHCPCacheTTLSeconds < 10 {
 		cfg.Devices.DHCPCacheTTLSeconds = 60
-	}
-	if cfg.Infra.CacheTTLSeconds < 15 {
-		cfg.Infra.CacheTTLSeconds = 60
 	}
 	if cfg.Quality.CoreType == "" {
 		cfg.Quality.CoreType = "mihomo"

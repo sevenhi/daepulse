@@ -6,7 +6,6 @@ import { useAdmin } from './hooks/useAdmin';
 import { useLiveStream } from './hooks/useSSE';
 import { useTheme } from './hooks/useTheme';
 import { GroupsPage } from './pages/GroupsPage';
-import { InfraAuditPage } from './pages/InfraAuditPage';
 import { LivePage } from './pages/LivePage';
 import { OverviewPage } from './pages/OverviewPage';
 import { SettingsPage } from './pages/SettingsPage';
@@ -75,7 +74,6 @@ export function App() {
         )}
         {page === 'live' && <LivePage adminUnlocked={admin.unlocked} />}
         {page === 'telemetry' && <TelemetryPage adminUnlocked={admin.unlocked} summary={telemetry} onReload={loadTelemetry} />}
-        {page === 'infra' && <InfraAuditPage />}
         {page === 'settings' && (
           <SettingsPage
             adminUnlocked={admin.unlocked}

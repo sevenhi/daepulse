@@ -560,7 +560,7 @@ export function SubscriptionsPage({ adminUnlocked }: { adminUnlocked: boolean })
                           : '手动节点列表'}
                       </span>
                       {Object.entries(src.region_counts || {}).map(([r, c]) => (
-                        <span key={r} className="rounded bg-[var(--surface-muted)] px-1.5 py-0.5 text-[10px]">
+                        <span key={r} className="rounded bg-[var(--surface-muted)] px-1.5 py-0.5 text-[11px]">
                           {r}:{c}
                         </span>
                       ))}

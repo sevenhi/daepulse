@@ -412,7 +412,7 @@ export function CoreAndRulesTab({
                         : 'ClashMeta 原生兼容 (v1.19.36)'}
                     </div>
                     {(isActive || detected) && (
-                      <div className="font-mono text-[10px] muted-text truncate">
+                      <div className="font-mono text-[11px] muted-text truncate">
                         路径：{isActive ? core?.core_path : detected?.path}
                       </div>
                     )}
@@ -858,7 +858,7 @@ export function CoreAndRulesTab({
                   {f.exists ? `${(f.size_bytes / (1024 * 1024)).toFixed(2)} MB` : '未找到'}
                 </StatusBadge>
               </div>
-              <div className="font-mono text-[10px] muted-text truncate">
+              <div className="font-mono text-[11px] muted-text truncate">
                 目标路径：{f.real_path || f.path}
               </div>
               {f.exists && (

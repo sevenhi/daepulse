@@ -59,7 +59,7 @@ export function OverviewPage({
 
       {!connected && (
         <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-sm text-amber-800 dark:text-amber-200">
-          路由器 DAE 实时通道当前离线，请检查 Mint SSH 隧道（<code className="font-mono">daepulse-tunnel.service</code>）。历史趋势巡检与设备审计仍可正常查看。
+          路由器 DAE 实时通道当前离线，请检查 Mint SSH 隧道（<code className="font-mono">daepulse-tunnel.service</code>）。历史趋势巡检与审计日志仍可正常查看。
         </div>
       )}
 
@@ -116,16 +116,22 @@ export function OverviewPage({
       {/* Dual-line Throughput / Memory Chart */}
       <section className="card p-4 sm:p-5">
         <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
-          <div className="inline-flex rounded-xl p-1 pill-surface">
+          <div className="segmented-track" role="tablist" aria-label="图表指标">
             <button
+              type="button"
+              role="tab"
+              aria-selected={chartTab === 'traffic'}
               onClick={() => setChartTab('traffic')}
-              className={`rounded-lg px-3 py-1 text-xs font-medium cursor-pointer ${chartTab === 'traffic' ? 'bg-[var(--surface)] shadow-xs text-[var(--accent)]' : 'muted-text'}`}
+              className={`segmented-item cursor-pointer ${chartTab === 'traffic' ? 'segmented-item-active' : ''}`}
             >
               速率走势
             </button>
             <button
+              type="button"
+              role="tab"
+              aria-selected={chartTab === 'memory'}
               onClick={() => setChartTab('memory')}
-              className={`rounded-lg px-3 py-1 text-xs font-medium cursor-pointer ${chartTab === 'memory' ? 'bg-[var(--surface)] shadow-xs text-[var(--accent)]' : 'muted-text'}`}
+              className={`segmented-item cursor-pointer ${chartTab === 'memory' ? 'segmented-item-active' : ''}`}
             >
               内存占用
             </button>

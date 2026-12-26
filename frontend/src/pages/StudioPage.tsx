@@ -591,16 +591,14 @@ export function StudioPage({
         )
       )}
 
-      {/* 4 In-Page Tabs */}
-      <div className="flex flex-wrap items-center gap-1 border-b border-[var(--border)]">
+      {/* 4 In-Page Tabs (Apple-style Segmented Control) */}
+      <div className="segmented-track" role="tablist" aria-label="配置管理模块">
         <button
           type="button"
+          role="tab"
+          aria-selected={tab === 'diff'}
           onClick={() => setTab('diff')}
-          className={`inline-flex items-center gap-1.5 px-4 py-2.5 text-xs font-semibold border-b-2 transition cursor-pointer ${
-            tab === 'diff'
-              ? 'border-teal-600 text-[var(--accent)]'
-              : 'border-transparent muted-text hover:text-[var(--text)]'
-          }`}
+          className={`segmented-item cursor-pointer ${tab === 'diff' ? 'segmented-item-active' : ''}`}
         >
           <Sparkles className="h-3.5 w-3.5" />
           <span>更新与差异</span>
@@ -612,12 +610,10 @@ export function StudioPage({
         </button>
         <button
           type="button"
+          role="tab"
+          aria-selected={tab === 'rules_groups'}
           onClick={() => setTab('rules_groups')}
-          className={`inline-flex items-center gap-1.5 px-4 py-2.5 text-xs font-semibold border-b-2 transition cursor-pointer ${
-            tab === 'rules_groups'
-              ? 'border-teal-600 text-[var(--accent)]'
-              : 'border-transparent muted-text hover:text-[var(--text)]'
-          }`}
+          className={`segmented-item cursor-pointer ${tab === 'rules_groups' ? 'segmented-item-active' : ''}`}
         >
           <Route className="h-3.5 w-3.5" />
           <span>分组与规则</span>
@@ -629,12 +625,10 @@ export function StudioPage({
         </button>
         <button
           type="button"
+          role="tab"
+          aria-selected={tab === 'scores'}
           onClick={() => setTab('scores')}
-          className={`inline-flex items-center gap-1.5 px-4 py-2.5 text-xs font-semibold border-b-2 transition cursor-pointer ${
-            tab === 'scores'
-              ? 'border-teal-600 text-[var(--accent)]'
-              : 'border-transparent muted-text hover:text-[var(--text)]'
-          }`}
+          className={`segmented-item cursor-pointer ${tab === 'scores' ? 'segmented-item-active' : ''}`}
         >
           <BarChart3 className="h-3.5 w-3.5" />
           <span>节点评分榜</span>
@@ -644,12 +638,10 @@ export function StudioPage({
         </button>
         <button
           type="button"
+          role="tab"
+          aria-selected={tab === 'core'}
           onClick={() => setTab('core')}
-          className={`inline-flex items-center gap-1.5 px-4 py-2.5 text-xs font-semibold border-b-2 transition cursor-pointer ${
-            tab === 'core'
-              ? 'border-teal-600 text-[var(--accent)]'
-              : 'border-transparent muted-text hover:text-[var(--text)]'
-          }`}
+          className={`segmented-item cursor-pointer ${tab === 'core' ? 'segmented-item-active' : ''}`}
         >
           <Cpu className="h-3.5 w-3.5" />
           <span>内核与规则库</span>
