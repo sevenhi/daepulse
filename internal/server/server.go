@@ -24,6 +24,7 @@ import (
 	"github.com/sevenhi/daepulse/internal/state"
 	"github.com/sevenhi/daepulse/internal/studio"
 	"github.com/sevenhi/daepulse/internal/subscriptions"
+	"github.com/sevenhi/daepulse/internal/systemupdates"
 	"github.com/sevenhi/daepulse/internal/telemetry"
 )
 
@@ -38,6 +39,7 @@ type Server struct {
 	quality   *quality.Manager
 	subs      *subscriptions.Manager
 	studio    *studio.Service
+	updates   systemUpdatesProvider
 	distFS    fs.FS
 	mux       *http.ServeMux
 	setupMu   sync.Mutex
@@ -129,6 +131,21 @@ func New(cfg *config.Config, st *state.Store, distFS fs.FS) *Server {
 		})
 	}
 
+	updatesSvc := systemupdates.New(Version, func(ctx context.Context) string {
+		cctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		ver, err := daeCli.GetVersion(cctx)
+		if err != nil {
+			return "unknown"
+		}
+		if eng, ok := ver["engine"].(map[string]any); ok {
+			if v, ok := eng["version"].(string); ok && strings.TrimSpace(v) != "" {
+				return v
+			}
+		}
+		return "unknown"
+	})
+
 	s := &Server{
 		cfg:       cfg,
 		store:     st,
@@ -138,6 +155,7 @@ func New(cfg *config.Config, st *state.Store, distFS fs.FS) *Server {
 		quality:   qm,
 		subs:      subsMgr,
 		studio:    studioSvc,
+		updates:   updatesSvc,
 		distFS:    distFS,
 		mux:       http.NewServeMux(),
 	}
@@ -181,6 +199,9 @@ func (s *Server) routes() {
 	m.HandleFunc("GET /api/settings", s.requireAdmin(s.handleGetSettings))
 	m.HandleFunc("PUT /api/settings", s.requireAdmin(s.handleUpdateSettings))
 	m.HandleFunc("GET /api/audit", s.requireAdmin(s.handleAudit))
+
+	// Read-only system/core version diagnostics (Slice 1)
+	m.HandleFunc("GET /api/system/updates", s.requireAdmin(s.handleSystemUpdates))
 
 	// Overview & SSE & History
 	m.HandleFunc("GET /api/overview", s.requireRead(s.handleOverview))
