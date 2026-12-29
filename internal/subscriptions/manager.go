@@ -13,12 +13,19 @@ import (
 
 const maxNodesPreview = 50
 
+type sourceTrojanIntegrity struct {
+	refreshedInProcess bool
+	droppedTrojan      bool
+}
+
 type Manager struct {
-	mu      sync.Mutex
-	store   *Store
-	stopCh  chan struct{}
-	wg      sync.WaitGroup
-	started bool
+	mu         sync.Mutex
+	store      *Store
+	stopCh     chan struct{}
+	wg         sync.WaitGroup
+	started    bool
+	generation uint64
+	integrity  map[string]sourceTrojanIntegrity
 }
 
 func NewManager(dataDir string) (*Manager, error) {
@@ -184,11 +191,12 @@ func (m *Manager) Create(ctx context.Context, req CreateRequest) (*PublicSource,
 	var format string
 	var nodes []ParsedNode
 	var usage *Usage
+	var dropped int
 	var err error
 	if t == SourceTypeURL {
-		format, nodes, err = fetchSource(ctx, req.URL, &usage)
+		format, nodes, dropped, err = fetchSourceTracked(ctx, req.URL, &usage)
 	} else {
-		format, nodes, err = ParseContent([]byte(req.RawURIs))
+		format, nodes, dropped, err = parseContentDetailed([]byte(req.RawURIs))
 	}
 	if err != nil {
 		return nil, err
@@ -238,6 +246,8 @@ func (m *Manager) Create(ctx context.Context, req CreateRequest) (*PublicSource,
 	if err := m.store.SaveSourcesAndNodes(list, id, nodes); err != nil {
 		return nil, err
 	}
+	m.markSourceLocked(id, dropped, true)
+	m.generation++
 	pub := toPublicSource(src, nodes)
 	return &pub, nil
 }
@@ -272,14 +282,15 @@ func (m *Manager) Update(ctx context.Context, id string, req UpdateRequest) (*Pu
 	}
 
 	var updatedNodes []ParsedNode
+	dropped := 0
 	if needReparse {
 		var format string
 		var err error
 		if existing.Type == SourceTypeURL {
-			format, updatedNodes, err = fetchSource(ctx, existing.URL, &existing.Usage)
+			format, updatedNodes, dropped, err = fetchSourceTracked(ctx, existing.URL, &existing.Usage)
 		} else {
 			existing.Usage = nil
-			format, updatedNodes, err = ParseContent([]byte(existing.RawURIs))
+			format, updatedNodes, dropped, err = parseContentDetailed([]byte(existing.RawURIs))
 		}
 		if err != nil {
 			return nil, err
@@ -316,6 +327,7 @@ func (m *Manager) Update(ctx context.Context, id string, req UpdateRequest) (*Pu
 		if err := m.store.SaveSourcesAndNodes(list, id, updatedNodes); err != nil {
 			return nil, err
 		}
+		m.markSourceLocked(id, dropped, true)
 	} else {
 		nodes := m.store.NodesForSource(id)
 		for i := range nodes {
@@ -326,6 +338,7 @@ func (m *Manager) Update(ctx context.Context, id string, req UpdateRequest) (*Pu
 		}
 		updatedNodes = nodes
 	}
+	m.generation++
 	pub := toPublicSource(existing, updatedNodes)
 	return &pub, nil
 }
@@ -346,7 +359,12 @@ func (m *Manager) Delete(id string) error {
 	if !found {
 		return fmt.Errorf("未找到指定订阅源")
 	}
-	return m.store.SaveSourcesAndNodes(next, id, nil)
+	if err := m.store.SaveSourcesAndNodes(next, id, nil); err != nil {
+		return err
+	}
+	delete(m.integrity, id)
+	m.generation++
+	return nil
 }
 
 func (m *Manager) Refresh(ctx context.Context, id string) (*PublicSource, error) {
@@ -357,11 +375,12 @@ func (m *Manager) Refresh(ctx context.Context, id string) (*PublicSource, error)
 	var format string
 	var nodes []ParsedNode
 	var usage *Usage
+	var dropped int
 	var err error
 	if src.Type == SourceTypeURL {
-		format, nodes, err = fetchSource(ctx, src.URL, &usage)
+		format, nodes, dropped, err = fetchSourceTracked(ctx, src.URL, &usage)
 	} else {
-		format, nodes, err = ParseContent([]byte(src.RawURIs))
+		format, nodes, dropped, err = parseContentDetailed([]byte(src.RawURIs))
 	}
 	now := time.Now().Format(time.RFC3339)
 
@@ -381,7 +400,17 @@ func (m *Manager) Refresh(ctx context.Context, id string) (*PublicSource, error)
 	if err != nil {
 		list[idx].LastError = err.Error()
 		list[idx].UpdatedAt = now
-		_ = m.store.SaveSourcesAndNodes(list, "", nil)
+		if serr := m.store.SaveSourcesAndNodes(list, "", nil); serr == nil {
+			if dropped > 0 {
+				prev := m.integrity[id]
+				prev.droppedTrojan = true
+				if m.integrity == nil {
+					m.integrity = map[string]sourceTrojanIntegrity{}
+				}
+				m.integrity[id] = prev
+			}
+			m.generation++
+		}
 		return nil, err
 	}
 	for i := range nodes {
@@ -400,6 +429,8 @@ func (m *Manager) Refresh(ctx context.Context, id string) (*PublicSource, error)
 	if err := m.store.SaveSourcesAndNodes(list, id, nodes); err != nil {
 		return nil, err
 	}
+	m.markSourceLocked(id, dropped, true)
+	m.generation++
 	pub := toPublicSource(list[idx], nodes)
 	return &pub, nil
 }
@@ -444,6 +475,96 @@ func (m *Manager) merge(ctx context.Context, refresh bool) ([]ParsedNode, error)
 		}
 	}
 	return out, nil
+}
+
+func (m *Manager) markSourceLocked(id string, dropped int, refreshed bool) {
+	if m.integrity == nil {
+		m.integrity = map[string]sourceTrojanIntegrity{}
+	}
+	prev := m.integrity[id]
+	if refreshed {
+		m.integrity[id] = sourceTrojanIntegrity{refreshedInProcess: true, droppedTrojan: dropped > 0}
+		return
+	}
+	prev.droppedTrojan = prev.droppedTrojan || dropped > 0
+	m.integrity[id] = prev
+}
+
+// Snapshot is an in-process view of the enabled source nodes together with
+// memory-only source integrity metadata. It is never persisted.
+type Snapshot struct {
+	MergedNodes            []ParsedNode
+	EnabledRawNodes        []ParsedNode
+	Generation             uint64
+	TrojanSourceIncomplete bool
+}
+
+// Generation returns the current in-memory source generation.
+func (m *Manager) Generation() uint64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.generation
+}
+
+// Snapshot returns enabled merged nodes plus raw enabled-source nodes and
+// memory-only Trojan completeness metadata. A source is incomplete when it has
+// not been parsed in this process, dropped a malformed trojan URI, came from
+// Clash YAML (where raw URI formatting is not guaranteed), or yielded a trojan
+// node without its original URI.
+func (m *Manager) Snapshot(ctx context.Context) (Snapshot, error) {
+	if _, err := m.merge(ctx, true); err != nil {
+		return Snapshot{}, err
+	}
+	return m.CachedSnapshot(), nil
+}
+
+// CachedSnapshot returns the same lock-atomic snapshot as Snapshot without
+// triggering any subscription refresh.
+func (m *Manager) CachedSnapshot() Snapshot {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	sources := m.store.Sources()
+	var pinned, normal []Source
+	for _, s := range sources {
+		if !s.Enabled {
+			continue
+		}
+		if s.Pinned {
+			pinned = append(pinned, s)
+		} else {
+			normal = append(normal, s)
+		}
+	}
+	ordered := append(pinned, normal...)
+	seen := map[string]bool{}
+	var merged, raw []ParsedNode
+	incomplete := false
+	for _, s := range ordered {
+		nodes := m.store.NodesForSource(s.ID)
+		st := m.integrity[s.ID]
+		srcIncomplete := !st.refreshedInProcess || st.droppedTrojan || s.FormatDetected == "clash_yaml"
+		for _, n := range nodes {
+			raw = append(raw, n)
+			if n.Proto == "trojan" && n.OriginalURI == "" {
+				srcIncomplete = true
+			}
+			if n.Name == "" || seen[n.Name] {
+				continue
+			}
+			seen[n.Name] = true
+			n.Pinned = s.Pinned || n.Pinned
+			merged = append(merged, n)
+		}
+		if srcIncomplete {
+			incomplete = true
+		}
+	}
+	return Snapshot{
+		MergedNodes:            merged,
+		EnabledRawNodes:        raw,
+		Generation:             m.generation,
+		TrojanSourceIncomplete: incomplete,
+	}
 }
 
 func normalizeType(t, rawURL, rawURIs string) string {

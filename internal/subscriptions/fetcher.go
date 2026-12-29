@@ -54,36 +54,41 @@ func parseUsage(header string) *Usage {
 }
 
 func fetchSource(ctx context.Context, rawURL string, usage **Usage) (string, []ParsedNode, error) {
+	format, nodes, _, err := fetchSourceTracked(ctx, rawURL, usage)
+	return format, nodes, err
+}
+
+func fetchSourceTracked(ctx context.Context, rawURL string, usage **Usage) (string, []ParsedNode, int, error) {
 	u := strings.TrimSpace(rawURL)
 	if u == "" {
-		return "", nil, fmt.Errorf("订阅地址不能为空")
+		return "", nil, 0, fmt.Errorf("订阅地址不能为空")
 	}
 	if !strings.HasPrefix(u, "http://") && !strings.HasPrefix(u, "https://") {
-		return "", nil, fmt.Errorf("订阅地址必须以 http:// 或 https:// 开头")
+		return "", nil, 0, fmt.Errorf("订阅地址必须以 http:// 或 https:// 开头")
 	}
 	transport := &http.Transport{Proxy: http.ProxyFromEnvironment}
 	client := &http.Client{Transport: transport, Timeout: 30 * time.Second}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
-		return "", nil, fmt.Errorf("订阅地址格式无效")
+		return "", nil, 0, fmt.Errorf("订阅地址格式无效")
 	}
 	req.Header.Set("User-Agent", "DaePulse/1.0")
 	resp, err := client.Do(req)
 	if err != nil {
-		return "", nil, fmt.Errorf("拉取订阅失败: %s", config.RedactString(err.Error(), true, 160))
+		return "", nil, 0, fmt.Errorf("拉取订阅失败: %s", config.RedactString(err.Error(), true, 160))
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return "", nil, fmt.Errorf("订阅源返回 HTTP %d", resp.StatusCode)
+		return "", nil, 0, fmt.Errorf("订阅源返回 HTTP %d", resp.StatusCode)
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxSubscriptionBytes))
 	if err != nil {
-		return "", nil, fmt.Errorf("读取订阅内容失败")
+		return "", nil, 0, fmt.Errorf("读取订阅内容失败")
 	}
 	if usage != nil {
 		*usage = parseUsage(resp.Header.Get("Subscription-Userinfo"))
 	}
-	return ParseContent(body)
+	return parseContentDetailed(body)
 }
 
 func probeHTTP(ctx context.Context, targetURL string, okFn func(code int) bool) (bool, int64) {

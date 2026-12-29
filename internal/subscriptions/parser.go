@@ -34,25 +34,33 @@ var uriPrefixes = []string{
 
 // ParseContent auto-detects Clash YAML, plain URI list, or Base64 URI list.
 func ParseContent(data []byte) (string, []ParsedNode, error) {
+	format, nodes, _, err := parseContentDetailed(data)
+	return format, nodes, err
+}
+
+// parseContentDetailed preserves ParseContent behavior while also reporting
+// malformed trojan:// lines dropped from URI lists. The count is kept in memory
+// only and never persisted.
+func parseContentDetailed(data []byte) (string, []ParsedNode, int, error) {
 	trimmed := strings.TrimSpace(string(data))
 	if trimmed == "" {
-		return "", nil, fmt.Errorf("订阅内容为空")
+		return "", nil, 0, fmt.Errorf("订阅内容为空")
 	}
 
 	// 1. Clash / Mihomo YAML
 	if strings.Contains(trimmed, "proxies:") {
 		if nodes, err := parseClashYAML([]byte(trimmed)); err == nil && len(nodes) > 0 {
-			return "clash_yaml", nodes, nil
+			return "clash_yaml", nodes, 0, nil
 		}
 	}
 
 	// 2. Plain URI list
 	if hasAnyURIPrefix(trimmed) {
-		nodes, err := parseURILines(trimmed)
+		nodes, dropped, err := parseURILinesDetailed(trimmed)
 		if err != nil {
-			return "", nil, err
+			return "", nil, dropped, err
 		}
-		return "plain_uri", nodes, nil
+		return "plain_uri", nodes, dropped, nil
 	}
 
 	// 3. Base64-encoded URI list (strip whitespace, support std/url/raw variants)
@@ -74,20 +82,20 @@ func ParseContent(data []byte) (string, []ParsedNode, error) {
 		}
 		decStr := strings.TrimSpace(string(decoded))
 		if hasAnyURIPrefix(decStr) {
-			nodes, err := parseURILines(decStr)
+			nodes, dropped, err := parseURILinesDetailed(decStr)
 			if err != nil {
-				return "", nil, err
+				return "", nil, dropped, err
 			}
-			return "base64_uri", nodes, nil
+			return "base64_uri", nodes, dropped, nil
 		}
 		if strings.Contains(decStr, "proxies:") {
 			if nodes, err := parseClashYAML(decoded); err == nil && len(nodes) > 0 {
-				return "clash_yaml", nodes, nil
+				return "clash_yaml", nodes, 0, nil
 			}
 		}
 	}
 
-	return "", nil, fmt.Errorf("未识别的订阅格式，支持 Clash YAML、Base64 订阅或节点 URI 列表")
+	return "", nil, 0, fmt.Errorf("未识别的订阅格式，支持 Clash YAML、Base64 订阅或节点 URI 列表")
 }
 
 func hasAnyURIPrefix(s string) bool {
@@ -153,8 +161,16 @@ func parseClashYAML(data []byte) ([]ParsedNode, error) {
 }
 
 func parseURILines(text string) ([]ParsedNode, error) {
+	nodes, _, err := parseURILinesDetailed(text)
+	return nodes, err
+}
+
+// parseURILinesDetailed preserves parseURILines behavior while counting
+// malformed trojan:// lines that were silently skipped.
+func parseURILinesDetailed(text string) ([]ParsedNode, int, error) {
 	seen := map[string]int{}
 	var nodes []ParsedNode
+	droppedTrojan := 0
 	for _, rawLine := range strings.Split(text, "\n") {
 		line := strings.TrimSpace(rawLine)
 		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, "//") {
@@ -162,6 +178,9 @@ func parseURILines(text string) ([]ParsedNode, error) {
 		}
 		node, ok := parseSingleURI(line)
 		if !ok {
+			if strings.HasPrefix(strings.ToLower(line), "trojan://") {
+				droppedTrojan++
+			}
 			continue
 		}
 		baseName := node.Name
@@ -186,9 +205,9 @@ func parseURILines(text string) ([]ParsedNode, error) {
 		nodes = append(nodes, node)
 	}
 	if len(nodes) == 0 {
-		return nil, fmt.Errorf("未解析到有效节点 URI")
+		return nil, droppedTrojan, fmt.Errorf("未解析到有效节点 URI")
 	}
-	return nodes, nil
+	return nodes, droppedTrojan, nil
 }
 
 func parseSingleURI(line string) (ParsedNode, bool) {

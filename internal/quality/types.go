@@ -214,6 +214,8 @@ type NodeScore struct {
 	Alias         string             `json:"alias,omitempty"`
 	VerifiedAI    bool               `json:"verified_ai,omitempty"`
 	Binding       string             `json:"-"`
+	CertMode      string             `json:"-"`
+	InsecureTLS   bool               `json:"-"`
 	RunID         string             `json:"run_id,omitempty"`
 	AIFailures    int                `json:"ai_failures,omitempty"`
 	AIStreak      int                `json:"ai_streak,omitempty"`

@@ -18,13 +18,15 @@ type StepResult struct {
 }
 
 type GroupDiff struct {
-	Group   string   `json:"group"`
-	Kept    []string `json:"kept,omitempty"`
-	Added   []string `json:"added,omitempty"`
-	Removed []string `json:"removed,omitempty"`
-	Pinned  []string `json:"pinned,omitempty"`
-	Skipped []string `json:"skipped,omitempty"`
-	Reason  string   `json:"reason,omitempty"`
+	Group       string   `json:"group"`
+	Kept        []string `json:"kept,omitempty"`
+	Added       []string `json:"added,omitempty"`
+	Removed     []string `json:"removed,omitempty"`
+	Pinned      []string `json:"pinned,omitempty"`
+	Skipped     []string `json:"skipped,omitempty"`
+	Reason      string   `json:"reason,omitempty"`
+	CertMode    string   `json:"cert_mode,omitempty"`
+	InsecureTLS bool     `json:"insecure_tls,omitempty"`
 }
 
 type RollbackInfo struct {
@@ -67,6 +69,8 @@ type StudioState struct {
 
 type CandidateReport struct {
 	AIReview           *AIReview                     `json:"ai_review,omitempty"`
+	CertMode           string                        `json:"cert_mode,omitempty"`
+	InsecureTLS        bool                          `json:"insecure_tls,omitempty"`
 	Revision           string                        `json:"revision"`
 	GeneratedAt        string                        `json:"generated_at"`
 	ConfigMode         string                        `json:"config_mode"` // "fresh_managed" | "existing_layered"
