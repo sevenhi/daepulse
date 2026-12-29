@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/sevenhi/daepulse/internal/config"
@@ -65,13 +66,27 @@ func (f *fakeUpdatesProvider) recordedChecks() []bool {
 }
 
 func TestSystemUpdatesRequiresAdminAndDefaultsToLocalOnly(t *testing.T) {
-	mock := newMockDAE()
+	// Stand up a mock dae API that would redirect if ever contacted. With the
+	// REAL production server wiring, default local diagnostics must make zero
+	// outbound HTTP requests to it (including zero /version calls).
+	var daeHits atomic.Int32
+	var redirectTargetHits atomic.Int32
+	redirectTarget := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		redirectTargetHits.Add(1)
+		http.Error(w, "unexpected redirect target request", http.StatusInternalServerError)
+	}))
+	defer redirectTarget.Close()
+	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		daeHits.Add(1)
+		http.Redirect(w, r, redirectTarget.URL+"/redirected", http.StatusFound)
+	}))
 	defer mock.Close()
 
 	cfg := config.Default()
 	dir := t.TempDir()
 	cfg.Storage.DataDir = dir
 	cfg.Dae.APIURL = mock.URL + "/api/v1"
+	cfg.Dae.APISecret = "dummy-dae-secret-for-test"
 	cfg.Auth.AdminToken = "test-admin-token"
 	cfg.Auth.ViewerToken = "test-viewer-token"
 	st, err := state.Open(dir)
@@ -105,29 +120,36 @@ func TestSystemUpdatesRequiresAdminAndDefaultsToLocalOnly(t *testing.T) {
 		t.Fatalf("expected 401 for viewer token, got %d", resp.StatusCode)
 	}
 
-	// Admin token => 200 local-only diagnostics; no external check flag.
-	req, _ = http.NewRequest(http.MethodGet, ts.URL+"/api/system/updates", nil)
-	req.Header.Set("Authorization", "Bearer "+cfg.Auth.AdminToken)
-	resp, err = http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatal(err)
+	// Admin token => 200 local-only diagnostics; zero outbound requests.
+	for _, query := range []string{"", "?check=0", "?check=false"} {
+		req, _ = http.NewRequest(http.MethodGet, ts.URL+"/api/system/updates"+query, nil)
+		req.Header.Set("Authorization", "Bearer "+cfg.Auth.AdminToken)
+		resp, err = http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if resp.StatusCode != http.StatusOK {
+			resp.Body.Close()
+			t.Fatalf("query %q: expected 200 for admin, got %d", query, resp.StatusCode)
+		}
+		var body systemupdates.Updates
+		if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+			resp.Body.Close()
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if body.LatestVersion != "" || body.CheckStatus != systemupdates.StatusNotChecked {
+			t.Fatalf("query %q: default endpoint must be local-only not_checked: %+v", query, body)
+		}
+		if body.Daepulse.InstalledVersion != Version || body.Daepulse.InstalledVersionStatus != systemupdates.StatusInstalled || body.Daepulse.Status != systemupdates.StatusNotChecked {
+			t.Fatalf("query %q: unexpected daepulse diagnostics: %+v", query, body.Daepulse)
+		}
+		if body.Dae.InstalledVersion != systemupdates.StatusUnknown || body.Dae.InstalledVersionStatus != systemupdates.StatusUnknown || body.Dae.Status != systemupdates.StatusNotChecked {
+			t.Fatalf("query %q: dae must be unknown locally without a trusted cache: %+v", query, body.Dae)
+		}
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("expected 200 for admin, got %d", resp.StatusCode)
-	}
-	var body systemupdates.Updates
-	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
-		t.Fatal(err)
-	}
-	if body.LatestVersion != "" || body.CheckStatus != systemupdates.StatusNotChecked {
-		t.Fatalf("default endpoint must be local-only not_checked: %+v", body)
-	}
-	if body.Daepulse.InstalledVersion != Version || body.Daepulse.Status != systemupdates.StatusNotChecked {
-		t.Fatalf("unexpected daepulse diagnostics: %+v", body.Daepulse)
-	}
-	if body.Dae.InstalledVersion != "2026.12.05" || body.Dae.Status != systemupdates.StatusNotChecked {
-		t.Fatalf("unexpected dae diagnostics: %+v", body.Dae)
+	if daeHits.Load() != 0 || redirectTargetHits.Load() != 0 {
+		t.Fatalf("default local diagnostics must make zero outbound HTTP requests: dae_hits=%d redirect_target_hits=%d", daeHits.Load(), redirectTargetHits.Load())
 	}
 }
 

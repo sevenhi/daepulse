@@ -155,11 +155,12 @@ export function Layout({
   const themeInfo = THEME_META[themeMode];
   const ThemeIcon = themeInfo.icon;
   const pulseRaw = (daepulseVersion || '').trim();
-  const pulseVersionLabel = pulseRaw
-    ? pulseRaw.startsWith('v') || pulseRaw.startsWith('V')
+  const pulseUnknown = !pulseRaw || /^v?unknown$/i.test(pulseRaw);
+  const pulseVersionLabel = pulseUnknown
+    ? 'unknown'
+    : pulseRaw.startsWith('v') || pulseRaw.startsWith('V')
       ? pulseRaw
-      : `v${pulseRaw}`
-    : 'unknown';
+      : `v${pulseRaw}`;
   const sidebarVersionTitle = `DaePulse ${pulseVersionLabel}${daeVersion ? ` · dae ${daeVersion}` : ''}`;
 
   const onLockClick = () => {

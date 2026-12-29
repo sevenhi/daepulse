@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { apiFetch } from '../api/client';
 import { SystemUpdatesCard } from '../components/SystemUpdatesCard';
+import { createRequestGate } from '../components/updatesRequestGate';
 import { CoreAndRulesTab } from '../components/studio/CoreAndRulesTab';
 import type { QualityCoreStatus, QualityStatus, QualityPolicy, SystemUpdatesResponse } from '../types/api';
 export default function CoreSettings({ onSubscriptions }: { onSubscriptions: () => void }) {
@@ -10,6 +11,7 @@ export default function CoreSettings({ onSubscriptions }: { onSubscriptions: () 
   const [updatesLoading, setUpdatesLoading] = useState(false);
   const [updatesChecking, setUpdatesChecking] = useState(false);
   const [updatesError, setUpdatesError] = useState('');
+  const updatesGate = useRef(createRequestGate());
 
   const load = useCallback(async () => {
     try {
@@ -26,30 +28,43 @@ export default function CoreSettings({ onSubscriptions }: { onSubscriptions: () 
   }, []);
 
   const loadLocalUpdates = useCallback(async () => {
+    const sequence = updatesGate.current.next();
     setUpdatesLoading(true);
     try {
       // Local diagnostics only: never execute the explicit remote check on mount.
       const data = await apiFetch<SystemUpdatesResponse>('/api/system/updates');
+      if (!updatesGate.current.isCurrent(sequence)) return;
       setUpdates(data);
       setUpdatesError('');
     } catch {
-      setUpdatesError('读取本地版本信息失败，请重试');
+      if (updatesGate.current.isCurrent(sequence)) {
+        setUpdatesError('读取本地版本信息失败，请重试');
+      }
     } finally {
-      setUpdatesLoading(false);
+      if (updatesGate.current.isCurrent(sequence)) {
+        setUpdatesLoading(false);
+      }
     }
   }, []);
 
   const checkUpdates = useCallback(async () => {
+    const sequence = updatesGate.current.next();
+    setUpdatesLoading(false);
     setUpdatesChecking(true);
     setUpdatesError('');
     try {
       // Explicit user click only; metadata check against fixed official endpoints.
       const data = await apiFetch<SystemUpdatesResponse>('/api/system/updates?check=1');
+      if (!updatesGate.current.isCurrent(sequence)) return;
       setUpdates(data);
     } catch {
-      setUpdatesError('检查更新失败，请重试');
+      if (updatesGate.current.isCurrent(sequence)) {
+        setUpdatesError('检查更新失败，请重试');
+      }
     } finally {
-      setUpdatesChecking(false);
+      if (updatesGate.current.isCurrent(sequence)) {
+        setUpdatesChecking(false);
+      }
     }
   }, []);
 

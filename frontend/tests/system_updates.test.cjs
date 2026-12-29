@@ -5,9 +5,9 @@ const { buildSync } = require('esbuild');
 const { createElement } = require('react');
 const { renderToStaticMarkup } = require('react-dom/server');
 
-function component(path, name) {
+function loadTsModule(path, ext = '.ts') {
   const { outputFiles } = buildSync({
-    entryPoints: ['src/' + path + '.tsx'],
+    entryPoints: ['src/' + path + ext],
     bundle: true,
     platform: 'node',
     packages: 'external',
@@ -16,7 +16,12 @@ function component(path, name) {
   });
   const mod = {};
   new Function('module', 'require', outputFiles[0].text)(mod, require);
-  return (props) => renderToStaticMarkup(createElement(mod.exports[name], props));
+  return mod.exports;
+}
+
+function component(path, name) {
+  const exports = loadTsModule(path, '.tsx');
+  return (props) => renderToStaticMarkup(createElement(exports[name], props));
 }
 
 const updatesCard = component('components/SystemUpdatesCard', 'SystemUpdatesCard');
@@ -41,8 +46,8 @@ function componentData(name, overrides = {}) {
       count: 2,
       latest_at: '2026-12-29T02:00:00Z',
       items: [
-        { name: `${name}-20261229-020000`, size_bytes: 1024, modified_at: '2026-12-29T02:00:00Z' },
-        { name: `${name}-20261229-010000`, size_bytes: 1024, modified_at: '2026-12-29T01:00:00Z' },
+        { size_bytes: 1024, modified_at: '2026-12-29T02:00:00Z' },
+        { size_bytes: 1024, modified_at: '2026-12-29T01:00:00Z' },
       ],
     },
     disk_free_bytes: 1024 * 1024 * 512,
@@ -122,6 +127,50 @@ test('system updates card has no auto-fetch hook and check=1 is click-handler on
   assert.match(coreSrc, /apiFetch<SystemUpdatesResponse>\('\/api\/system\/updates'\)/);
 });
 
+test('delayed mount local response cannot overwrite newer manual check response', async () => {
+  const { createRequestGate } = loadTsModule('components/updatesRequestGate');
+  const gate = createRequestGate();
+  let displayed = null;
+  let error = '';
+  async function runRequest(sequence, response, delayMs) {
+    await new Promise((resolve) => setTimeout(resolve, delayMs));
+    if (!gate.isCurrent(sequence)) return;
+    displayed = response;
+    error = '';
+  }
+  async function failRequest(sequence, message, delayMs) {
+    await new Promise((resolve) => setTimeout(resolve, delayMs));
+    if (!gate.isCurrent(sequence)) return;
+    error = message;
+  }
+  const mountSequence = gate.next();
+  const delayedMount = runRequest(mountSequence, { check_status: 'not_checked' }, 40);
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  const manualSequence = gate.next();
+  const manualCheck = runRequest(manualSequence, { check_status: 'update_available' }, 5);
+  await Promise.all([delayedMount, manualCheck]);
+  assert.equal(displayed.check_status, 'update_available');
+  assert.equal(error, '');
+
+  // A stale mount failure must not overwrite a newer successful manual result.
+  const gate2 = createRequestGate();
+  displayed = null;
+  error = '';
+  const staleMount = gate2.next();
+  const staleFailure = failRequest(staleMount, 'stale mount error', 35);
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  const freshManual = gate2.next();
+  const freshSuccess = runRequest(freshManual, { check_status: 'up_to_date' }, 5);
+  await Promise.all([staleFailure, freshSuccess]);
+  assert.equal(displayed.check_status, 'up_to_date');
+  assert.equal(error, '');
+
+  const coreSrc = fs.readFileSync('src/pages/CoreSettings.tsx', 'utf8');
+  assert.match(coreSrc, /createRequestGate/);
+  assert.match(coreSrc, /updatesGate\.current\.next\(\)/);
+  assert.ok((coreSrc.match(/updatesGate\.current\.isCurrent\(sequence\)/g) || []).length >= 4);
+});
+
 test('sidebar shows dynamic DaePulse version with dae tooltip, not dae as subtitle', () => {
   const base = {
     page: 'overview',
@@ -150,6 +199,14 @@ test('sidebar shows dynamic DaePulse version with dae tooltip, not dae as subtit
   const fallback = layout({ ...base });
   assert.match(fallback, />unknown</);
   assert.match(fallback, /title="DaePulse unknown"/);
+
+  // Abnormal/failed health payloads normalize to a clean "unknown" and never "vunknown".
+  for (const badVersion of ['unknown', 'UNKNOWN', 'vunknown', '', '   ', undefined]) {
+    const abnormal = layout({ ...base, daepulseVersion: badVersion, daeVersion: '2026.12.05' });
+    assert.doesNotMatch(abnormal, /vunknown/i);
+    assert.match(abnormal, />unknown</);
+    assert.match(abnormal, /title="DaePulse unknown · dae 2026\.12\.05"/);
+  }
 
   for (const file of ['src/components/Layout.tsx', 'src/pages/CoreSettings.tsx', 'src/components/SystemUpdatesCard.tsx']) {
     const source = fs.readFileSync(file, 'utf8');

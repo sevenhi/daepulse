@@ -613,7 +613,6 @@ export interface SystemBinaryStatus {
 }
 
 export interface SystemBackupItem {
-  name: string;
   size_bytes: number;
   modified_at?: string;
 }
@@ -635,6 +634,8 @@ export interface SystemComponentUpdate {
   latest_version_status: SystemUpdateStatus;
   status: SystemUpdateStatus;
   checksum_material_available: boolean;
+  target_asset?: string;
+  checksum_asset?: string;
   arch: string;
   os: string;
   binary: SystemBinaryStatus;

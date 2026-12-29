@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"regexp"
 	"runtime"
 	"sort"
 	"strconv"
@@ -41,12 +42,13 @@ const (
 	defaultCheckTimeout       = 8 * time.Second
 	defaultCheckCooldown      = 30 * time.Second
 	maxReleaseMetadataBytes   = 1 << 20
-	maxRedirects              = 3
 	maxBackupItemsReturned    = 50
 	releaseMetadataUserAgent  = "daepulse-system-updates-readonly/1"
 	releaseMetadataAccept     = "application/vnd.github+json"
 	daeVersionLookupTimeout   = 2 * time.Second
 )
+
+var assetBaseVersionRe = regexp.MustCompile(`(?i)(?:^|[-_])v?([0-9]+\.[0-9]+\.[0-9]+)`)
 
 type BinaryStatus struct {
 	Path       string `json:"path"`
@@ -55,8 +57,9 @@ type BinaryStatus struct {
 	ModifiedAt string `json:"modified_at,omitempty"`
 }
 
+// BackupItem intentionally omits raw filenames. Only normalized metadata
+// (size and file mtime) is exposed so backup name suffixes cannot leak.
 type BackupItem struct {
-	Name       string `json:"name"`
 	SizeBytes  int64  `json:"size_bytes"`
 	ModifiedAt string `json:"modified_at,omitempty"`
 }
@@ -78,6 +81,8 @@ type ComponentUpdate struct {
 	LatestVersionStatus       string        `json:"latest_version_status"`
 	Status                    string        `json:"status"`
 	ChecksumMaterialAvailable bool          `json:"checksum_material_available"`
+	TargetAsset               string        `json:"target_asset,omitempty"`
+	ChecksumAsset             string        `json:"checksum_asset,omitempty"`
 	Arch                      string        `json:"arch"`
 	OS                        string        `json:"os"`
 	Binary                    BinaryStatus  `json:"binary"`
@@ -156,18 +161,10 @@ func (s *Service) newHTTPClient() *http.Client {
 	return &http.Client{
 		Timeout:   s.timeout,
 		Transport: transport,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= maxRedirects {
-				return errors.New("too many redirects")
-			}
-			if len(via) == 0 {
-				return nil
-			}
-			origin := via[0].URL
-			if req.URL.Scheme != origin.Scheme || req.URL.Hostname() != origin.Hostname() || req.URL.Port() != origin.Port() {
-				return errors.New("cross-host redirect blocked")
-			}
-			return nil
+		// Never follow any redirect: even same-origin path changes or
+		// userinfo redirects can become an unintended second hop.
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
 		},
 	}
 }
@@ -217,6 +214,9 @@ func (s *Service) localDiagnostics(ctx context.Context) Updates {
 	}
 }
 
+// resolveDaeVersion uses only an in-process value/provider supplied by the
+// caller. Production wiring passes nil (no HTTP /version call), yielding
+// "unknown"; tests may inject known local values.
 func (s *Service) resolveDaeVersion(ctx context.Context) string {
 	if s.daeVersionFn == nil {
 		return StatusUnknown
@@ -234,7 +234,7 @@ func (s *Service) localComponent(name, version, binaryPath, backupDir, backupPre
 	installed := strings.TrimSpace(version)
 	installedStatus := StatusUnknown
 	if installed != "" && !strings.EqualFold(installed, StatusUnknown) {
-		if _, ok := parseVersion(installed); ok {
+		if _, ok := parseSemver(installed); ok {
 			installedStatus = StatusInstalled
 		}
 	}
@@ -279,45 +279,51 @@ func (s *Service) runCheck(ctx context.Context, now time.Time) Updates {
 }
 
 func (s *Service) checkComponent(ctx context.Context, component *ComponentUpdate, endpoint string) {
+	component.TargetAsset = ""
+	component.ChecksumAsset = ""
+	component.ChecksumMaterialAvailable = false
+
 	release, err := s.fetchRelease(ctx, endpoint)
 	if err != nil {
 		component.LatestVersion = ""
 		component.LatestVersionStatus = StatusCheckFailed
 		component.Status = StatusCheckFailed
-		component.ChecksumMaterialAvailable = false
 		return
 	}
 
 	latestRaw := strings.TrimSpace(release.TagName)
 	component.LatestVersion = latestRaw
-	component.ChecksumMaterialAvailable = hasChecksumAsset(release.Assets)
-	if latestRaw == "" {
+	latestVer, latestOK := parseSemver(latestRaw)
+	installedVer, installedOK := parseSemver(component.InstalledVersion)
+	osName := strings.ToLower(strings.TrimSpace(s.goos))
+	if latestRaw == "" || !latestOK || component.InstalledVersionStatus != StatusInstalled || !installedOK ||
+		!validArch(s.arch) || osName == "" {
 		component.LatestVersionStatus = StatusUnknown
 		component.Status = StatusUnknown
 		return
 	}
 
-	_, installedOK := parseVersion(component.InstalledVersion)
-	_, latestOK := parseVersion(latestRaw)
-	if component.InstalledVersionStatus != StatusInstalled || !installedOK || !latestOK || !validArch(s.arch) {
-		component.LatestVersionStatus = StatusUnknown
+	component.LatestVersionStatus = StatusLatest
+	target, hasTarget := findTargetAsset(release.Assets, component.Name, osName, strings.ToLower(strings.TrimSpace(s.arch)), latestRaw, latestVer)
+	if !hasTarget {
 		component.Status = StatusUnknown
 		return
 	}
-	component.LatestVersionStatus = StatusLatest
-	latestParsed, _ := parseVersion(latestRaw)
-	installedParsed, _ := parseVersion(component.InstalledVersion)
-	if compareParsedVersions(latestParsed, installedParsed) > 0 {
-		if component.ChecksumMaterialAvailable {
-			component.Status = StatusUpdateAvailable
-		} else {
-			// An update must never be advertised as available when checksum
-			// material is absent. The UI still receives the raw latest version.
-			component.Status = StatusUnknown
-		}
+	component.TargetAsset = target.Name
+	checksumName, hasChecksum := findChecksumAsset(release.Assets, target.Name)
+	if !hasChecksum {
+		component.Status = StatusUnknown
 		return
 	}
-	component.Status = StatusUpToDate
+	component.ChecksumAsset = checksumName
+	component.ChecksumMaterialAvailable = true
+
+	switch compareSemver(latestVer, installedVer) {
+	case 1:
+		component.Status = StatusUpdateAvailable
+	default:
+		component.Status = StatusUpToDate
+	}
 }
 
 func (s *Service) fetchRelease(ctx context.Context, endpoint string) (releaseMetadata, error) {
@@ -365,70 +371,366 @@ type releaseAsset struct {
 	Size int64  `json:"size"`
 }
 
-func hasChecksumAsset(assets []releaseAsset) bool {
+func findTargetAsset(assets []releaseAsset, componentName, osName, arch, tag string, tagVer semver) (releaseAsset, bool) {
+	componentToken := strings.ToLower(strings.TrimSpace(componentName))
+	if componentToken == "" || osName == "" || arch == "" {
+		return releaseAsset{}, false
+	}
+	candidates := make([]releaseAsset, 0, 2)
 	for _, asset := range assets {
-		name := strings.ToLower(strings.TrimSpace(asset.Name))
-		if name == "" {
+		if asset.Size <= 0 {
 			continue
 		}
-		if strings.Contains(name, "checksum") || strings.Contains(name, "sha256") ||
-			strings.HasSuffix(name, ".sha256") || strings.HasSuffix(name, ".sha256sum") ||
-			strings.HasSuffix(name, "sums.txt") {
+		name := strings.ToLower(strings.TrimSpace(asset.Name))
+		if name == "" || isChecksumAssetName(name) || isSignatureAssetName(name) {
+			continue
+		}
+		tokens := splitAssetTokens(name)
+		if !containsToken(tokens, componentToken) || !containsToken(tokens, osName) || !containsToken(tokens, arch) {
+			continue
+		}
+		if !assetVersionCompatible(name, tag, tagVer) {
+			continue
+		}
+		candidates = append(candidates, asset)
+	}
+	if len(candidates) == 0 {
+		return releaseAsset{}, false
+	}
+	sort.Slice(candidates, func(i, j int) bool {
+		li, lj := strings.ToLower(candidates[i].Name), strings.ToLower(candidates[j].Name)
+		if len(li) != len(lj) {
+			return len(li) < len(lj)
+		}
+		return li < lj
+	})
+	return candidates[0], true
+}
+
+func splitAssetTokens(name string) []string {
+	return strings.FieldsFunc(name, func(r rune) bool {
+		return !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9')
+	})
+}
+
+func containsToken(tokens []string, want string) bool {
+	for _, token := range tokens {
+		if token == want {
 			return true
 		}
 	}
 	return false
 }
 
-func parseVersion(raw string) ([]int, bool) {
-	s := strings.TrimSpace(raw)
-	s = strings.TrimPrefix(s, "v")
-	s = strings.TrimPrefix(s, "V")
-	if s == "" {
-		return nil, false
+func assetVersionCompatible(nameLower, tag string, tagVer semver) bool {
+	matches := assetBaseVersionRe.FindAllStringSubmatchIndex(nameLower, -1)
+	tokens := make([]string, 0, len(matches))
+	for _, match := range matches {
+		start, end := match[2], match[3]
+		if end < len(nameLower) {
+			next := nameLower[end]
+			if !(next == '-' || next == '_' || next == '.') {
+				continue
+			}
+		}
+		if !tagVer.hasPre && end < len(nameLower) && nameLower[end] == '-' {
+			seg := nameLower[end+1:]
+			if cut := strings.IndexAny(seg, "-_."); cut >= 0 {
+				seg = seg[:cut]
+			}
+			if isPrereleaseLabel(seg) {
+				return false
+			}
+		}
+		tokens = append(tokens, nameLower[start:end])
 	}
-	if i := strings.IndexAny(s, "-+"); i >= 0 {
+	if len(tokens) == 0 {
+		return true // release naming omits version; component+OS+arch still bound
+	}
+	for _, token := range tokens {
+		v, ok := parseSemver(token)
+		if !ok || v.major != tagVer.major || v.minor != tagVer.minor || v.patch != tagVer.patch {
+			return false
+		}
+	}
+	if tagVer.hasPre {
+		// If the asset names a version and the release is a prerelease, require
+		// the full prerelease tag spelling so a stable asset is not accepted.
+		full := strings.ToLower(strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(tag), "v"), "V"))
+		if !containsBoundarySubstring(nameLower, full) {
+			return false
+		}
+	}
+	return true
+}
+
+func containsBoundarySubstring(haystack, needle string) bool {
+	if needle == "" {
+		return false
+	}
+	offset := 0
+	for {
+		idx := strings.Index(haystack[offset:], needle)
+		if idx < 0 {
+			return false
+		}
+		idx += offset
+		beforeOK := idx == 0 || isAssetSeparator(haystack[idx-1])
+		afterIdx := idx + len(needle)
+		afterOK := afterIdx == len(haystack) || isAssetSeparator(haystack[afterIdx])
+		if beforeOK && afterOK {
+			return true
+		}
+		offset = idx + 1
+	}
+}
+
+func isAssetSeparator(b byte) bool {
+	return b == '-' || b == '_' || b == '.'
+}
+
+func isPrereleaseLabel(seg string) bool {
+	if seg == "" {
+		return false
+	}
+	if seg[0] >= '0' && seg[0] <= '9' {
+		return true
+	}
+	switch seg {
+	case "alpha", "beta", "rc", "pre", "preview", "dev", "nightly", "canary", "test":
+		return true
+	default:
+		return false
+	}
+}
+
+func findChecksumAsset(assets []releaseAsset, targetName string) (string, bool) {
+	targetLower := strings.ToLower(strings.TrimSpace(targetName))
+	if targetLower == "" {
+		return "", false
+	}
+	exact := []string{targetLower + ".sha256", targetLower + ".sha256sum"}
+	for _, asset := range assets {
+		if asset.Size <= 0 {
+			continue
+		}
+		name := strings.ToLower(strings.TrimSpace(asset.Name))
+		for _, want := range exact {
+			if name == want {
+				return asset.Name, true
+			}
+		}
+	}
+	for _, asset := range assets {
+		if asset.Size <= 0 {
+			continue
+		}
+		name := strings.ToLower(strings.TrimSpace(asset.Name))
+		if isChecksumManifestName(name) {
+			return asset.Name, true
+		}
+	}
+	return "", false
+}
+
+func isChecksumManifestName(lowerName string) bool {
+	switch lowerName {
+	case "checksums.txt", "checksum.txt", "checksums", "checksums.sha256",
+		"sha256sums", "sha256sums.txt", "sha256sums.sha256", "sha256sum.txt", "sha256sum":
+		return true
+	default:
+		return false
+	}
+}
+
+func isChecksumAssetName(lowerName string) bool {
+	if isChecksumManifestName(lowerName) {
+		return true
+	}
+	return strings.HasSuffix(lowerName, ".sha256") || strings.HasSuffix(lowerName, ".sha256sum")
+}
+
+func isSignatureAssetName(lowerName string) bool {
+	return strings.HasSuffix(lowerName, ".sig") || strings.HasSuffix(lowerName, ".asc")
+}
+
+type semver struct {
+	major  int
+	minor  int
+	patch  int
+	pre    []string
+	hasPre bool
+}
+
+func parseSemver(raw string) (semver, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return semver{}, false
+	}
+	if s[0] == 'v' || s[0] == 'V' {
+		s = s[1:]
+	}
+	if s == "" {
+		return semver{}, false
+	}
+	if i := strings.IndexByte(s, '+'); i >= 0 {
+		build := s[i+1:]
+		if build == "" || !validSemverIdentifiers(build, false) {
+			return semver{}, false
+		}
+		s = s[:i]
+	}
+	v := semver{}
+	if i := strings.IndexByte(s, '-'); i >= 0 {
+		preStr := s[i+1:]
+		if preStr == "" {
+			return semver{}, false
+		}
+		for _, ident := range strings.Split(preStr, ".") {
+			if !validPrereleaseIdentifier(ident) {
+				return semver{}, false
+			}
+			v.pre = append(v.pre, ident)
+		}
+		v.hasPre = true
 		s = s[:i]
 	}
 	parts := strings.Split(s, ".")
-	if len(parts) == 0 || len(parts) > 4 {
-		return nil, false
+	if len(parts) != 3 {
+		return semver{}, false
 	}
-	out := make([]int, len(parts))
+	nums := [3]int{}
 	for i, part := range parts {
 		if part == "" {
-			return nil, false
+			return semver{}, false
+		}
+		for _, r := range part {
+			if r < '0' || r > '9' {
+				return semver{}, false
+			}
 		}
 		n, err := strconv.Atoi(part)
 		if err != nil || n < 0 {
-			return nil, false
+			return semver{}, false
 		}
-		out[i] = n
+		nums[i] = n
 	}
-	return out, true
+	v.major, v.minor, v.patch = nums[0], nums[1], nums[2]
+	return v, true
 }
 
-func compareParsedVersions(a, b []int) int {
-	n := len(a)
-	if len(b) > n {
-		n = len(b)
+func validPrereleaseIdentifier(ident string) bool {
+	if ident == "" || !validSemverIdentifiers(ident, false) {
+		return false
 	}
-	for i := 0; i < n; i++ {
-		av, bv := 0, 0
-		if i < len(a) {
-			av = a[i]
+	numeric := true
+	for _, r := range ident {
+		if r < '0' || r > '9' {
+			numeric = false
+			break
 		}
-		if i < len(b) {
-			bv = b[i]
+	}
+	if numeric && len(ident) > 1 && ident[0] == '0' {
+		return false // semver numeric prerelease identifiers must not have leading zeros
+	}
+	return true
+}
+
+func validSemverIdentifiers(s string, allowDot bool) bool {
+	if s == "" {
+		return false
+	}
+	for _, ident := range strings.Split(s, ".") {
+		if ident == "" {
+			return false
 		}
-		if av < bv {
+		for _, r := range ident {
+			if r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-' {
+				continue
+			}
+			return false
+		}
+	}
+	_ = allowDot
+	return true
+}
+
+func compareSemver(a, b semver) int {
+	if a.major != b.major {
+		if a.major < b.major {
 			return -1
 		}
-		if av > bv {
+		return 1
+	}
+	if a.minor != b.minor {
+		if a.minor < b.minor {
+			return -1
+		}
+		return 1
+	}
+	if a.patch != b.patch {
+		if a.patch < b.patch {
+			return -1
+		}
+		return 1
+	}
+	if !a.hasPre && !b.hasPre {
+		return 0
+	}
+	if !a.hasPre {
+		return 1 // stable > prerelease
+	}
+	if !b.hasPre {
+		return -1
+	}
+	n := len(a.pre)
+	if len(b.pre) < n {
+		n = len(b.pre)
+	}
+	for i := 0; i < n; i++ {
+		ai, bi := a.pre[i], b.pre[i]
+		if ai == bi {
+			continue
+		}
+		an, aNumeric := parseNumericIdentifier(ai)
+		bn, bNumeric := parseNumericIdentifier(bi)
+		switch {
+		case aNumeric && bNumeric:
+			if an < bn {
+				return -1
+			}
+			return 1
+		case aNumeric && !bNumeric:
+			return -1
+		case !aNumeric && bNumeric:
+			return 1
+		default:
+			if ai < bi {
+				return -1
+			}
 			return 1
 		}
 	}
+	if len(a.pre) < len(b.pre) {
+		return -1
+	}
+	if len(a.pre) > len(b.pre) {
+		return 1
+	}
 	return 0
+}
+
+func parseNumericIdentifier(s string) (int, bool) {
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return 0, false
+		}
+	}
+	n, err := strconv.Atoi(s)
+	if err != nil {
+		return 0, false
+	}
+	return n, true
 }
 
 func validArch(arch string) bool {
@@ -492,8 +794,8 @@ func summarizeBackups(dir, prefix string) BackupSummary {
 		if err != nil || info.IsDir() {
 			continue
 		}
+		// Never emit the raw filename; only normalized metadata.
 		items = append(items, BackupItem{
-			Name:       name,
 			SizeBytes:  info.Size(),
 			ModifiedAt: info.ModTime().UTC().Format(time.RFC3339),
 		})
@@ -503,7 +805,10 @@ func summarizeBackups(dir, prefix string) BackupSummary {
 		if items[i].ModifiedAt != items[j].ModifiedAt {
 			return items[i].ModifiedAt > items[j].ModifiedAt
 		}
-		return items[i].Name < items[j].Name
+		if items[i].SizeBytes != items[j].SizeBytes {
+			return items[i].SizeBytes > items[j].SizeBytes
+		}
+		return false
 	})
 	if len(items) > 0 {
 		summary.LatestAt = items[0].ModifiedAt

@@ -131,20 +131,10 @@ func New(cfg *config.Config, st *state.Store, distFS fs.FS) *Server {
 		})
 	}
 
-	updatesSvc := systemupdates.New(Version, func(ctx context.Context) string {
-		cctx, cancel := context.WithTimeout(ctx, 2*time.Second)
-		defer cancel()
-		ver, err := daeCli.GetVersion(cctx)
-		if err != nil {
-			return "unknown"
-		}
-		if eng, ok := ver["engine"].(map[string]any); ok {
-			if v, ok := eng["version"].(string); ok && strings.TrimSpace(v) != "" {
-				return v
-			}
-		}
-		return "unknown"
-	})
+	// Local diagnostics never perform an outbound /version call. No trusted
+	// in-process dae version cache exists yet, so dae reports "unknown" unless
+	// a caller explicitly requests release metadata with check=1.
+	updatesSvc := systemupdates.New(Version, nil)
 
 	s := &Server{
 		cfg:       cfg,
