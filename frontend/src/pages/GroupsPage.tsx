@@ -2,13 +2,19 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { Activity, ChevronDown, ChevronUp, RefreshCw, Search, Zap } from 'lucide-react';
 import { apiFetch, latencyTone } from '../api/client';
 import { StatusBadge } from '../components/StatusBadge';
+import { inspect, type Snapshot } from './routing';
 import type { GroupDetail, GroupSummary } from '../types/api';
 
 export function GroupsPage({
   adminUnlocked,
+  initialGroup,
+  onCreate,
 }: {
   adminUnlocked: boolean;
+  initialGroup?: string;
+  onCreate: (name?: string) => void;
 }) {
+  const [rules, setRules] = useState<ReturnType<typeof inspect>>();
   const [groups, setGroups] = useState<GroupSummary[]>([]);
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [detail, setDetail] = useState<GroupDetail | null>(null);
@@ -27,19 +33,29 @@ export function GroupsPage({
       setGroups(res.groups || []);
       if (!initializedRef.current && res.groups?.length) {
         initializedRef.current = true;
-        setExpandedId(res.groups[0].id);
+        setExpandedId(res.groups.find((g) => g.name === initialGroup)?.id ?? res.groups[0].id);
       }
     } finally {
       setLoading(false);
     }
   };
 
+  const requestId = useRef(0);
   const loadDetail = async (id: string) => {
+    const request = ++requestId.current;
+    setRules(undefined);
+    Promise.all([apiFetch<Snapshot>('/api/rules'), apiFetch<Snapshot>('/api/dns/rules')])
+      .then(([t, d]) => {
+        if (request === requestId.current) setRules(inspect(t, d));
+      })
+      .catch(() => {
+        if (request === requestId.current) setRules(null);
+      });
     try {
       const d = await apiFetch<GroupDetail>(`/api/groups/${id}`);
-      setDetail(d);
+      if (request === requestId.current) setDetail(d);
     } catch {
-      setDetail(null);
+      if (request === requestId.current) setDetail(null);
     }
   };
 
@@ -67,7 +83,10 @@ export function GroupsPage({
         method: 'PUT',
         body: JSON.stringify({ member_id: memberId, network }),
       });
-      showToast('good', `已将 ${network.toUpperCase()} 临时切换至 ${res.member_name}（内存态，不写配置文件）`);
+      showToast(
+        'good',
+        `已将 ${network.toUpperCase()} 临时切换至 ${res.member_name}（内存态，不写配置文件）`,
+      );
       await Promise.all([loadGroups(), loadDetail(groupId)]);
     } catch (err) {
       showToast('bad', err instanceof Error ? err.message : '切换失败');
@@ -99,7 +118,8 @@ export function GroupsPage({
     if (!detail) return [];
     const q = query.trim().toLowerCase();
     const list = detail.members.filter((m) => {
-      if (q && !m.name.toLowerCase().includes(q) && !(m.protocol || '').toLowerCase().includes(q)) return false;
+      if (q && !m.name.toLowerCase().includes(q) && !(m.protocol || '').toLowerCase().includes(q))
+        return false;
       if (hideUnavailable) {
         const tcpOk = m.health.tcp4?.state === 'healthy';
         const udpOk = m.health.udp4?.state === 'healthy';
@@ -115,6 +135,11 @@ export function GroupsPage({
     });
   }, [detail, query, hideUnavailable, sortBy]);
 
+  const linked =
+    rules?.traffic.filter(
+      (r) => r.kind !== 'fallback' && (r.outbound || r.expression.split('->')[1]?.trim()) === detail?.name,
+    ) ?? [];
+  const fallback = !!detail && rules?.fallback === detail.name;
   const distribution = [0, 0, 0, 0];
   for (const member of filteredMembers) {
     const health = member.health.tcp4;
@@ -129,18 +154,31 @@ export function GroupsPage({
           <h1 className="text-xl font-bold tracking-tight">分组与节点</h1>
           <p className="text-xs muted-text mt-0.5">
             {adminUnlocked
-              ? '管理模式已解锁：支持一键热切 TCP/UDP 出口（仅内存态，不改动 config.dae）及主动探活。'
+              ? '切换出口仅在内存生效。新增规则需审查后发布。'
               : '选择策略组查看成员与延迟。切换和探活需管理员权限。'}
           </p>
         </div>
-        <button onClick={() => { loadGroups(); if (expandedId) loadDetail(expandedId); }} className="inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-medium pill-surface cursor-pointer">
+        {adminUnlocked && (
+          <button className="rc-btn rc-save sm:ml-auto min-h-11" onClick={() => onCreate()}>
+            新建分组
+          </button>
+        )}
+        <button
+          onClick={() => {
+            loadGroups();
+            if (expandedId) loadDetail(expandedId);
+          }}
+          className="inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-medium pill-surface cursor-pointer"
+        >
           <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
           刷新
         </button>
       </div>
 
       {toast && (
-        <div className={`rounded-xl border px-4 py-2.5 text-xs font-medium ${toast.tone === 'good' ? 'border-emerald-500/30 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300' : 'border-rose-500/30 bg-rose-500/12 text-rose-700 dark:text-rose-300'}`}>
+        <div
+          className={`rounded-xl border px-4 py-2.5 text-xs font-medium ${toast.tone === 'good' ? 'border-emerald-500/30 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300' : 'border-rose-500/30 bg-rose-500/12 text-rose-700 dark:text-rose-300'}`}
+        >
           {toast.text}
         </div>
       )}
@@ -207,14 +245,57 @@ export function GroupsPage({
       {/* Expanded Group Member List */}
       {expandedId && detail && detail.id === expandedId && (
         <section className="card p-4 sm:p-5 space-y-4">
+          <section key={detail.id} className="space-y-2 border-b border-[var(--border)] pb-4 text-sm">
+            <div className="flex gap-2 items-center flex-wrap justify-between">
+              <h2 className="font-semibold">
+                {detail.name} · 关联规则 {rules && linked.length}
+              </h2>
+              <button className="rc-btn pill-surface min-h-11" onClick={() => onCreate(detail.name)}>
+                {adminUnlocked ? '添加规则' : '查看规则中心'}
+              </button>
+            </div>
+            {!rules ? (
+              <p className="muted-text">{rules === undefined ? '读取中…' : '未取得一致的规则版本，请刷新'}</p>
+            ) : (
+              <>
+                <p className="muted-text text-xs">
+                  运行版本 {rules.generation} · 按原顺序显示，前置条件可能优先匹配
+                  {fallback ? ' · 兜底出口' : ''}
+                </p>
+                {!linked.length && <p>{fallback ? '仅作为兜底使用' : '没有显式指向该分组的流量规则'}</p>}
+                {linked.slice(0, 3).map((r) => (
+                  <code className="block text-xs break-all" key={r.index}>
+                    #{r.index} {r.expression}
+                  </code>
+                ))}
+                {linked.length > 3 && (
+                  <details>
+                    <summary className="cursor-pointer text-[var(--accent)] py-2">
+                      其余 {linked.length - 3} 条
+                    </summary>
+                    {linked.slice(3).map((r) => (
+                      <code className="block text-xs py-1 break-all" key={r.index}>
+                        #{r.index} {r.expression}
+                      </code>
+                    ))}
+                  </details>
+                )}
+              </>
+            )}
+          </section>
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
-              <h2 className="font-semibold text-sm">{detail.name} 成员节点 ({filteredMembers.length}/{detail.members.length})</h2>
+              <h2 className="font-semibold text-sm">
+                {detail.name} 成员节点 ({filteredMembers.length}/{detail.members.length})
+              </h2>
               <p className="text-xs muted-text">{detail.policy || '—'} · TCP IPv4 延迟</p>
               <p className="flex flex-wrap gap-2 mt-2 text-xs muted-text">
                 {['低于 100 ms', '100–249 ms', '250 ms 及以上', '无有效样本'].map((label, i) => (
-                  <span key={label}>{label} <b className="text-[var(--text)]">{distribution[i]}</b></span>
-                ))}</p>
+                  <span key={label}>
+                    {label} <b className="text-[var(--text)]">{distribution[i]}</b>
+                  </span>
+                ))}
+              </p>
             </div>
             <div className="flex flex-wrap items-center gap-2">
               <div className="relative min-w-0 max-sm:w-full">
@@ -260,7 +341,10 @@ export function GroupsPage({
                   const t4 = m.health.tcp4;
                   const u4 = m.health.udp4;
                   return (
-                    <tr key={m.id} className="border-b border-[var(--border)]/60 last:border-0 hover:bg-[var(--surface-muted)]/60">
+                    <tr
+                      key={m.id}
+                      className="border-b border-[var(--border)]/60 last:border-0 hover:bg-[var(--surface-muted)]/60"
+                    >
                       <td className="py-2.5 pr-3 font-medium">{m.name}</td>
                       <td className="py-2.5 px-2 muted-text">{m.protocol || '—'}</td>
                       <td className="py-2.5 px-2">

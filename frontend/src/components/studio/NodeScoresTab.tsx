@@ -5,14 +5,15 @@ import type { NodeScore } from '../../types/api';
 
 const GROUP_TABS = [
   { id: '', label: '全部节点' },
-  { id: 'ai_service', label: 'AI 优选' },
+  { id: 'ai_service', label: 'AI 服务' },
   { id: 'proxy', label: '日常代理' },
   { id: 'streaming', label: '流媒体' },
-  { id: 'download', label: '下载带宽' },
+  { id: 'download', label: '下载' },
 ];
 
 export function NodeScoresTab({
   scores,
+  household = {},
   groupTab,
   onGroupTabChange,
   query,
@@ -28,6 +29,7 @@ export function NodeScoresTab({
   adminUnlocked,
 }: {
   scores: NodeScore[];
+  household?: Record<string, number>;
   groupTab: string;
   onGroupTabChange: (g: string) => void;
   query: string;
@@ -44,6 +46,17 @@ export function NodeScoresTab({
 }) {
   return (
     <div className="card overflow-hidden">
+      {(!groupTab || groupTab === 'ai_service') && Object.keys(household).length > 0 && (
+        <section className="p-4 border-b border-[var(--border)] space-y-2" aria-label="家庭 AI 流量">
+          <h3 className="text-sm font-semibold">家庭 AI 双向流量 <span className="muted-text text-xs font-normal">近 24 小时</span></h3>
+          <ul className="flex flex-wrap gap-x-6 gap-y-2 text-sm">
+            {Object.entries(household).sort((a,b) => b[1]-a[1] || a[0].localeCompare(b[0])).map(([name, count]) => (
+              <li key={name} className="break-all"><span className="font-mono">{name}</span> · {count} 次巡检</li>
+            ))}
+          </ul>
+          <p className="muted-text text-xs">按 dae 连接链统计。同一长连接可跨多次巡检，无法据此推算对话成功率。</p>
+        </section>
+      )}
       <div className="p-4 border-b border-[var(--border)] flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap gap-1.5">
           {GROUP_TABS.map((t) => (
@@ -132,6 +145,26 @@ export function NodeScoresTab({
                     <tr key={n.name} className="hover:bg-[var(--surface-muted)]/60">
                       <td className="px-4 py-2.5">
                         <div className="font-medium font-mono">{n.name}</div>
+                        {n.ai_repeat && <div className="muted-text text-xs">{n.ai_repeat === 'passed' ? '同出口复测通过' : n.ai_repeat === 'failed' ? '复测未通过' : '复测未确认出口'}</div>}
+                        <div className="muted-text text-xs">{n.alias ? (n.identity === 'tcp' ? 'TCP 参数核对一致 · ' : '配置别名 · ') + n.alias : n.observed_alias ? '可能对应 ' + n.observed_alias + ' · 参数不一致，禁止替换' : '身份待确认'}</div>
+                        <details className="text-xs"><summary className="cursor-pointer py-2">查看评测依据</summary>
+                        <p>{n.last_checked_at}</p>
+                        <p>AI 初筛 · {n.ai_streak||0} 个时段</p>
+                        {Object.entries(n.checks || {}).map(([k, v]) => {
+                          const probe = n.probe_details?.[k];
+                          return <p key={k}>{k} · {v ? '网络可达' : '初筛未通过'}
+                            {probe && ` · ${probe.error || 'HTTP ' + probe.code} · ${probe.ms} ms`}
+                          </p>;
+                        })}
+                        {GROUP_TABS.filter(t => t.id && (!groupTab || groupTab === t.id)).map(t => {
+                          const e = n.evidence?.[t.id];
+                          return <div className="mt-2" key={t.id}>
+                            <strong>{t.label}</strong> · {e?.reason || '尚无可核验的业务样本'}
+                            {!!e?.windows && <p>{e.windows} 个连续窗口 · {e.peak ? '含晚高峰' : '缺晚高峰'} · 首响应 P95 {e.p95_ms} ms</p>}
+                            {!!e?.failures && <p>连续失败 {e.failures} 个窗口</p>}
+                          </div>;
+                        })}
+                        </details>
                         <div className="muted-text text-[11px]">
                           {n.proto.toUpperCase()}
                           {n.provider ? ` · ${n.provider}` : ''}
@@ -182,7 +215,7 @@ export function NodeScoresTab({
         </div>
       )}
       <div className="px-4 py-2.5 border-t border-[var(--border)] text-[11px] muted-text">
-        说明：匿名探针仅验证连通性与非地区拒绝（401/403/404 属正常接口响应），不等同于登录态对话成功率。出口 IP 经 HMAC-SHA256 脱敏存储。
+        评分用于初筛。替换还需同一出口连续通过三个业务窗口，覆盖晚高峰，最近一次在 30 分钟内。家庭双向流量按连接链路归属统计，长连接可能跨多次巡检。流量与匿名 HTTP 响应均无法证明登录或生成成功。
       </div>
     </div>
   );

@@ -10,6 +10,7 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   Radio,
+  Ellipsis,
   Route,
   Rss,
   Settings,
@@ -93,6 +94,8 @@ export function Layout({
   admin: AdminControls;
   children: ReactNode;
 }) {
+  const more=useRef<HTMLDialogElement>(null)
+  const primary=['overview','groups','live','rules']
   const [collapsed, setCollapsed] = useState<boolean>(() => {
     try {
       return localStorage.getItem(SIDEBAR_KEY) === '1';
@@ -340,7 +343,7 @@ export function Layout({
 
       {/* Mobile Bottom Navigation (44x44pt minimum targets, Liquid Glass layer) */}
       <nav aria-label="底部导航" className="lg:hidden fixed bottom-0 inset-x-0 z-20 flex items-stretch border-t glass-bar pb-[env(safe-area-inset-bottom)] overflow-x-auto">
-        {ALL_NAV_ITEMS.map(({ id, short, icon: Icon }) => {
+        {ALL_NAV_ITEMS.filter(i=>primary.includes(i.id)).map(({ id, short, icon: Icon }) => {
           const active = page === id;
           return (
             <button
@@ -357,7 +360,13 @@ export function Layout({
             </button>
           );
         })}
+        <button className={`flex-1 min-h-12 flex flex-col gap-1 items-center justify-center text-[11px] ${primary.includes(page)?'muted-text':'text-[var(--accent)]'}`} aria-haspopup="dialog" onClick={()=>more.current?.showModal()}><Ellipsis size={16}/>更多</button>
       </nav>
+      <dialog ref={more} aria-label="更多功能" className="m-auto w-[90vw] max-w-sm rounded-2xl p-4 bg-[var(--surface)] text-[var(--text)] backdrop:bg-black/35">
+        <div className="flex justify-between items-center font-semibold px-2">更多功能<button aria-label="关闭更多功能" className="grid size-11 place-items-center" onClick={()=>more.current?.close()}><X size={18}/></button></div>
+        {ALL_NAV_ITEMS.filter(i=>!primary.includes(i.id)).map(({id,label,icon:Icon})=>
+        <button key={id} className="w-full min-h-12 flex gap-3 items-center px-2 border-t border-[var(--border)] text-sm" aria-current={page===id?'page':undefined} onClick={()=>{more.current?.close();admin.canRead?onNavigate(id):onLockClick()}}><Icon size={18}/>{label}</button>)}
+      </dialog>
 
       {/* Login Modal */}
       {modalOpen && (

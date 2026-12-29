@@ -5,7 +5,9 @@ import type { DetectCandidate } from '../components/SetupWizard';
 import { StatusBadge } from '../components/StatusBadge';
 import type { AuditEntry } from '../types/api';
 
-type SettingsTab = 'general' | 'audit';
+import {lazy} from 'react'
+const CoreSettings=lazy(()=>import('./CoreSettings'))
+type SettingsTab = 'general' | 'audit'|'core';
 
 interface SettingsData {
   auth_mode: 'password' | 'lan_open';
@@ -18,16 +20,17 @@ interface SettingsData {
 
 export function SettingsPage({
   adminUnlocked,
-  onAuthChanged,
+  onAuthChanged,initialCore,onSubscriptions,
   theme,
   setTheme,
 }: {
   adminUnlocked: boolean;
   theme: 'system' | 'light' | 'dark';
   setTheme: (value: 'system' | 'light' | 'dark') => void;
+  initialCore?:boolean;onSubscriptions:()=>void;
   onAuthChanged: () => Promise<unknown>;
 }) {
-  const [tab, setTab] = useState<SettingsTab>('general');
+  const [tab, setTab] = useState<SettingsTab>(initialCore?'core':'general');
   const [settings, setSettings] = useState<SettingsData | null>(null);
   const [authMode, setAuthMode] = useState<'password' | 'lan_open'>('password');
   const [newPassword, setNewPassword] = useState('');
@@ -133,7 +136,7 @@ export function SettingsPage({
         <div>
           <h1 className="text-xl font-bold tracking-tight">系统设置</h1>
           <p className="text-xs muted-text mt-0.5">
-            {!adminUnlocked ? '观察者模式 · 外观偏好仅保存在当前浏览器' : tab === 'general'
+            {!adminUnlocked ? '观察者模式 · 外观偏好仅保存在当前浏览器' : tab==='core'?'评测内核、调度与规则库维护':tab === 'general'
               ? '全部保存至本地状态文件并即时生效，无需手动修改 config.yaml'
               : '管理操作审计记录与当前 DAE 控制面 API 能力矩阵'}
           </p>
@@ -181,6 +184,7 @@ export function SettingsPage({
         >
           常规设置
         </button>
+        <button role="tab" aria-selected={tab==='core'} onClick={()=>setTab('core')} className={`segmented-item ${tab==='core'?'segmented-item-active':''}`}>内核与规则库</button>
         <button
           type="button"
           role="tab"
@@ -189,11 +193,11 @@ export function SettingsPage({
           onClick={() => setTab('audit')}
           className={`segmented-item cursor-pointer ${tab === 'audit' ? 'segmented-item-active' : ''}`}
         >
-          审计日志与系统能力
+          审计日志
         </button>
       </div>}
 
-      {tab === 'general' || !adminUnlocked ? (
+      {tab==='core'&&adminUnlocked?<CoreSettings onSubscriptions={onSubscriptions}/>:tab === 'general' || !adminUnlocked ? (
         !adminUnlocked ? (
           <div className="card p-6 text-sm muted-text">
             观察者可以更改本机外观。请退出并以管理员身份登录后修改网络设置或查看审计日志。

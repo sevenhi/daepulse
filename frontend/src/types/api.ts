@@ -289,6 +289,15 @@ export interface NodeScore {
   p95_ms: number;
   speed_mbps?: number;
   ai_ready: boolean;
+  alias?:string;
+  checks?:Record<string,boolean>;
+  probe_details?: Record<string,{code:number;ms:number;error?:string}>;
+  ai_repeat?: 'passed' | 'failed' | 'unconfirmed';
+  identity?: 'exact' | 'tcp';
+  observed_alias?: string;
+  ai_streak?:number;
+  verified_ai?:boolean;
+  evidence?: Record<string, { windows: number; peak: boolean; p95_ms: number; reason: string; ready: boolean; failures: number }>;
   stream_ready: boolean;
   tags?: string[];
   group_scores: Record<string, number>;
@@ -472,7 +481,28 @@ export interface StudioRollbackInfo {
   detail: string;
 }
 
+interface AIReviewRow {
+  name: string;
+  reason: string;
+  country?: string;
+  asn?: string;
+  score: number;
+  p95: number;
+  streak: number;
+  seen?: number;
+  moving?: number;
+}
+
 export interface StudioCandidateReport {
+  ai_review?: {
+    historical?: boolean;
+    matched: number;
+    total: number;
+    tcp: number;
+    members: AIReviewRow[];
+    candidates: AIReviewRow[];
+  };
+  revision: string;
   generated_at: string;
   config_mode: 'fresh_managed' | 'existing_layered';
   publish_mode?: 'auto_safe' | 'manual';
