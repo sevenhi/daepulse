@@ -11,15 +11,15 @@ Powered by a **pure-Go static binary (`CGO_ENABLED=0`)** with the **React 19 + T
 
 ### Option 1: One-Click Installer (Recommended)
 
-A single POSIX `install.sh` automatically detects your platform (OpenWrt 24/25 or Linux `systemd`), probes GitHub direct vs China acceleration mirrors (`gh-proxy.com` / `ghfast.top`), installs `dae` and GeoData (`geoip.dat` / `geosite.dat`) if missing, verifies SHA-256 checksums, enables `deploy_mode: local` + `routing_changes: true`, and starts the service:
+A single POSIX `install.sh` automatically detects your platform (OpenWrt 24/25 or Linux `systemd`), probes GitHub direct vs China acceleration mirrors (`proxy.example.com` / `mirror.example.com`), installs `dae` and GeoData (`geoip.dat` / `geosite.dat`) if missing, verifies SHA-256 checksums, enables `deploy_mode: local` + `routing_changes: true`, and starts the service:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/sevenhi/daepulse/main/scripts/install.sh | sudo sh
+curl -fsSL https://example.com/daepulse/main/scripts/install.sh | sudo sh
 ```
 
 China network (mirror bootstrap):
 ```sh
-curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/sevenhi/daepulse/main/scripts/install.sh | sudo sh
+curl -fsSL https://proxy.example.com/https://example.com/daepulse/main/scripts/install.sh | sudo sh
 ```
 
 Useful flags:
@@ -89,4 +89,4 @@ MIT — note that `dae` itself is licensed separately under AGPLv3 and is instal
 
 ### 智能分流与规则中心
 
-在「管理 → 规则中心」查看运行时流量、DNS 顺序和广告防护。草稿可保存到浏览器或导出。选择「保存并审查变更」进入配置管理，按勾选项生成相对现有文件的差异。默认启用单机 `deploy_mode: local` 与 `routing_changes: true`（无管理脚本），可直接在面板校验、发布、查看最近 5 版快照并回滚；如需纯监控只读模式，安装时传 `--readonly` 或将 `deploy_mode` 改为 `readonly`。详见[实施方案、优先级与验收记录](docs/RULE-CENTER.zh-CN.md)。
+在「管理 → 规则中心」查看运行时流量、DNS 顺序和广告防护。在同一页新增规则、新建分组、审查差异和回滚。从分组节点点击「添加规则」可预选出口。自定义草稿保存到面板，与节点更新分开发布。详见[新版操作路径与节点审核条件](docs/NEXT-PHASE.zh-CN.md)。默认启用单机 `deploy_mode: local` 与 `routing_changes: true`（无管理脚本），可直接在面板校验、发布、查看最近 5 版快照并回滚；如需纯监控只读模式，安装时传 `--readonly` 或将 `deploy_mode` 改为 `readonly`。详见[实施方案、优先级与验收记录](docs/RULE-CENTER.zh-CN.md)。
