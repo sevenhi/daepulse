@@ -2,6 +2,7 @@ package studio
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log"
 	"sort"
@@ -18,16 +19,18 @@ import (
 const defaultCooldownHours = 6
 
 type Service struct {
-	mu       sync.RWMutex
-	cfg      config.StudioConfig
-	subs     *subscriptions.Manager
-	quality  *quality.Manager
-	dae      *dae.Client
-	deployer Deployer
-	state    *StateStore
-	rules    *RulesStore
-	geo      *GeoDataManager
-	last     *CandidateReport
+	household Household
+	autoMu    sync.Mutex
+	mu        sync.RWMutex
+	cfg       config.StudioConfig
+	subs      *subscriptions.Manager
+	quality   *quality.Manager
+	dae       *dae.Client
+	deployer  Deployer
+	state     *StateStore
+	rules     *RulesStore
+	geo       *GeoDataManager
+	last      *CandidateReport
 }
 
 func NewService(cfg config.StudioConfig, subs *subscriptions.Manager, qm *quality.Manager, daeCli *dae.Client, dataDir ...string) *Service {
@@ -100,8 +103,8 @@ func (s *Service) AvailableLiveNodes(ctx context.Context) []string {
 			}
 		}
 	}
-	if s.subs != nil {
-		if mn, err := s.subs.MergedNodes(ctx); err == nil {
+	if len(out) == 0 && s.subs != nil {
+		if mn, err := s.subs.CachedNodes(); err == nil {
 			for _, n := range mn {
 				add(n.Name)
 			}
@@ -122,6 +125,10 @@ func (s *Service) Candidate(ctx context.Context) CandidateReport {
 	cached := s.last
 	s.mu.RUnlock()
 	if cached != nil {
+		generated, err := time.Parse(time.RFC3339, cached.GeneratedAt)
+		if age := time.Since(generated); err != nil || age < 0 || age >= time.Minute {
+			return s.Rebuild(ctx)
+		}
 		// Always refresh live runtime flags like AutoPaused / LastDeploy
 		st := s.state.Get()
 		cp := *cached
@@ -144,7 +151,7 @@ func (s *Service) build(ctx context.Context) (CandidateReport, DeployPayload) {
 	configMode := subscriptions.ConfigModeFreshManaged
 	if s.subs != nil {
 		subMode := s.subs.Summary().ConfigMode
-		if subMode == subscriptions.ConfigModeExistingLayered {
+		if subMode == subscriptions.ConfigModeExistingLayered || (subMode == subscriptions.ConfigModeAuto && s.cfg.DeployMode == "local" && fileExists(s.cfg.ConfigPath)) {
 			configMode = subscriptions.ConfigModeExistingLayered
 		} else if subMode == subscriptions.ConfigModeAuto && s.hasLiveGroups(ctx) {
 			configMode = subscriptions.ConfigModeExistingLayered
@@ -162,7 +169,7 @@ func (s *Service) build(ctx context.Context) (CandidateReport, DeployPayload) {
 		if pol.PublishMode == "auto_safe" {
 			publishMode = "auto_safe"
 		}
-		recs = s.quality.Status().Recommendations
+
 	}
 	if recs == nil {
 		recs = []quality.GroupRecommendation{}
@@ -170,7 +177,7 @@ func (s *Service) build(ctx context.Context) (CandidateReport, DeployPayload) {
 
 	var nodes []subscriptions.ParsedNode
 	if s.subs != nil {
-		if mn, err := s.subs.MergedNodes(ctx); err == nil {
+		if mn, err := s.subs.CachedNodes(); err == nil {
 			nodes = mn
 		}
 	}
@@ -183,15 +190,29 @@ func (s *Service) build(ctx context.Context) (CandidateReport, DeployPayload) {
 	var fullConfig, redactedPreview, expectedSHA string
 	var groupDiffs []GroupDiff
 	var livePatchedBase string
+	var review *AIReview
 
 	if configMode == subscriptions.ConfigModeExistingLayered && s.cfg.DeployMode == "local" {
 		if liveText, sha, err := dep.ReadLiveConfig(ctx); err == nil && liveText != "" {
 			expectedSHA = sha
-			if patched, diffs, perr := PatchManagedGroups(liveText, recs, pinnedAI); perr == nil {
-				livePatchedBase = patched
-				fullConfig = patched
-				groupDiffs = diffs
+			livePatchedBase = liveText
+			fullConfig = liveText
+			if s.quality != nil {
+				scores := verifiedScores(s.quality.Store(), liveText, nodes, time.Now())
+				review = &AIReview{}
+				fullConfig, groupDiffs, recs = s.managedCandidate(liveText, scores, review)
+				// Older results may only populate the historical retest list.
+				if len(scores) == 0 {
+					history := mappedScores(s.quality.Store(), liveText, nodes, time.Now(), 8*24*time.Hour, true)
+					if len(history) > 0 {
+						past := reviewAI(history, s.quality.LiveGroupMembers()["ai_service"], s.quality.Store().Policy(), s.household)
+						past.Historical = true
+						review = &past
+					}
+				}
+				review.Total = len(nodes)
 			}
+			redactedPreview = RedactConfigForPreview(fullConfig)
 		}
 	}
 	if fullConfig == "" && configMode == subscriptions.ConfigModeFreshManaged {
@@ -201,33 +222,7 @@ func (s *Service) build(ctx context.Context) (CandidateReport, DeployPayload) {
 		groupDiffs = []GroupDiff{}
 	}
 
-	// Stage 1 & 2: Inject user custom groups and custom routing rules inside managed markers
-	rbBundle := s.rules.Get()
-	var scores []quality.NodeScore
-	if s.quality != nil {
-		scores = s.quality.Store().Scores()
-	}
-	customGroupsChanged := false
-	customRulesChanged := false
-	enabledRuleCount := 0
-	if fullConfig != "" {
-		if pg, gDiffs, gChanged, err := PatchCustomGroups(fullConfig, rbBundle.CustomGroups, scores); err == nil {
-			fullConfig = pg
-			if len(gDiffs) > 0 {
-				groupDiffs = append(groupDiffs, gDiffs...)
-			}
-			customGroupsChanged = gChanged
-		}
-		if pr, rCount, rChanged, err := PatchCustomRules(fullConfig, rbBundle.CustomRules); err == nil {
-			fullConfig = pr
-			enabledRuleCount = rCount
-			customRulesChanged = rChanged
-		}
-		if livePatchedBase != "" || customGroupsChanged || customRulesChanged || redactedPreview == "" {
-			redactedPreview = RedactConfigForPreview(fullConfig)
-		}
-	}
-
+	// Custom drafts are applied only by the scoped routing release endpoint.
 	checks := RunInvariantLint(fullConfig, redactedPreview, pinnedAI, configMode == subscriptions.ConfigModeExistingLayered)
 	passed := 0
 	allRequiredOK := true
@@ -247,9 +242,7 @@ func (s *Service) build(ctx context.Context) (CandidateReport, DeployPayload) {
 				break
 			}
 		}
-		if customGroupsChanged || customRulesChanged {
-			hasChanges = true
-		}
+
 	} else {
 		hasChanges = strings.TrimSpace(fullConfig) != ""
 	}
@@ -277,31 +270,47 @@ func (s *Service) build(ctx context.Context) (CandidateReport, DeployPayload) {
 	}
 
 	report := CandidateReport{
-		GeneratedAt:        time.Now().Format(time.RFC3339),
-		ConfigMode:         configMode,
-		PublishMode:        publishMode,
-		AutoPaused:         st.AutoPaused,
-		AutoPauseReason:    st.AutoPauseReason,
-		LastAutoPublishAt:  st.LastAutoPublishAt,
-		CooldownHours:      defaultCooldownHours,
-		HasChanges:         hasChanges,
-		CustomRuleCount:    enabledRuleCount,
-		CustomRulesChanged: customRulesChanged,
-		CustomGroupCount:   len(rbBundle.CustomGroups),
-		DeployReady:        deployReady,
-		DeployBlockMsg:     blockMsg,
-		LintPassed:         passed,
-		LintTotal:          len(checks),
-		LintChecks:         checks,
-		Rollback:           rb,
-		Recommendations:    recs,
-		GroupDiffs:         groupDiffs,
-		LastDeploy:         st.LastDeploy,
-		StarterPreview:     redactedPreview,
-		NodeCount:          len(nodes),
-		PinnedAINodes:      pinnedAI,
+		AIReview:          review,
+		GeneratedAt:       time.Now().Format(time.RFC3339),
+		ConfigMode:        configMode,
+		PublishMode:       publishMode,
+		AutoPaused:        st.AutoPaused,
+		AutoPauseReason:   st.AutoPauseReason,
+		LastAutoPublishAt: st.LastAutoPublishAt,
+		CooldownHours:     defaultCooldownHours,
+		HasChanges:        hasChanges,
+
+		DeployReady:     deployReady,
+		DeployBlockMsg:  blockMsg,
+		LintPassed:      passed,
+		LintTotal:       len(checks),
+		LintChecks:      checks,
+		Rollback:        rb,
+		Recommendations: recs,
+		GroupDiffs:      groupDiffs,
+		LastDeploy:      st.LastDeploy,
+		StarterPreview:  redactedPreview,
+		NodeCount:       len(nodes),
+		PinnedAINodes:   pinnedAI,
 	}
 
+	reviewed := fullConfig
+	if configMode == subscriptions.ConfigModeFreshManaged {
+		if secret := ExtractAPISecret(fullConfig); secret != "" {
+			reviewed = strings.Replace(reviewed, secret, "<generated>", 1)
+		}
+	}
+	var policy quality.Policy
+	var runID string
+	if s.quality != nil {
+		policy = s.quality.Store().Policy()
+		if runs := s.quality.Store().RunIndex(); len(runs) > 0 {
+			runID = runs[0].ID
+		}
+	}
+
+	digest, _ := json.Marshal([]any{expectedSHA, reviewed, policy, runID, configMode, rb.LiveSHA})
+	report.Revision = sha256Short(digest)
 	s.mu.Lock()
 	cp := report
 	s.last = &cp
@@ -314,7 +323,19 @@ func (s *Service) Publish(ctx context.Context) (PublishResult, error) {
 }
 
 func (s *Service) PublishWithTrigger(ctx context.Context, trigger string) (PublishResult, error) {
+	return s.publish(ctx, trigger, "", false)
+}
+func (s *Service) PublishReviewed(ctx context.Context, revision string) (PublishResult, error) {
+	return s.publish(ctx, "manual", revision, true)
+}
+func (s *Service) publish(ctx context.Context, trigger, revision string, reviewed bool) (PublishResult, error) {
 	rep, payload := s.build(ctx)
+	if reviewed && (revision == "" || revision != rep.Revision) {
+		return PublishResult{}, fmt.Errorf("配置、评测或策略已变化，请刷新差异后重新审核")
+	}
+	if trigger == "auto_safe" && (!reviewed || len(rep.Recommendations) != 1 || s.quality == nil || rep.PublishMode != "auto_safe" || s.state.Get().AutoPaused) {
+		return PublishResult{}, fmt.Errorf("自动发布未启用")
+	}
 	if trigger == "auto_safe" && rep.ConfigMode == subscriptions.ConfigModeFreshManaged {
 		return PublishResult{}, fmt.Errorf("新机模板仅允许手动发布")
 	}
@@ -346,7 +367,7 @@ func (s *Service) PublishWithTrigger(ctx context.Context, trigger string) (Publi
 				st.LastAutoPublishAt = time.Now().Format(time.RFC3339)
 				st.AutoPaused = false
 				st.AutoPauseReason = ""
-			} else if res.RolledBack {
+			} else {
 				st.AutoPaused = true
 				st.AutoPauseReason = res.Message
 			}
@@ -384,12 +405,14 @@ func (s *Service) ResumeAuto() error {
 }
 
 // MaybeAutoPublish evaluates auto_safe guardrails after a scheduled quality run succeeds.
-func (s *Service) MaybeAutoPublish(ctx context.Context, _ quality.QualityRun) (bool, string) {
+func (s *Service) MaybeAutoPublish(ctx context.Context, run quality.QualityRun) (bool, string) {
+	s.autoMu.Lock()
+	defer s.autoMu.Unlock()
 	if s.quality == nil {
 		return false, "quality manager unavailable"
 	}
 	pol := s.quality.PublicPolicy()
-	if pol.PublishMode != "auto_safe" {
+	if !pol.Enabled || pol.PublishMode != "auto_safe" {
 		return false, "publish_mode!=" + "auto_safe"
 	}
 	st := s.state.Get()
@@ -407,6 +430,10 @@ func (s *Service) MaybeAutoPublish(ctx context.Context, _ quality.QualityRun) (b
 		}
 	}
 
+	runs := s.quality.Store().RunIndex()
+	if run.Trigger != "schedule" || run.Status != "succeeded" || len(runs) == 0 || runs[0].ID != run.ID || runs[0].Trigger != "schedule" || runs[0].Status != "succeeded" {
+		return false, "需要最新完整的定时评测"
+	}
 	rep := s.Rebuild(ctx)
 	if !rep.DeployReady {
 		return false, rep.DeployBlockMsg
@@ -415,8 +442,11 @@ func (s *Service) MaybeAutoPublish(ctx context.Context, _ quality.QualityRun) (b
 		return false, "no mapped group diff"
 	}
 
+	if runs = s.quality.Store().RunIndex(); len(runs) == 0 || runs[0].ID != run.ID {
+		return false, "评测版本已变化"
+	}
 	log.Printf("studio auto_safe: triggering guarded publish (%s)", rep.ConfigMode)
-	res, err := s.PublishWithTrigger(ctx, "auto_safe")
+	res, err := s.publish(ctx, "auto_safe", rep.Revision, true)
 	if err != nil {
 		log.Printf("studio auto_safe publish failed (rolled_back=%v): %v", res.RolledBack, err)
 		return false, err.Error()

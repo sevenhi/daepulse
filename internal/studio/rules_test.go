@@ -128,7 +128,7 @@ routing {
 }
 `
 	scores := []quality.NodeScore{
-		{Name: "JP_01", Alive: true, CountryCF: "JP", AIReady: true, StreamReady: true, P50MS: 120, GroupScores: map[string]float64{"proxy": 90}},
+		{Name: "JP_01", Alive: true, CountryCF: "JP", AIReady: true, BusinessReady: true, StreamReady: true, P50MS: 120, GroupScores: map[string]float64{"proxy": 90, "ai_service": 90}},
 		{Name: "SG_01", Alive: true, CountryCF: "SG", AIReady: true, StreamReady: true, P50MS: 150, GroupScores: map[string]float64{"proxy": 85}},
 		{Name: "HK_01", Alive: true, CountryCF: "HK", AIReady: false, StreamReady: true, P50MS: 80, GroupScores: map[string]float64{"proxy": 95}},
 	}

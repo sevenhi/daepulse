@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"sort"
 	"strings"
@@ -236,7 +237,14 @@ func (s *Server) handleQualityScores(w http.ResponseWriter, r *http.Request) {
 	aliveOnly := r.URL.Query().Get("alive_only") == "1" || r.URL.Query().Get("alive_only") == "true"
 	liveOnly := r.URL.Query().Get("live_only") == "1" || r.URL.Query().Get("live_only") == "true"
 
-	all := s.quality.EnrichedScores(s.quality.Store().Scores())
+	all := s.quality.Store().Scores()
+	if s.studio != nil {
+		s.studio.LabelScores(r.Context(), all)
+	}
+	windows := map[string]int{}
+	if s.telemetry != nil {
+		windows = s.telemetry.HouseholdWindows()
+	}
 	out := make([]quality.NodeScore, 0, len(all))
 	for _, n := range all {
 		if aliveOnly && !n.Alive {
@@ -274,7 +282,7 @@ func (s *Server) handleQualityScores(w http.ResponseWriter, r *http.Request) {
 		}
 		return out[i].P50MS < out[j].P50MS
 	})
-	writeJSON(w, http.StatusOK, map[string]any{"total": len(out), "nodes": out})
+	writeJSON(w, http.StatusOK, map[string]any{"total": len(out), "nodes": out, "household_windows": windows})
 }
 
 func (s *Server) handleQualityRuns(w http.ResponseWriter, r *http.Request) {
@@ -320,4 +328,17 @@ func (s *Server) handleQualityCancelRun(w http.ResponseWriter, r *http.Request) 
 	}
 	s.store.RecordAudit("quality.run.cancel", id, "ok", r.RemoteAddr, map[string]any{})
 	writeJSON(w, http.StatusOK, map[string]any{"detail": "已请求取消任务"})
+}
+
+// RequestManualEvaluation is for local operators only. It never changes policy.
+func (s *Server) RequestManualEvaluation() error {
+	if s.quality == nil || s.quality.Store().Policy().PublishMode != "manual" {
+		return fmt.Errorf("manual management required")
+	}
+	run, err := s.quality.TriggerRun("manual")
+	if err != nil {
+		return err
+	}
+	s.store.RecordAudit("quality.run.start", run.ID, "started", "local", map[string]any{"trigger": "manual", "source": "signal"})
+	return nil
 }

@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 )
@@ -241,12 +242,16 @@ func (s *Service) Routing(ctx context.Context, op string, c RouteChange) (RouteR
 	var summary string
 	switch op {
 	case "preview", "publish":
-		next, result.Diff, err = patchRoutes(original, c)
+		if slices.Contains(c.Sections, "customGroups") || slices.Contains(c.Sections, "customRules") {
+			next, result.Diff, err = s.customPatch(ctx, original, c.Sections)
+		} else {
+			next, result.Diff, err = patchRoutes(original, c)
+		}
 		if err != nil {
 			return result, err
 		}
 		summary = strings.Join(c.Sections, ", ")
-		result.Revision = sha256Short([]byte(base + sha256Short([]byte(next))))
+		result.Revision = sha256Short([]byte(base + summary + sha256Short([]byte(next))))
 		if op == "publish" && c.Revision != result.Revision {
 			return result, errors.New("配置或草稿已变化，请重新预览")
 		}

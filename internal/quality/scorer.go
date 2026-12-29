@@ -1,9 +1,11 @@
 package quality
 
 import (
+	"fmt"
 	"math"
-	"sort"
+	"slices"
 	"strings"
+	"time"
 )
 
 const ewmaAlpha = 0.55
@@ -39,6 +41,7 @@ func ApplyObservation(prev *NodeScore, obs NodeObservation, policy Policy) NodeS
 		GroupScores:   map[string]float64{},
 	}
 	hasPrev := prev != nil && prev.LastCheckedAt != ""
+	ns.Business = mergeBusiness(prev, obs)
 	if hasPrev {
 		ns.InLiveGroups = append([]string(nil), prev.InLiveGroups...)
 		ns.SpeedMbps = prev.SpeedMbps
@@ -53,18 +56,33 @@ func ApplyObservation(prev *NodeScore, obs NodeObservation, policy Policy) NodeS
 		ns.ASN = obs.ASN
 		ns.ExitHash = obs.ExitHash
 		ns.AIReady = obs.AIReady
+		ns.Checks = obs.Checks
+		ns.Details = obs.Details
 		ns.StreamReady = obs.StreamReady
 		ns.ErrorKind = ""
 	} else {
 		ns.ErrorKind = obs.ErrorKind
 		if hasPrev {
-			ns.ConsecFails = prev.ConsecFails + 1
 			ns.CountryCF = prev.CountryCF
 			ns.CountryIPInfo = prev.CountryIPInfo
 			ns.ASN = prev.ASN
 			ns.ExitHash = prev.ExitHash
-		} else {
+		}
+		if reliableFailure(obs.ErrorKind) {
 			ns.ConsecFails = 1
+			ns.FailureWindow = obs.CheckedAt
+			if hasPrev && prev.ConsecFails > 0 {
+				then, e1 := time.Parse(time.RFC3339, prev.FailureWindow)
+				now, e2 := time.Parse(time.RFC3339, obs.CheckedAt)
+				if e1 == nil && e2 == nil && now.After(then) && now.Sub(then) <= 72*time.Hour {
+					ns.ConsecFails = prev.ConsecFails
+					if now.Sub(then) >= 30*time.Minute {
+						ns.ConsecFails++
+					} else {
+						ns.FailureWindow = prev.FailureWindow
+					}
+				}
+			}
 		}
 	}
 	ns.Alive = obs.Alive
@@ -113,10 +131,29 @@ func ApplyObservation(prev *NodeScore, obs NodeObservation, policy Policy) NodeS
 
 	aiBlocked := isExcludedCountry(ns.CountryCF, excluded) || isExcludedCountry(ns.CountryIPInfo, excluded)
 	aiScore := 0.0
-	if obs.Alive && ns.AIReady && !aiBlocked {
+	if obs.Alive && ns.AIReady && !aiBlocked && ns.CountryCF != "" && ns.CountryCF == ns.CountryIPInfo && ns.ExitHash != "" {
+		ns.AIStreak, ns.AIWindow = 1, obs.CheckedAt
+		if hasPrev && ns.ExitHash != "" && prev.ExitHash == ns.ExitHash && prev.AIStreak > 0 && prev.CountryCF == ns.CountryCF {
+			prior, e1 := time.Parse(time.RFC3339, prev.AIWindow)
+			now, e2 := time.Parse(time.RFC3339, obs.CheckedAt)
+			if e1 == nil && e2 == nil && now.After(prior) && now.Sub(prior) <= 8*24*time.Hour {
+				ns.AIStreak = prev.AIStreak
+				if now.Sub(prior) >= 30*time.Minute {
+					ns.AIStreak++
+				} else {
+					ns.AIWindow = prev.AIWindow
+				}
+			}
+		}
 		aiScore = 0.55*up + 0.45*lat
 		if ns.CountryCF != "" && ns.CountryIPInfo != "" && ns.CountryCF == ns.CountryIPInfo {
 			aiScore = math.Min(100, aiScore+5)
+		}
+	}
+	if ns.Alive && !ns.AIReady && len(ns.Checks) > 0 {
+		ns.AIFailures = 1
+		if hasPrev && prev.ExitHash == ns.ExitHash && ns.ExitHash != "" {
+			ns.AIFailures += prev.AIFailures
 		}
 	}
 	ns.GroupScores["ai_service"] = round1(aiScore)
@@ -142,7 +179,7 @@ func ApplyObservation(prev *NodeScore, obs NodeObservation, policy Policy) NodeS
 			}
 			tags = append(tags, "地区受限("+cc+")")
 		} else if ns.AIReady {
-			tags = append(tags, "AI 推荐")
+			tags = append(tags, "AI 初筛通过")
 		}
 		if ns.StreamReady {
 			tags = append(tags, "流媒体可用")
@@ -152,143 +189,101 @@ func ApplyObservation(prev *NodeScore, obs NodeObservation, policy Policy) NodeS
 		}
 	}
 	ns.Tags = tags
+	// Recalculate readiness at review time. Persist the comparable score only.
+	for group, history := range ns.Business {
+		if len(history) == 0 {
+			continue
+		}
+		a := ns.Assess(group, time.Unix(history[len(history)-1].At, 0))
+		if a.Ready {
+			ns.GroupScores[group] = round1(.7*ns.GroupScores[group] + .3*latencyScore(a.P95))
+		}
+	}
 	return ns
 }
 
-// ComputeRecommendations compares current live group members against scored candidates using hysteresis.
+// ComputeRecommendations compares one pair per group, never a wholesale pool rebuild.
 func ComputeRecommendations(scores []NodeScore, liveGroups map[string][]string, policy Policy) []GroupRecommendation {
-	if len(scores) == 0 || len(liveGroups) == 0 {
-		return nil
-	}
-	byName := make(map[string]NodeScore, len(scores))
+	byName := map[string]NodeScore{}
 	for _, s := range scores {
 		byName[s.Name] = s
 	}
-	pinnedAI := map[string]bool{}
-	for _, n := range policy.PinnedAINodes {
-		pinnedAI[n] = true
-	}
-
-	groupSpecs := []struct {
-		name      string
-		size      int
-		asnSpread bool
-	}{
-		{"ai_service", 5, true},
-		{"proxy", 8, false},
-		{"streaming", 8, false},
-		{"download", 2, false},
-	}
-
-	var recs []GroupRecommendation
-	for _, spec := range groupSpecs {
-		cur := liveGroups[spec.name]
-		if len(cur) == 0 {
-			continue
-		}
-		cands := make([]NodeScore, 0, len(scores))
-		for _, s := range scores {
-			if s.Alive && s.GroupScores[spec.name] > 0 {
-				cands = append(cands, s)
+	var out []GroupRecommendation
+	for _, group := range []string{"ai_service", "proxy", "streaming", "download"} {
+		cur := liveGroups[group]
+		usedASN := map[string]int{}
+		usedExit := map[string]bool{}
+		var worst NodeScore
+		failed := false
+		complete := true
+		for _, name := range cur {
+			s, ok := byName[name]
+			if s.ExitHash != "" {
+				usedExit[s.ExitHash] = true
 			}
-		}
-		sort.Slice(cands, func(i, j int) bool {
-			return cands[i].GroupScores[spec.name] > cands[j].GroupScores[spec.name]
-		})
-
-		proposed := make([]string, 0, spec.size)
-		used := map[string]bool{}
-		usedASN := map[string]bool{}
-
-		if spec.name == "ai_service" {
-			for _, name := range cur {
-				if pinnedAI[name] && !used[name] {
-					proposed = append(proposed, name)
-					used[name] = true
-				}
+			if s.ASN != "" {
+				usedASN[s.ASN]++
 			}
-		}
-		for _, c := range cands {
-			if len(proposed) >= spec.size {
+			if group == "ai_service" && slices.Contains(policy.PinnedAINodes, name) {
+				continue
+			}
+			if !ok {
+				complete = false
 				break
 			}
-			if used[c.Name] {
+			failures := s.ConsecFails
+			if s.Alive {
+				failures = s.Evidence[group].Failures
+			}
+			failing := failures >= max(2, policy.ReplaceAfterFails)
+			if !failing && (!s.Alive || !s.Evidence[group].Ready || s.GroupScores[group] <= 0) {
 				continue
 			}
-			if spec.asnSpread && c.ASN != "" && usedASN[c.ASN] {
-				continue
-			}
-			proposed = append(proposed, c.Name)
-			used[c.Name] = true
-			if c.ASN != "" {
-				usedASN[c.ASN] = true
+			if worst.Name == "" || failing && !failed || failing == failed && s.GroupScores[group] < worst.GroupScores[group] {
+				worst = s
+				worst.ConsecFails = failures
+				failed = failing
 			}
 		}
-		if len(proposed) < spec.size {
-			for _, c := range cands {
-				if len(proposed) >= spec.size {
-					break
-				}
-				if !used[c.Name] {
-					proposed = append(proposed, c.Name)
-					used[c.Name] = true
-				}
-			}
-		}
-
-		// Hysteresis check: only suggest change when delta or consecutive failure warrants it
-		curSet := map[string]bool{}
-		worstCur := 100.0
-		failingCur := false
-		for _, name := range cur {
-			curSet[name] = true
-			if spec.name == "ai_service" && pinnedAI[name] {
-				continue
-			}
-			if s, ok := byName[name]; ok {
-				if s.ConsecFails >= policy.ReplaceAfterFails || !s.Alive {
-					failingCur = true
-				}
-				if s.GroupScores[spec.name] < worstCur {
-					worstCur = s.GroupScores[spec.name]
-				}
-			}
-		}
-		propSet := map[string]bool{}
-		var added, removed []string
-		bestNew := 0.0
-		for _, name := range proposed {
-			propSet[name] = true
-			if !curSet[name] {
-				added = append(added, name)
-				if s, ok := byName[name]; ok && s.GroupScores[spec.name] > bestNew {
-					bestNew = s.GroupScores[spec.name]
-				}
-			}
-		}
-		for _, name := range cur {
-			if !propSet[name] && !(spec.name == "ai_service" && pinnedAI[name]) {
-				removed = append(removed, name)
-			}
-		}
-		if len(added) == 0 && len(removed) == 0 {
+		if !complete || worst.Name == "" {
 			continue
 		}
-		if !failingCur && (bestNew-worstCur) < policy.MinScoreDelta {
+		usedASN[worst.ASN]--
+		var best NodeScore
+		for _, s := range scores {
+			if !s.Alive || !s.Evidence[group].Ready || usedExit[s.ExitHash] || s.GroupScores[group] <= 0 || slices.Contains(cur, s.Name) {
+				continue
+			}
+			if group == "streaming" && !s.StreamReady {
+				continue
+			}
+			if group == "ai_service" && (!s.AIReady || s.CountryCF == "" || s.CountryCF != s.CountryIPInfo || slices.Contains(policy.ExcludedAICountries, s.CountryCF) || s.ASN == "" || usedASN[s.ASN] > 0) {
+				continue
+			}
+			if group == "ai_service" && !s.BusinessReady {
+				continue
+			}
+			if !failed && s.Evidence[group].P95 > worst.Evidence[group].P95+500 {
+				continue
+			}
+			if s.GroupScores[group] < 70 {
+				continue
+			}
+			if best.Name == "" || s.GroupScores[group] > best.GroupScores[group] || s.GroupScores[group] == best.GroupScores[group] && s.Name < best.Name {
+				best = s
+			}
+		}
+		delta := best.GroupScores[group] - worst.GroupScores[group]
+		if best.Name == "" || !failed && (delta <= 0 || delta+1e-9 < policy.MinScoreDelta) {
 			continue
 		}
-		reason := "候选节点评分显著高于现有池"
-		if failingCur {
-			reason = "在用池存在连续失败节点，建议替换"
+		proposed := slices.Clone(cur)
+		proposed[slices.Index(cur, worst.Name)] = best.Name
+		reason := fmt.Sprintf("评分 %.1f → %.1f（%+.1f）", worst.GroupScores[group], best.GroupScores[group], delta)
+		if failed {
+			reason = fmt.Sprintf("原节点连续失败 %d 次", worst.ConsecFails)
 		}
-		recs = append(recs, GroupRecommendation{
-			Group:    spec.name,
-			Current:  cur,
-			Proposed: proposed,
-			Added:    added,
-			Removed:  removed,
-			Reason:   reason,
-		})
+		out = append(out, GroupRecommendation{Group: group, Current: cur, Proposed: proposed, Added: []string{best.Name}, Removed: []string{worst.Name}, Reason: reason})
 	}
-	return recs
+	return out
 }

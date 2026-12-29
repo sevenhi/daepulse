@@ -1,0 +1,248 @@
+package studio
+
+import (
+	"context"
+	"fmt"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/sevenhi/daepulse/internal/quality"
+	"github.com/sevenhi/daepulse/internal/subscriptions"
+)
+
+// LabelScores never carries old live tags over to a different subscription.
+func (s *Service) LabelScores(ctx context.Context, scores []quality.NodeScore) {
+	for i := range scores {
+		n := &scores[i]
+		n.InLiveGroups = nil
+		n.VerifiedAI = false
+		n.Evidence = nil
+		n.Alias = ""
+		n.ObservedAlias = ""
+		n.Identity = ""
+		n.Tags = slices.DeleteFunc(slices.Clone(n.Tags), func(tag string) bool {
+			return tag == "当前在线" || tag == "AI 推荐" || strings.HasPrefix(tag, "dae在线")
+		})
+	}
+	if s.quality == nil || s.subs == nil || s.cfg.DeployMode != "local" || len(scores) == 0 {
+		return
+	}
+	s.mu.RLock()
+	d := s.deployer
+	s.mu.RUnlock()
+	live, _, err := d.ReadLiveConfig(ctx)
+	if err != nil {
+		return
+	}
+	nodes, err := s.subs.CachedNodes()
+	if err != nil {
+		return
+	}
+	now := time.Now()
+	observed := map[string]string{}
+	for _, v := range mappedScores(s.quality.Store(), live, nodes, now, 24*time.Hour, false) {
+		observed[v.Binding] = v.Name
+	}
+	verified := verifiedScores(s.quality.Store(), live, nodes, now)
+	current, _, _ := quality.MatchLiveGroups(verified, s.quality.LiveGroupMembers())
+	byKey := map[string]quality.NodeScore{}
+	for _, v := range verified {
+		byKey[v.Binding] = v
+	}
+	for i := range scores {
+		n := &scores[i]
+		n.ObservedAlias = observed[n.Binding]
+		if bound, ok := byKey[n.Binding]; ok && bound.RunID == n.RunID {
+			n.Alias = bound.Name
+			n.Identity = bound.Identity
+			n.Evidence = bound.Evidence
+			n.InLiveGroups = current[n.Alias]
+			n.VerifiedAI = bound.BusinessReady && bound.AIReady
+			if len(n.InLiveGroups) > 0 {
+				n.Tags = append(n.Tags, "在用成员")
+			}
+		}
+	}
+}
+
+func uriKey(uri string) string {
+	v, _, _ := strings.Cut(strings.TrimSpace(uri), "#")
+	if !strings.Contains(v, "://") {
+		return ""
+	}
+	return sha256Short([]byte(v))
+}
+
+// Exact and TCP-equivalent identities must both be unique in the full pool.
+func verifiedScores(store *quality.Store, live string, nodes []subscriptions.ParsedNode, now time.Time) []quality.NodeScore {
+	return mappedScores(store, live, nodes, now, 24*time.Hour, true)
+}
+func mappedScores(store *quality.Store, live string, nodes []subscriptions.ParsedNode, now time.Time, maxAge time.Duration, verify bool) []quality.NodeScore {
+	key := displayURIKey
+	start, end, ok := findBlockBounds(live, "node")
+	if !ok {
+		return nil
+	}
+	aliases := map[string][]string{}
+	liveURIs := map[string]string{}
+	counts := map[string]int{}
+	for _, line := range strings.Split(live[start+1:end], "\n") {
+		m := nodeURILine.FindStringSubmatch(line)
+		if m == nil {
+			continue
+		}
+		name := strings.TrimSpace(strings.SplitN(line, ":", 2)[0])
+		_, rest, _ := strings.Cut(line, m[2])
+		uri, _, found := strings.Cut(rest, m[2])
+		if !found {
+			continue
+		}
+		liveURIs[name] = uri
+		k := key(uri)
+		aliases[k] = append(aliases[k], name)
+		counts[name]++
+	}
+	sources := map[string]int{}
+	for _, n := range nodes {
+		sources[key(n.OriginalURI)]++
+	}
+	runs := store.RunIndex()
+	if len(runs) == 0 || runs[0].Status != "succeeded" {
+		return nil
+	}
+	scores := store.ScoresMap()
+	var result []quality.NodeScore
+	for _, n := range nodes {
+		k := key(n.OriginalURI)
+		a := aliases[k]
+		if k == "" || len(a) != 1 || counts[a[0]] != 1 || sources[k] != 1 {
+			continue
+		}
+		score, ok := scores[n.Name]
+		if !ok || score.Binding == "" || score.RunID != runs[0].ID || score.Binding != store.Binding(quality.FeedNode{SourceID: n.SourceID, URI: n.OriginalURI, Proto: n.Proto, Server: n.Server, Port: n.Port, Raw: n.ClashMap}) {
+			continue
+		}
+		at, err := time.Parse(time.RFC3339, score.LastCheckedAt)
+		if err != nil || at.After(now) || now.Sub(at) > maxAge {
+			continue
+		}
+		score.Identity = "exact"
+		if uriKey(liveURIs[a[0]]) != uriKey(n.OriginalURI) {
+			if verify && !sameTestedTCP(liveURIs[a[0]], n) {
+				continue
+			}
+			score.Identity = "tcp"
+		}
+		score.Name = a[0]
+		score.RefreshEvidence(now)
+		score.BusinessReady = score.BusinessReady && score.AIRepeat == "passed"
+		result = append(result, score)
+	}
+	return result
+}
+
+func (s *Service) managedCandidate(live string, scores []quality.NodeScore, output ...*AIReview) (string, []GroupDiff, []quality.GroupRecommendation) {
+	if s.quality == nil {
+		return live, nil, nil
+	}
+	pol := s.quality.Store().Policy()
+	byAlias := map[string]quality.NodeScore{}
+	for _, score := range scores {
+		byAlias[score.Name] = score
+	}
+	groups := map[string][]string{}
+	var diffs []GroupDiff
+	runtime := s.quality.LiveGroupMembers()
+	review := reviewAI(scores, runtime["ai_service"], pol, s.household)
+	if len(output) > 0 {
+		*output[0] = review
+	}
+	for name, members := range runtime {
+		if groupMinCount[name] == 0 {
+			continue
+		}
+		var unknown []string
+		for _, m := range members {
+			groups[name] = append(groups[name], m.Name)
+			if _, ok := byAlias[m.Name]; !ok && !(name == "ai_service" && slices.Contains(pol.PinnedAINodes, m.Name)) {
+				unknown = append(unknown, m.Name)
+			}
+		}
+		if len(unknown) > 0 {
+			delete(groups, name)
+			diffs = append(diffs, GroupDiff{Group: name, Skipped: unknown, Reason: "缺少当前批次的唯一身份或 24 小时内的评分，保留原组"})
+		}
+	}
+	if len(groups) == 0 && len(diffs) == 0 {
+		return live, []GroupDiff{{Group: "分组状态", Reason: "无法核对运行时成员，保留原配置"}}, nil
+	}
+	for name, members := range groups {
+		ready := false
+		for _, n := range scores {
+			if !slices.Contains(members, n.Name) && n.Evidence[name].Ready {
+				ready = true
+				break
+			}
+		}
+		if !ready {
+			diffs = append(diffs, GroupDiff{Group: name, Reason: "保留原组 · 暂无通过连续业务验证和晚高峰检查的候选"})
+			delete(groups, name)
+		}
+	}
+	recs := quality.ComputeRecommendations(scores, groups, pol)
+	var accepted []quality.GroupRecommendation
+	next := live
+	for _, r := range recs {
+		if pol.PublishMode == "auto_safe" && len(accepted) > 0 {
+			diffs = append(diffs, GroupDiff{Group: r.Group, Reason: "自动更新每次只替换一个节点，本组等待下轮重新评测"})
+			continue
+		}
+		if r.Group == "ai_service" && slices.ContainsFunc(review.Members, func(m ReviewRow) bool {
+			n := byAlias[m.Name]
+			return m.Moving > 0 && slices.Contains(r.Removed, m.Name) && max(n.ConsecFails, n.Evidence[r.Group].Failures) < max(2, pol.ReplaceAfterFails)
+		}) {
+			diffs = append(diffs, GroupDiff{Group: r.Group, Reason: "近 24 小时有家庭 AI 传输，暂缓替换"})
+			continue
+		}
+		n := byAlias[r.Added[0]]
+		detail := fmt.Sprintf("%s · %s · %s", r.Reason, n.CountryCF, n.LastCheckedAt)
+		e := n.Evidence[r.Group]
+		detail += fmt.Sprintf(" · 业务连续通过 %d 个窗口，含晚高峰 · 首响应 P95 %d ms", e.Windows, e.P95)
+		if !e.Ready || r.Group == "ai_service" && !n.BusinessReady {
+			diffs = append(diffs, GroupDiff{Group: r.Group, Skipped: r.Added, Reason: fmt.Sprintf("保留原组 · AI 初筛 %d/3，缺少有效业务验证 · %s", n.AIStreak, detail)})
+			continue
+		}
+		if r.Group == "ai_service" {
+			detail += fmt.Sprintf(" · %d 个初筛窗口 · 5 项业务验证通过", n.AIStreak)
+		}
+		patched, ds, err := PatchManagedGroups(next, []quality.GroupRecommendation{r}, pol.PinnedAINodes)
+		if err != nil || len(ds) != 1 || len(ds[0].Skipped) > 0 || !slices.Equal(ds[0].Added, r.Added) || !slices.Equal(ds[0].Removed, r.Removed) || !sameMembers(r.Current, ds[0]) {
+			diffs = append(diffs, GroupDiff{Group: r.Group, Skipped: r.Added, Reason: "运行成员与配置不一致，保留原组"})
+			continue
+		}
+		ds[0].Reason = detail
+		accepted = append(accepted, r)
+		next = patched
+		diffs = append(diffs, ds[0])
+	}
+	slices.SortFunc(diffs, func(a, b GroupDiff) int {
+		if (len(a.Skipped) > 0) != (len(b.Skipped) > 0) {
+			if len(a.Skipped) > 0 {
+				return -1
+			}
+			return 1
+		}
+		return strings.Compare(a.Group, b.Group)
+	})
+	return next, diffs, accepted
+}
+
+func sameMembers(current []string, d GroupDiff) bool {
+	names := append(slices.Clone(d.Kept), d.Pinned...)
+	names = append(names, d.Removed...)
+	a := slices.Clone(current)
+	slices.Sort(a)
+	slices.Sort(names)
+	return slices.Equal(a, names)
+}

@@ -8,7 +8,7 @@ import {
   ChevronUp,
   Clock,
   Cpu,
-  Pin,
+
   Play,
   RefreshCw,
   RotateCcw,
@@ -21,20 +21,19 @@ import {
 } from 'lucide-react';
 import { apiFetch, formatTime } from '../api/client';
 import { StatusBadge } from '../components/StatusBadge';
-import { CoreAndRulesTab } from '../components/studio/CoreAndRulesTab';
+
 import { NodeScoresTab } from '../components/studio/NodeScoresTab';
-import { RulesAndGroupsTab } from '../components/studio/RulesAndGroupsTab';
+
 import type {
   NodeScore,
   QualityCoreStatus,
-  QualityPolicy,
   QualityStatus,
   StudioCandidateReport,
   StudioPublishResult,
   StudioStepResult,
 } from '../types/api';
 
-type StudioTab = 'diff' | 'rules_groups' | 'scores' | 'core';
+type StudioTab = 'diff' | 'scores';
 
 const WEEKDAYS = [
   { val: 1, label: '一' },
@@ -67,17 +66,17 @@ const STEP_LABELS: Record<string, string> = {
 export function StudioPage({
   onRouting,
   adminUnlocked,
-  onNavigateSubscriptions,
+  onCore,
 }: {
   onRouting?: () => void;
   adminUnlocked: boolean;
-  onNavigateSubscriptions?: () => void;
+  onCore: () => void;
 }) {
   const [tab, setTab] = useState<StudioTab>('diff');
   const [report, setReport] = useState<StudioCandidateReport | null>(null);
   const [qStatus, setQStatus] = useState<QualityStatus | null>(null);
   const [core, setCore] = useState<QualityCoreStatus | null>(null);
-  const [policy, setPolicy] = useState<QualityPolicy | null>(null);
+  const [household, setHousehold] = useState<Record<string, number>>({});
   const [scores, setScores] = useState<NodeScore[]>([]);
 
   // Leaderboard filter state
@@ -115,16 +114,6 @@ export function StudioPage({
     }
   }, []);
 
-  const loadPolicy = useCallback(async () => {
-    if (!adminUnlocked) return;
-    try {
-      const p = await apiFetch<QualityPolicy>('/api/quality/policy');
-      setPolicy(p);
-    } catch {
-      // ignore if locked
-    }
-  }, [adminUnlocked]);
-
   const loadQualityAndScores = useCallback(async () => {
     try {
       const [st, cs] = await Promise.all([
@@ -134,12 +123,14 @@ export function StudioPage({
       setQStatus(st);
       setCore(cs);
       if (st.enabled) {
-        const sc = await apiFetch<{ total: number; nodes: NodeScore[] }>(
+        const sc = await apiFetch<{ total: number; nodes: NodeScore[]; household_windows?: Record<string, number> }>(
           `/api/quality/scores?group=${encodeURIComponent(groupTab)}&q=${encodeURIComponent(query)}&alive_only=${aliveOnly ? '1' : '0'}&live_only=${liveOnly ? '1' : '0'}`,
         );
         setScores(sc.nodes || []);
+        setHousehold(sc.household_windows || {});
       } else {
         setScores([]);
+        setHousehold({});
       }
     } catch {
       // ignore transient error
@@ -154,10 +145,6 @@ export function StudioPage({
   useEffect(() => {
     loadAll();
   }, [loadAll]);
-
-  useEffect(() => {
-    loadPolicy();
-  }, [loadPolicy]);
 
   // Poll rapidly while evaluating or installing core
   useEffect(() => {
@@ -200,7 +187,7 @@ export function StudioPage({
         body: JSON.stringify({ publish_mode: mode }),
       });
       notify('good', mode === 'auto_safe' ? '已切换为「自动托管」模式' : '已切换为「手动管理」模式');
-      await Promise.all([loadCandidate(), loadQualityAndScores(), loadPolicy()]);
+      await Promise.all([loadCandidate(), loadQualityAndScores()]);
     } catch (err) {
       notify('bad', err instanceof Error ? err.message : '切换模式失败');
     } finally {
@@ -299,7 +286,7 @@ export function StudioPage({
     if (!window.confirm(label)) return;
     setBusy(true);
     try {
-      const res = await apiFetch<StudioPublishResult>('/api/studio/publish', { method: 'POST' });
+      const res = await apiFetch<StudioPublishResult>('/api/studio/publish', { method: 'POST',body:JSON.stringify({revision:report?.revision}) });
       notify('good', res.message || '更新成功');
       await loadCandidate();
     } catch (err) {
@@ -381,7 +368,7 @@ export function StudioPage({
 
       {onRouting && <button className="card flex w-full items-center gap-3 p-4 text-left text-sm" onClick={onRouting}>
         <Route size={20} className="text-[var(--accent)] shrink-0" />
-        <span className="flex-1"><strong>规则变更</strong><span className="block muted-text text-xs mt-1">审查规则中心草稿、发布差异或回滚上次规则变更</span></span>
+        <span className="flex-1"><strong>规则变更</strong><span className="block muted-text text-xs mt-1">前往规则中心查看发布记录和回滚点</span></span>
         <ChevronDown className="-rotate-90" size={18} />
       </button>}
       {/* Header */}
@@ -397,7 +384,7 @@ export function StudioPage({
             )}
             <button
               type="button"
-              onClick={() => setTab('core')}
+              onClick={onCore}
               title="点击切换或管理评测内核与规则库"
               className="cursor-pointer hover:opacity-85 transition"
             >
@@ -407,7 +394,7 @@ export function StudioPage({
             </button>
           </h1>
           <p className="text-xs muted-text mt-1">
-            查看节点质量和配置差异。发布与回滚需管理员权限。
+            节点更新不会发布规则中心的草稿。
             {report?.generated_at ? ` · 差异生成于 ${formatTime(report.generated_at, true)}` : ''}
           </p>
         </div>
@@ -434,7 +421,7 @@ export function StudioPage({
           ) : (
             <button
               type="button"
-              onClick={() => setTab('core')}
+              onClick={onCore}
               className="inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-medium pill-surface hover:border-[var(--accent)] cursor-pointer"
             >
               <Cpu className="h-3.5 w-3.5" />
@@ -489,7 +476,7 @@ export function StudioPage({
               {currentMode === 'manual' && <StatusBadge tone="good">当前</StatusBadge>}
             </div>
             <div className="text-xs muted-text mt-1">
-              绝不自动修改路由器配置；评测完成后由你审核评分榜与分组差异，自行决定是否更新或回滚。
+              按计划评测，所有节点变更由你审核后发布。
             </div>
           </button>
           <button
@@ -507,7 +494,7 @@ export function StudioPage({
               {currentMode === 'auto_safe' && <StatusBadge tone="good">当前</StatusBadge>}
             </div>
             <div className="text-xs muted-text mt-1">
-              按计划自动评测，由内置评分防抖规则与校验规则自动决策并更新（自动备份，异常自动回滚并暂停）。
+              按计划评测并更新通过核验的节点。各组都需连续通过三个业务窗口，含晚高峰。AI 还需完成五项服务验证。
             </div>
           </button>
         </div>
@@ -519,23 +506,23 @@ export function StudioPage({
             {qStatus?.next_run_at && <span>· 下次：{formatTime(qStatus.next_run_at, true)}</span>}
           </div>
           <div>
-            已评 <strong>{qStatus?.total_scored ?? 0}</strong> · 存活{' '}
-            <strong className="text-emerald-600 dark:text-emerald-400">{qStatus?.alive_count ?? 0}</strong> · AI 可用{' '}
+            上轮已评 <strong>{qStatus?.total_scored ?? 0}</strong> · 存活{' '}
+            <strong className="text-emerald-600 dark:text-emerald-400">{qStatus?.alive_count ?? 0}</strong> · AI 初筛通过{' '}
             <strong className="text-teal-600 dark:text-teal-400">{qStatus?.ai_ready_count ?? 0}</strong>
           </div>
         </div>
       </div>
 
       {/* Onboarding banner when core not ready */}
-      {adminUnlocked && qStatus && !coreReady && tab !== 'core' && (
+      {adminUnlocked && qStatus && !coreReady && (
         <div className="rounded-xl border border-teal-500/35 bg-teal-500/8 px-4 py-3 text-xs flex flex-wrap items-center justify-between gap-2">
           <span className="flex items-center gap-2">
             <Sparkles className="h-4 w-4 text-[var(--accent)] shrink-0" />
-            <span>尚未启用评测内核（推荐 sing-box v1.14.11），启用后即可自动筛选低延迟、不封地区的优质节点。</span>
+            <span>尚未启用评测内核（推荐 sing-box v1.14.11），启用后即可采集节点可达性和出口地区。</span>
           </span>
           <button
             type="button"
-            onClick={() => setTab('core')}
+            onClick={onCore}
             className="rounded-lg bg-teal-700 hover:bg-teal-800 text-white px-3 py-1 font-medium cursor-pointer"
           >
             前往启用
@@ -589,6 +576,8 @@ export function StudioPage({
             <ShieldCheck className="h-4 w-4 shrink-0" />
             <span>{report.deploy_block_msg}</span>
           </div>
+        ) : report.group_diffs?.some(d=>!d.added?.length) ? (
+          <p className="card p-4 text-sm">部分分组证据不足，已保留原成员。可发布的变更仅包含下方标为「待审核」的分组。</p>
         ) : report.config_mode === 'existing_layered' && !report.has_changes ? (
           <div className="rounded-xl border border-emerald-500/35 bg-emerald-500/8 px-4 py-3 text-xs text-emerald-800 dark:text-emerald-200 flex items-center gap-2">
             <CheckCircle2 className="h-4 w-4 shrink-0" />
@@ -599,16 +588,16 @@ export function StudioPage({
             <CheckCircle2 className="h-4 w-4 shrink-0" />
             <span>
               校验通过（{report.lint_passed}/{report.lint_total}）·{' '}
-              {changedGroupCount > 0 ? `发现 ${changedGroupCount} 个分组可优化，` : ''}
+              {changedGroupCount > 0 ? `${changedGroupCount} 个分组待审核，` : ''}
               {report.custom_rules_changed ? '自定义规则待生效，' : ''}
-              可安全更新（更新前自动备份，异常自动回滚）
+              发布前请核对具体出口
             </span>
           </div>
         )
       )}
 
-      {/* 4 In-Page Tabs (Apple-style Segmented Control) */}
-      <div className="segmented-track" role="tablist" aria-label="配置管理模块">
+      {/* 2 In-Page Tabs (Apple-style Segmented Control) */}
+      <div className="segmented-track flex-wrap" role="tablist" aria-label="配置管理模块">
         <button
           type="button"
           role="tab"
@@ -627,21 +616,6 @@ export function StudioPage({
         <button
           type="button"
           role="tab"
-          aria-selected={tab === 'rules_groups'}
-          onClick={() => setTab('rules_groups')}
-          className={`segmented-item cursor-pointer ${tab === 'rules_groups' ? 'segmented-item-active' : ''}`}
-        >
-          <Route className="h-3.5 w-3.5" />
-          <span>高级分组与规则</span>
-          {((report?.custom_rule_count ?? 0) + (report?.custom_group_count ?? 0)) > 0 && (
-            <StatusBadge tone="neutral">
-              {(report?.custom_rule_count ?? 0) + (report?.custom_group_count ?? 0)}
-            </StatusBadge>
-          )}
-        </button>
-        <button
-          type="button"
-          role="tab"
           aria-selected={tab === 'scores'}
           onClick={() => setTab('scores')}
           className={`segmented-item cursor-pointer ${tab === 'scores' ? 'segmented-item-active' : ''}`}
@@ -651,16 +625,6 @@ export function StudioPage({
           <StatusBadge tone="neutral">
             {qStatus?.alive_count ?? 0}/{qStatus?.total_scored ?? 0}
           </StatusBadge>
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={tab === 'core'}
-          onClick={() => setTab('core')}
-          className={`segmented-item cursor-pointer ${tab === 'core' ? 'segmented-item-active' : ''}`}
-        >
-          <Cpu className="h-3.5 w-3.5" />
-          <span>内核与规则库</span>
         </button>
       </div>
 
@@ -673,9 +637,9 @@ export function StudioPage({
             {/* Primary Card: Group Diff */}
             <div className="card p-5 space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="text-sm font-semibold flex items-center gap-2">
+                <div className="text-sm font-semibold flex flex-wrap items-center gap-2">
                   <Sparkles className="h-4 w-4 text-[var(--accent)]" />
-                  <span>分组优化差异（Diff）</span>
+                  <span>节点变更审核</span>
                   <span className="text-xs font-normal muted-text">· 订阅池 {report?.node_count ?? 0} 个节点</span>
                 </div>
                 <div className="flex items-center gap-2">
@@ -697,44 +661,34 @@ export function StudioPage({
                   </button>
                 </div>
               </div>
+              {report?.ai_review && <AIReviewPanel review={report.ai_review} />}
               {(report?.group_diffs?.length || 0) > 0 ? (
-                <div className="grid md:grid-cols-2 gap-3">
+                <div className="grid gap-3">
                   {report!.group_diffs!.map((d) => (
                     <div
                       key={d.group}
                       className="rounded-xl border border-[var(--border)] bg-[var(--surface-muted)] p-3.5 space-y-1.5 text-xs"
                     >
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="font-semibold text-sm">{d.group}</span>
-                        <StatusBadge tone={(d.added?.length || 0) + (d.removed?.length || 0) > 0 ? 'warn' : 'good'}>
-                          {d.reason || ((d.added?.length || 0) + (d.removed?.length || 0) > 0 ? '有变更' : '无需变更')}
-                        </StatusBadge>
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <strong className="text-sm">{d.group}</strong>
+                        <StatusBadge tone={d.added?.length?'accent':'warn'}>{d.added?.length?'待审核':'保留原组'}</StatusBadge>
                       </div>
-                      {(d.pinned?.length || 0) > 0 && (
-                        <div className="flex items-center gap-1 text-[var(--accent)]">
-                          <Pin className="h-3 w-3" />
-                          <span>已保护置顶：{d.pinned!.join('、')}</span>
-                        </div>
-                      )}
-                      {(d.kept?.length || 0) > 0 && <div className="muted-text">保留：{d.kept!.join('、')}</div>}
-                      {(d.added?.length || 0) > 0 && (
-                        <div className="text-emerald-700 dark:text-emerald-300">+ 将加入：{d.added!.join('、')}</div>
-                      )}
-                      {(d.removed?.length || 0) > 0 && (
-                        <div className="text-rose-700 dark:text-rose-300">- 将移出：{d.removed!.join('、')}</div>
-                      )}
-                      {(d.skipped?.length || 0) > 0 && (
-                        <div className="text-amber-700 dark:text-amber-300">跳过（线上未定义）：{d.skipped!.join('、')}</div>
-                      )}
+                      <p className="break-words">{d.reason}</p>
+                      {d.added?.length?<p className="font-mono text-sm break-all">{d.removed?.join('、')} → {d.added.join('、')}</p>:null}
+                      {d.skipped?.length?<p className="break-all text-amber-800 dark:text-amber-300">未放行 · {d.skipped.join('、')}</p>:null}
+                      {(!!d.pinned?.length||!!d.kept?.length)&&<details><summary className="cursor-pointer py-2">未变更成员</summary>
+                        {!!d.pinned?.length&&<p>置顶保护 · {d.pinned.join('、')}</p>}
+                        {!!d.kept?.length&&<p>保留 · {d.kept.join('、')}</p>}
+                      </details>}
                     </div>
                   ))}
                 </div>
               ) : !report?.recommendations?.length ? (
                 <div className="text-xs muted-text py-2">
-                  当前线上分组未触发滞回替换阈值（或尚未完成首轮节点评测）。
+                  暂无符合替换条件的节点。
                 </div>
               ) : (
-                <div className="grid md:grid-cols-2 gap-3">
+                <div className="grid gap-3">
                   {report.recommendations.map((rec) => (
                     <div
                       key={rec.group}
@@ -905,17 +859,10 @@ export function StudioPage({
         )
       )}
 
-      {tab === 'rules_groups' && (
-        <RulesAndGroupsTab
-          adminUnlocked={adminUnlocked}
-          onRulesUpdated={loadCandidate}
-          onNotify={notify}
-        />
-      )}
-
       {tab === 'scores' && (
         <NodeScoresTab
           scores={scores}
+          household={household}
           groupTab={groupTab}
           onGroupTabChange={setGroupTab}
           query={query}
@@ -925,25 +872,50 @@ export function StudioPage({
           liveOnly={liveOnly}
           onLiveOnlyChange={setLiveOnly}
           coreReady={coreReady}
-          onGoToRules={() => setTab('core')}
+          onGoToRules={onCore}
           onStartRun={handleStartRun}
           running={Boolean(qStatus?.running)}
           adminUnlocked={adminUnlocked}
         />
       )}
 
-      {tab === 'core' && (
-        <CoreAndRulesTab
-          adminUnlocked={adminUnlocked}
-          status={qStatus}
-          core={core}
-          policy={policy}
-          onReloadAll={loadAll}
-          onReloadPolicy={loadPolicy}
-          onNotify={notify}
-          onNavigateSubscriptions={onNavigateSubscriptions}
-        />
-      )}
     </div>
+  );
+}
+
+
+function AIReviewPanel({ review }: { review: NonNullable<StudioCandidateReport['ai_review']> }) {
+  return (
+    <section className="mb-3 space-y-3 rounded-xl border border-[var(--border)] p-3.5 text-xs">
+      <div className="flex flex-wrap items-baseline justify-between gap-2">
+        <h3 className="text-sm font-semibold">AI 出口复测建议</h3>
+        <span className="muted-text">{review.historical ? '历史批次匹配' : '近 24 小时匹配'} {review.matched} / {review.total} 个订阅节点 · TCP 等效 {review.tcp}</span>
+      </div>
+      {review.historical && <p>评分已超过 24 小时，仅展示上次复测记录。请重新评测后再判断。</p>}
+      {review.candidates.length ? (
+        <div className="grid gap-2 sm:grid-cols-2">
+          {review.candidates.map(n => (
+            <div key={n.name} className="min-w-0 rounded-lg bg-[var(--surface-muted)] p-3 leading-5">
+              <strong className="break-all">{n.name}</strong> · {n.country} · {n.asn}
+              <div>{n.reason} · {n.score} 分 · 两轮较高 P95 {n.p95} ms</div>
+              <div className="muted-text">同出口两轮通过 4 项检查 · 连续 {n.streak} 个初筛窗口</div>
+            </div>
+          ))}
+        </div>
+      ) : (
+        <p>{!review.members.length ? '未能读取在用成员。' : !review.matched ? '请重新评测并核对订阅与线上配置。' : '暂无通过同出口复测且符合分散条件的备选。'}</p>
+      )}
+      <details>
+        <summary className="cursor-pointer font-medium">在用节点与家庭 AI 流量（{review.members.length}）</summary>
+        {review.members.map(m => (
+          <div className="mt-2 flex flex-wrap justify-between gap-1 border-t border-[var(--border)] pt-2" key={m.name}>
+            <span className="break-all"><strong>{m.name}</strong> · {m.reason}</span>
+            <span className="muted-text">连接快照 {m.seen ?? 0} 次 · 活跃传输 {m.moving ?? 0} 个窗口</span>
+          </div>
+        ))}
+        <p className="muted-text mt-2">近 24 小时按别名统计连接快照，按配置版本和节点 ID 统计双向传输，间隔至少 30 分钟。未采到流量不扣分。</p>
+      </details>
+      <p className="muted-text">匿名探测和家庭传输无法确认模型生成成功。复测名单不参与发布。</p>
+    </section>
   );
 }

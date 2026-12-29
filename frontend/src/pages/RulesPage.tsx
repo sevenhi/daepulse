@@ -1,3 +1,4 @@
+import { RulesAndGroupsTab } from '../components/studio/RulesAndGroupsTab';
 import { useEffect, useState } from 'react';
 import { ArrowRight, Download, RefreshCw, ShieldCheck, Network, Route, Save } from 'lucide-react';
 import { apiFetch, formatTime } from '../api/client';
@@ -18,7 +19,7 @@ import {
 } from './routing';
 
 const storage = 'daepulse.routing.v1';
-const tabs = ['生效规则', '服务分流', '广告拦截', '检查与导出'];
+const tabs = ['生效规则', '服务分流', '广告拦截', '检查与导出', '自定义'];
 const modes = { off: '不限制', foreign: '境外 UDP 443', selected: '指定服务' };
 const keys = ['traffic', 'request', 'response'] as const;
 type Log = { connected: boolean; records: DnsLogRecord[] };
@@ -30,11 +31,29 @@ type Geo = {
 export default function RulesPage({
   groups,
   onReview,
+  admin,
+  entry,
+  onCustomReview,
+  onHistory,
+  onReturn,
 }: {
   groups: GroupSummary[];
+  admin: boolean;
+  entry?: { group?: string; create?: boolean };
+  onCustomReview: () => void;
+  onHistory: () => void;
+  onReturn: () => void;
   onReview?: (draft: Draft, services: Catalog['services']) => void;
 }) {
-  const [tab, setTab] = useState(0);
+  const [tab, setTab] = useState(entry ? 4 : 0);
+  const [intent, setIntent] = useState<{ kind: 'rule' | 'group'; id: number } | undefined>(
+    entry?.create ? { kind: 'group', id: 1 } : entry?.group ? { kind: 'rule', id: 1 } : undefined,
+  );
+  const [feedback, setFeedback] = useState('');
+  function start(kind: 'rule' | 'group') {
+    setTab(4);
+    setIntent({ kind, id: Date.now() });
+  }
   const [scope, setScope] = useState<(typeof keys)[number]>('traffic');
   const [query, setQuery] = useState('');
   const [test, setTest] = useState('');
@@ -101,7 +120,7 @@ export default function RulesPage({
     return () => c.abort();
   }, [tab, epoch]);
   useEffect(() => {
-    if (!draft || tab === 0) return;
+    if (!draft || tab === 0 || tab === 4) return;
     setError('');
     setPlan(undefined);
     const c = new AbortController();
@@ -118,7 +137,7 @@ export default function RulesPage({
       c.abort();
       clearTimeout(id);
     };
-  }, [draft, epoch, tab === 0]);
+  }, [draft, epoch, tab === 0 || tab === 4]);
   function locate(layer: 'request' | 'traffic') {
     setTab(0);
     setScope(layer);
@@ -179,7 +198,15 @@ export default function RulesPage({
       : 0;
   const serviceGroups = (() => {
     if (!catalog || !draft) return [];
-    const aiIDs = new Set(['gemini', 'openai', 'claude', 'cursor', 'cn_ai', 'google_account', 'google_other']);
+    const aiIDs = new Set([
+      'gemini',
+      'openai',
+      'claude',
+      'cursor',
+      'cn_ai',
+      'google_account',
+      'google_other',
+    ]);
     const streamIDs = new Set(['youtube', 'netflix', 'disney', 'spotify', 'bahamut']);
     const q = svcFilter.trim().toLowerCase();
     const visible = catalog.services.filter((r) => {
@@ -189,7 +216,9 @@ export default function RulesPage({
       return true;
     });
     const ai = visible.filter((r) => aiIDs.has(r.id) || r.target === 'ai_service');
-    const stream = visible.filter((r) => !ai.includes(r) && (streamIDs.has(r.id) || r.target === 'streaming'));
+    const stream = visible.filter(
+      (r) => !ai.includes(r) && (streamIDs.has(r.id) || r.target === 'streaming'),
+    );
     const other = visible.filter((r) => !ai.includes(r) && !stream.includes(r));
     return [
       { key: 'ai', title: 'AI 服务', items: ai },
@@ -201,7 +230,7 @@ export default function RulesPage({
     <div className="rule-center space-y-4">
       <header className="flex justify-between gap-3 items-center">
         <div>
-          <h1>智能分流与规则中心</h1>
+          <h1>规则中心</h1>
           <p className="muted-text text-xs mt-1">
             {live ? 'DAE 运行版本 ' + live.generation + ' · 只读快照' : unknown}
           </p>
@@ -211,66 +240,105 @@ export default function RulesPage({
           <span className="hidden sm:inline">刷新</span>
         </button>
       </header>
-      {live === null && (
-        <p role="alert" className="card p-4 text-sm">
-          无法取得同一版本的流量和 DNS 规则。请刷新，当前状态未知。
-        </p>
-      )}
-      <div className="grid gap-3 grid-cols-2 xl:grid-cols-[2fr_1fr_1fr]">
-        <section className="card p-4 col-span-2 xl:col-span-1">
-          <div className="flex items-center justify-between gap-2">
-            <h2>
-              <ShieldCheck />
-              广告防护
-            </h2>
-            <StatusBadge tone={!live ? 'neutral' : live.dns && live.ads ? 'good' : 'warn'}>
-              {!live
-                ? unknown
-                : live.dns && live.ads
-                  ? '双层已配置'
-                  : live.ads || live.dns
-                    ? '单层已配置'
-                    : '未识别'}
-            </StatusBadge>
-          </div>
-          <div className="flex items-center gap-2 mt-2 text-sm flex-wrap">
-            <button className="text-[var(--accent)] hover:underline" onClick={() => locate('request')}>
-              DNS {live ? (live.dns ? '拒绝 #' + live.dns.index : '未识别') : '—'}
-            </button>
-            <ArrowRight size={16} className="muted-text" />
-            <button className="text-[var(--accent)] hover:underline" onClick={() => locate('traffic')}>
-              流量 {live ? (live.ads ? '阻断 #' + live.ads.index : '未识别') : '—'}
-            </button>
-          </div>
-        </section>
-        <section className="card p-4">
-          <h2>
-            <Network />
-            QUIC
-          </h2>
-          <p className="mt-2 text-sm">{live?.quic ?? unknown}</p>
-        </section>
-        <section className="card p-4">
-          <h2>
-            <Route />
-            默认出口
-          </h2>
-          <p className="mt-2 text-sm">{live?.fallback ? labels[live.fallback] || live.fallback : unknown}</p>
-        </section>
+      <div className="flex flex-wrap gap-2">
+        {entry && (
+          <button className="rc-btn pill-surface" onClick={onReturn}>
+            返回分组
+          </button>
+        )}
+        <button className="rc-btn rc-save" onClick={() => start('rule')}>
+          新增规则
+        </button>
+        <button className="rc-btn pill-surface" onClick={() => start('group')}>
+          新建分组
+        </button>
+        <button className="rc-btn pill-surface sm:ml-auto" onClick={onHistory}>
+          发布记录与回滚
+        </button>
       </div>
+      {tab === 0 && (
+        <>
+          {live === null && (
+            <p role="alert" className="card p-4 text-sm">
+              无法取得同一版本的流量和 DNS 规则。请刷新，当前状态未知。
+            </p>
+          )}
+          <div className="grid gap-3 grid-cols-2 xl:grid-cols-[2fr_1fr_1fr]">
+            <section className="card p-4 col-span-2 xl:col-span-1">
+              <div className="flex items-center justify-between gap-2">
+                <h2>
+                  <ShieldCheck />
+                  广告防护
+                </h2>
+                <StatusBadge tone={!live ? 'neutral' : live.dns && live.ads ? 'good' : 'warn'}>
+                  {!live
+                    ? unknown
+                    : live.dns && live.ads
+                      ? '双层已配置'
+                      : live.ads || live.dns
+                        ? '单层已配置'
+                        : '未识别'}
+                </StatusBadge>
+              </div>
+              <div className="flex items-center gap-2 mt-2 text-sm flex-wrap">
+                <button className="text-[var(--accent)] hover:underline" onClick={() => locate('request')}>
+                  DNS {live ? (live.dns ? '拒绝 #' + live.dns.index : '未识别') : '—'}
+                </button>
+                <ArrowRight size={16} className="muted-text" />
+                <button className="text-[var(--accent)] hover:underline" onClick={() => locate('traffic')}>
+                  流量 {live ? (live.ads ? '阻断 #' + live.ads.index : '未识别') : '—'}
+                </button>
+              </div>
+            </section>
+            <section className="card p-4">
+              <h2>
+                <Network />
+                QUIC
+              </h2>
+              <p className="mt-2 text-sm">{live?.quic ?? unknown}</p>
+            </section>
+            <section className="card p-4">
+              <h2>
+                <Route />
+                默认出口
+              </h2>
+              <p className="mt-2 text-sm">
+                {live?.fallback ? labels[live.fallback] || live.fallback : unknown}
+              </p>
+            </section>
+          </div>
+        </>
+      )}
       <div className="segmented-track rc-tabs" role="group" aria-label="规则中心视图">
-        {tabs.map((t, i) => (
+        {[0, 4, 1, 2, 3].map((i) => (
           <button
-            key={t}
+            key={i}
             className={'segmented-item ' + (tab === i ? 'segmented-item-active' : '')}
             aria-pressed={tab === i}
             onClick={() => setTab(i)}
           >
-            {t}
+            {tabs[i]}
           </button>
         ))}
       </div>
-      {message && (
+      {tab === 4 && (
+        <>
+          {feedback && (
+            <p role="status" className="card p-3">
+              {feedback}
+            </p>
+          )}
+          <RulesAndGroupsTab
+            adminUnlocked={admin}
+            liveGroups={groups.map((g) => g.name)}
+            initialAction={entry?.group}
+            intent={intent}
+            onReview={onCustomReview}
+            onNotify={(_, text) => setFeedback(text)}
+          />
+        </>
+      )}
+      {tab !== 4 && message && (
         <p role="status" className="accent-badge p-3 rounded-xl">
           {message}
         </p>
@@ -336,7 +404,7 @@ export default function RulesPage({
           )}
         </>
       )}
-      {tab !== 0 && draft && catalog && (
+      {tab !== 0 && tab !== 4 && draft && catalog && (
         <>
           <div className="flex flex-wrap gap-2 items-center justify-between">
             <div>
@@ -364,8 +432,7 @@ export default function RulesPage({
               <button
                 className="rc-btn pill-surface"
                 onClick={() => {
-                  if (confirm('将编辑区恢复为默认策略？保存后才会覆盖本地缓存。'))
-                    change(catalog.defaults);
+                  if (confirm('将编辑区恢复为默认策略？保存后才会覆盖本地缓存。')) change(catalog.defaults);
                 }}
               >
                 恢复默认
@@ -396,7 +463,9 @@ export default function RulesPage({
                     type="button"
                     aria-pressed={onlyModified}
                     onClick={() => setOnlyModified((v) => !v)}
-                    className={'rc-btn shrink-0 ' + (onlyModified ? 'accent-badge' : 'pill-surface muted-text')}
+                    className={
+                      'rc-btn shrink-0 ' + (onlyModified ? 'accent-badge' : 'pill-surface muted-text')
+                    }
                   >
                     仅看已修改{modifiedCount > 0 ? ` (${modifiedCount})` : ''}
                   </button>
@@ -485,7 +554,8 @@ export default function RulesPage({
                               <div className="mt-1.5 space-y-1 text-xs">
                                 <code className="block muted-text">{r.match}</code>
                                 <p className="muted-text">
-                                  线上参考 · {live ? relatedRules(r, live.traffic) || '无显式对应项' : unknown}
+                                  线上参考 ·{' '}
+                                  {live ? relatedRules(r, live.traffic) || '无显式对应项' : unknown}
                                 </p>
                               </div>
                             </details>
@@ -615,7 +685,9 @@ export default function RulesPage({
                       <button
                         type="button"
                         onClick={() => {
-                          const blob = new Blob([JSON.stringify(draft, null, 2)], { type: 'application/json' });
+                          const blob = new Blob([JSON.stringify(draft, null, 2)], {
+                            type: 'application/json',
+                          });
                           const url = URL.createObjectURL(blob);
                           const a = document.createElement('a');
                           a.href = url;

@@ -49,7 +49,14 @@ func (s *Server) handleStudioPublish(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 120*time.Second)
 	defer cancel()
-	res, err := s.studio.PublishWithTrigger(ctx, "manual")
+	var req struct {
+		Revision string `json:"revision"`
+	}
+	if r.ContentLength != 0 && decodeJSON(r, &req) != nil {
+		writeJSON(w, 400, map[string]string{"detail": "无效审核版本"})
+		return
+	}
+	res, err := s.studio.PublishReviewed(ctx, req.Revision)
 	if err != nil {
 		s.store.RecordAudit("studio.publish", "config", "blocked", auth.ClientIP(r), map[string]any{
 			"reason":      err.Error(),

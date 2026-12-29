@@ -264,3 +264,18 @@ main, .metrics > * { min-width: 0; }
   .rc-rule code {grid-area:2/1/3/3;}
   .rc-btn {min-height:44px;}
 }
+
+.rule-center .rc-btn, .custom-editor :is(button,input:not([type=checkbox]),select) {min-height:44px}
+.custom-editor :is(input,select,fieldset) {min-width:0}
+.custom-editor button[title] {min-width:44px;display:grid;place-items:center}
+.custom-editor input[type=checkbox] {width:18px;height:18px;flex-shrink:0}
+@media(max-width:640px){
+  .rc-tabs button:last-child{grid-column:span 2}
+  .custom-editor form {grid-template-columns:minmax(0,1fr)}
+}
+.custom-editor :is(input,select){scroll-margin-block:5rem 8rem}
+@media(max-width:640px){
+  .rc-tabs{grid-template-columns:repeat(6,minmax(0,1fr))}
+  .rc-tabs button{grid-column:span 2;min-height:44px}
+  .rc-tabs button:nth-child(n+4){grid-column:span 3}
+}

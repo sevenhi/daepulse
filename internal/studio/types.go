@@ -66,29 +66,31 @@ type StudioState struct {
 }
 
 type CandidateReport struct {
-	GeneratedAt       string                        `json:"generated_at"`
-	ConfigMode        string                        `json:"config_mode"` // "fresh_managed" | "existing_layered"
-	PublishMode       string                        `json:"publish_mode"`
-	AutoPaused        bool                          `json:"auto_paused"`
-	AutoPauseReason   string                        `json:"auto_pause_reason,omitempty"`
-	LastAutoPublishAt string                        `json:"last_auto_publish_at,omitempty"`
-	CooldownHours     int                           `json:"cooldown_hours"`
+	AIReview           *AIReview                     `json:"ai_review,omitempty"`
+	Revision           string                        `json:"revision"`
+	GeneratedAt        string                        `json:"generated_at"`
+	ConfigMode         string                        `json:"config_mode"` // "fresh_managed" | "existing_layered"
+	PublishMode        string                        `json:"publish_mode"`
+	AutoPaused         bool                          `json:"auto_paused"`
+	AutoPauseReason    string                        `json:"auto_pause_reason,omitempty"`
+	LastAutoPublishAt  string                        `json:"last_auto_publish_at,omitempty"`
+	CooldownHours      int                           `json:"cooldown_hours"`
 	HasChanges         bool                          `json:"has_changes"`
 	CustomRuleCount    int                           `json:"custom_rule_count"`
 	CustomRulesChanged bool                          `json:"custom_rules_changed"`
 	CustomGroupCount   int                           `json:"custom_group_count"`
 	DeployReady        bool                          `json:"deploy_ready"`
-	DeployBlockMsg    string                        `json:"deploy_block_msg,omitempty"`
-	LintPassed        int                           `json:"lint_passed"`
-	LintTotal         int                           `json:"lint_total"`
-	LintChecks        []LintCheck                   `json:"lint_checks"`
-	Rollback          RollbackInfo                  `json:"rollback"`
-	Recommendations   []quality.GroupRecommendation `json:"recommendations"`
-	GroupDiffs        []GroupDiff                   `json:"group_diffs"`
-	LastDeploy        *PublishResult                `json:"last_deploy,omitempty"`
-	StarterPreview    string                        `json:"starter_preview,omitempty"`
-	NodeCount         int                           `json:"node_count"`
-	PinnedAINodes     []string                      `json:"pinned_ai_nodes"`
+	DeployBlockMsg     string                        `json:"deploy_block_msg,omitempty"`
+	LintPassed         int                           `json:"lint_passed"`
+	LintTotal          int                           `json:"lint_total"`
+	LintChecks         []LintCheck                   `json:"lint_checks"`
+	Rollback           RollbackInfo                  `json:"rollback"`
+	Recommendations    []quality.GroupRecommendation `json:"recommendations"`
+	GroupDiffs         []GroupDiff                   `json:"group_diffs"`
+	LastDeploy         *PublishResult                `json:"last_deploy,omitempty"`
+	StarterPreview     string                        `json:"starter_preview,omitempty"`
+	NodeCount          int                           `json:"node_count"`
+	PinnedAINodes      []string                      `json:"pinned_ai_nodes"`
 }
 
 type CustomRule struct {

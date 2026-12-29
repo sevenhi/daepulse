@@ -290,6 +290,8 @@ func (a *Adapter) RunBuiltinCheck(ctx context.Context) error {
 	}()
 
 	// 3. Optional DAE active groups snapshot
+	var household map[string]int
+	var active activity
 	groups := []map[string]any{}
 	if a.dae != nil {
 		wg.Add(1)
@@ -302,6 +304,9 @@ func (a *Adapter) RunBuiltinCheck(ctx context.Context) error {
 				return
 			}
 			for _, g := range gl {
+				if id, ok := g["id"].(string); ok && g["name"] == "ai_service" {
+					household, active = a.observeHousehold(gctx, id)
+				}
 				sel, _ := g["selection"].(map[string]any)
 				tcpName, _ := sel["tcp_member_name"].(string)
 				udpName, _ := sel["udp_member_name"].(string)
@@ -324,14 +329,16 @@ func (a *Adapter) RunBuiltinCheck(ctx context.Context) error {
 	wg.Wait()
 
 	snap := map[string]any{
-		"at":     atMs,
-		"since":  atMs,
-		"groups": groups,
-		"lan":    map[string]any{"available_mb": nil, "conn_pct": nil, "google_rule": nil, "v6_route": nil},
-		"dns":    map[string]bool{"PTR": dnsPTR, "TCP": dnsTCP, "UDP": dnsUDP},
-		"app":    map[string]any{},
-		"sites":  sites,
-		"sample": map[string]any{"done": nil, "planned": nil, "continuous": true, "latest": now.Format(time.RFC3339), "source": "builtin"},
+		"at":             atMs,
+		"since":          atMs,
+		"groups":         groups,
+		"ai_lan_two_way": household,
+		"ai_activity":    active,
+		"lan":            map[string]any{"available_mb": nil, "conn_pct": nil, "google_rule": nil, "v6_route": nil},
+		"dns":            map[string]bool{"PTR": dnsPTR, "TCP": dnsTCP, "UDP": dnsUDP},
+		"app":            map[string]any{},
+		"sites":          sites,
+		"sample":         map[string]any{"done": nil, "planned": nil, "continuous": true, "latest": now.Format(time.RFC3339), "source": "builtin"},
 	}
 	return a.appendBuiltinSnapshot(snap)
 }

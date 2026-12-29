@@ -23,14 +23,16 @@ interface Review {
 }
 const path = '/api/studio/routing/';
 export default function RoutingReview({
+  custom,
   transfer,
   admin,
-  onEdit,
+
   onBack,
 }: {
+  custom?: boolean;
   transfer?: { draft: Draft; services: Service[] };
   admin: boolean;
-  onEdit: () => void;
+
   onBack: () => void;
 }) {
   const [status, setStatus] = useState<Review>();
@@ -85,6 +87,11 @@ export default function RoutingReview({
     for (const s of transfer.services)
       if (draft.targets[s.id]) choices.push(['service:' + s.id, s.name, labels[draft.targets[s.id]]]);
   }
+  if (custom)
+    choices.push(
+      ['customRules', '自定义规则', '仅更新托管规则区'],
+      ['customGroups', '自定义分组', '更新托管分组和成员'],
+    );
   async function run(action: 'preview' | 'publish' | 'rollback', snap?: SnapshotMeta) {
     setBusy(action);
     setError('');
@@ -126,13 +133,10 @@ export default function RoutingReview({
         disabled={!!busy}
       >
         <ChevronLeft size={18} />
-        配置管理
+        返回规则中心
       </button>
       <header className="flex flex-wrap justify-between items-center gap-3">
         <h1>规则变更</h1>
-        <button className="rc-btn pill-surface min-h-11" disabled={!!busy} onClick={onEdit}>
-          前往规则中心
-        </button>
       </header>
       <section className="card p-4 space-y-2" role="status">
         {!admin ? (
@@ -146,9 +150,7 @@ export default function RoutingReview({
         ) : (
           <>
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <strong>
-                {status.enabled ? '本地配置 · ' + status.base : '仅限草稿'}
-              </strong>
+              <strong>{status.enabled ? '当前配置 · ' + status.base : '仅限草稿'}</strong>
               {status.rollback && (
                 <button
                   className="rc-btn pill-surface min-h-11"
@@ -169,10 +171,23 @@ export default function RoutingReview({
                 <summary className="text-xs muted-text">历史快照（最近 {status.history.length} 版）</summary>
                 <div className="divide-y divide-[var(--border)] mt-2">
                   {status.history.map((h) => (
-                    <div key={h.id} className="flex flex-wrap items-center justify-between gap-2 py-2 text-xs">
+                    <div
+                      key={h.id}
+                      className="flex flex-wrap items-center justify-between gap-2 py-2 text-xs"
+                    >
                       <div className="min-w-0">
-                        <div className="font-mono">{h.base} → {h.published}</div>
-                        <div className="muted-text">{h.at}{h.summary ? ' · ' + h.summary : ''}</div>
+                        <div className="font-mono">
+                          {h.base} → {h.published}
+                        </div>
+                        <div className="muted-text">
+                          {h.at}
+                          {h.summary
+                            ? ' · ' +
+                              h.summary
+                                .replace('customGroups', '自定义分组')
+                                .replace('customRules', '自定义规则')
+                            : ''}
+                        </div>
                       </div>
                       {h.rollback_token && (
                         <button
@@ -197,14 +212,16 @@ export default function RoutingReview({
       </section>
       {admin &&
         status?.enabled &&
-        (!draft ? (
-          <p className="card p-4">从规则中心选择「保存并审查变更」以导入草稿。</p>
+        (!draft && !custom ? (
+          <p className="card p-4">在规则中心选择「自定义」或编辑分流草稿后，可审查并发布变更。</p>
         ) : (
           <>
             <section className="card p-4">
               <h2>选择要合并的内容</h2>
               <p className="muted-text text-sm mt-1 mb-3">
-                只修改勾选项，保留节点、手写规则和其余配置。白名单使用现有 DNS 默认上游和 proxy 出口。
+                {custom
+                  ? '只发布已保存的草稿。仅选规则时不会更换任何分组成员。新增分组及其首条规则请一起勾选。'
+                  : '只修改勾选项。白名单使用现有 DNS 默认上游和 proxy 出口。'}
               </p>
               <fieldset disabled={!!busy} className="divide-y divide-[var(--border)]">
                 {choices.map(([key, name, value]) => (
@@ -242,7 +259,9 @@ export default function RoutingReview({
                   <ShieldCheck />
                   dae validate 已通过
                 </h2>
-                <p className="muted-text">原配置行号 · ＋ 新增，− 删除。发布时将重新核对版本并重载服务。</p>
+                <p className="muted-text">
+                  {!custom && '原配置行号 · '}＋ 新增，− 删除。发布时将重新核对版本并重载服务。
+                </p>
                 <pre>
                   {preview.diff?.map((line, i) => (
                     <span

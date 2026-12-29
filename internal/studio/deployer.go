@@ -356,12 +356,20 @@ func (d *commandDeployer) publishLocalManaged(ctx context.Context, payload Deplo
 		res.Message = "本地配置已变化，请重新生成候选配置"
 		return res, fmt.Errorf("%s", res.Message)
 	}
+	if readErr != nil && !os.IsNotExist(readErr) {
+		return res, fmt.Errorf("旧配置读取失败")
+	}
+	if readErr == nil && d.studioDir() == "" {
+		return res, fmt.Errorf("缺少备份目录")
+	}
 	if readErr == nil {
 		hadExisting = true
 		backupBytes = existing
 		if sd := d.studioDir(); sd != "" {
-			_ = os.MkdirAll(sd, 0o700)
-			_ = os.WriteFile(filepath.Join(sd, "previous.dae"), existing, 0o600)
+			if os.MkdirAll(sd, 0700) != nil || writeAtomic0600(filepath.Join(sd, "previous.dae"), existing) != nil {
+				res.Message = "旧配置备份失败，未写入"
+				return res, fmt.Errorf("%s", res.Message)
+			}
 			res.PrevSHA = short12(sha256Short(existing))
 		}
 		res.Steps = append(res.Steps, StepResult{Name: "backup", Status: "ok", DurationMS: time.Since(t0).Milliseconds(), Detail: "已备份旧配置 " + res.PrevSHA})
@@ -379,6 +387,26 @@ func (d *commandDeployer) publishLocalManaged(ctx context.Context, payload Deplo
 	res.NewLiveSHA = short12(sha256Short([]byte(payload.FullConfig)))
 	res.Steps = append(res.Steps, StepResult{Name: "write_config", Status: "ok", DurationMS: time.Since(t0).Milliseconds(), Detail: "已写入 " + res.NewLiveSHA})
 
+	restore := func() error {
+		current, err := os.ReadFile(target)
+		if err != nil || sha256Short(current) != sha256Short([]byte(payload.FullConfig)) {
+			return fmt.Errorf("检测到外部变更，未覆盖文件")
+		}
+		if err = writeAtomic0600(target, backupBytes); err != nil {
+			return err
+		}
+		recovery, cancel := context.WithTimeout(context.WithoutCancel(ctx), 45*time.Second)
+		defer cancel()
+		if err = d.reloadDAE(recovery, daeBin); err != nil {
+			return err
+		}
+		if _, ok := d.VerifyConnectivity(recovery); !ok {
+			return fmt.Errorf("恢复后自检未通过")
+		}
+		res.RolledBack = true
+		res.NewLiveSHA = res.PrevSHA
+		return nil
+	}
 	// Step 4: Start or reload dae
 	prevSecret := ""
 	if d.dae != nil {
@@ -391,9 +419,10 @@ func (d *commandDeployer) publishLocalManaged(ctx context.Context, payload Deplo
 	if err := d.reloadDAE(ctx, daeBin); err != nil {
 		res.Steps = append(res.Steps, StepResult{Name: "reload_dae", Status: "fail", DurationMS: time.Since(t0).Milliseconds(), Detail: err.Error()})
 		if hadExisting {
-			_ = os.WriteFile(target, backupBytes, 0o600)
-			_ = d.reloadDAE(ctx, daeBin)
-			res.RolledBack = true
+			if restore() != nil {
+				res.Message = "重载失败，自动恢复未通过，请人工核查"
+				return res, fmt.Errorf("%s", res.Message)
+			}
 		}
 		res.Message = "启动/重载 dae 失败: " + err.Error()
 		return res, err
@@ -417,8 +446,7 @@ func (d *commandDeployer) publishLocalManaged(ctx context.Context, payload Deplo
 		}
 		if hadExisting {
 			rbStart := time.Now()
-			_ = os.WriteFile(target, backupBytes, 0o600)
-			rbErr := d.reloadDAE(ctx, daeBin)
+			rbErr := restore()
 			rbStatus := "ok"
 			rbDetail := "已恢复上一版并重载"
 			if rbErr != nil {
@@ -426,10 +454,11 @@ func (d *commandDeployer) publishLocalManaged(ctx context.Context, payload Deplo
 				rbDetail = rbErr.Error()
 			}
 			res.Steps = append(res.Steps, StepResult{Name: "auto_rollback", Status: rbStatus, DurationMS: time.Since(rbStart).Milliseconds(), Detail: rbDetail})
-			res.RolledBack = true
-			res.NewLiveSHA = res.PrevSHA
 		}
-		res.Message = "发布后连通性自检未通过，已执行自动回滚"
+		res.Message = "发布后自检失败，未确认恢复，请人工核查"
+		if res.RolledBack {
+			res.Message = "发布后自检失败，已恢复旧版并复检通过"
+		}
 		return res, fmt.Errorf("%s", res.Message)
 	}
 

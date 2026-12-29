@@ -27,7 +27,7 @@ import (
 	"github.com/sevenhi/daepulse/internal/telemetry"
 )
 
-const Version = "0.2.0"
+const Version = "0.2.5"
 
 type Server struct {
 	cfg       *config.Config
@@ -48,38 +48,24 @@ type Server struct {
 
 func New(cfg *config.Config, st *state.Store, distFS fs.FS) *Server {
 	snap := st.Snapshot()
-	apiURL := cfg.Dae.APIURL
-	if snap.DaeAPIURL != "" {
-		apiURL = snap.DaeAPIURL
-	}
-	hostHdr := cfg.Dae.HostHeader
-	if snap.DaeHostHeader != "" {
-		hostHdr = snap.DaeHostHeader
-	}
-	secret := cfg.Dae.APISecret
-	if snap.DaeAPISecret != "" {
-		secret = snap.DaeAPISecret
-	}
-
 	subsMgr, err := subscriptions.NewManager(cfg.ResolvedDataDir())
 	if err == nil {
 		subsMgr.Start()
 	}
 
-	daeCli := dae.NewClient(apiURL, hostHdr, secret, cfg.Dae.TimeoutSeconds, cfg.Dae.NodeCacheTTLSeconds)
+	daeCli := runtimeClient(cfg, snap)
 	qm, err := quality.NewManager(cfg.ResolvedDataDir(), cfg.Quality, daeCli)
 	if err == nil {
 		if subsMgr != nil {
 			qm.SetSubCountFunc(subsMgr.EnabledSourceCount)
-			qm.SetNodeProvider(func(ctx context.Context) ([]quality.FeedNode, error) {
-				pnodes, err := subsMgr.MergedNodes(ctx)
+			toFeed := func(pnodes []subscriptions.ParsedNode, err error) ([]quality.FeedNode, error) {
 				if err != nil {
 					return nil, err
 				}
 				out := make([]quality.FeedNode, 0, len(pnodes))
 				for _, pn := range pnodes {
 					out = append(out, quality.FeedNode{
-						Name:     pn.Name,
+						Name: pn.Name, SourceID: pn.SourceID, URI: pn.OriginalURI,
 						Provider: pn.Provider,
 						Proto:    pn.Proto,
 						Server:   pn.Server,
@@ -88,7 +74,9 @@ func New(cfg *config.Config, st *state.Store, distFS fs.FS) *Server {
 					})
 				}
 				return out, nil
-			})
+			}
+			qm.SetNodeProvider(func(ctx context.Context) ([]quality.FeedNode, error) { return toFeed(subsMgr.MergedNodes(ctx)) })
+			qm.SetWatchProvider(func() ([]quality.FeedNode, error) { return toFeed(subsMgr.CachedNodes()) })
 		}
 		qm.Start()
 	}
@@ -102,18 +90,33 @@ func New(cfg *config.Config, st *state.Store, distFS fs.FS) *Server {
 			return nil
 		})
 	})
+
+	tel := telemetry.NewAdapter(cfg.Telemetry, telemetry.WithDataDir(cfg.ResolvedDataDir()), telemetry.WithDAEClient(daeCli))
+	studioSvc.SetHousehold(tel)
 	studioSvc.Start()
+	tel.Start()
+
 	if qm != nil {
 		qm.OnRunCompleted(func(ctx context.Context, run quality.QualityRun) {
 			studioSvc.InvalidateCache()
+			if run.Trigger == "manual" {
+				report := studioSvc.Rebuild(ctx)
+				if tel.RuntimeConfig().Enabled && cfg.Telemetry.ReportsDir == "" {
+					_ = tel.RunBuiltinCheck(ctx)
+				}
+				reasons := map[string]any{}
+				for _, d := range report.GroupDiffs {
+					reasons[d.Group] = d.Reason
+				}
+				st.RecordAudit("quality.run.review", run.ID, "completed", "local", map[string]any{
+					"mode": report.PublishMode, "nodes": report.NodeCount, "groups": reasons, "recommended": len(report.Recommendations), "changes": report.HasChanges,
+				})
+			}
 			if run.Trigger == "schedule" {
 				studioSvc.MaybeAutoPublish(ctx, run)
 			}
 		})
 	}
-
-	tel := telemetry.NewAdapter(cfg.Telemetry, telemetry.WithDataDir(cfg.ResolvedDataDir()), telemetry.WithDAEClient(daeCli))
-	tel.Start()
 
 	s := &Server{
 		cfg:       cfg,
@@ -1597,4 +1600,21 @@ func nilIfEmpty(s string) any {
 		return nil
 	}
 	return s
+}
+
+func runtimeClient(cfg *config.Config, snap state.AppState) *dae.Client {
+	apiURL := cfg.Dae.APIURL
+	if snap.DaeAPIURL != "" {
+		apiURL = snap.DaeAPIURL
+	}
+	hostHdr := cfg.Dae.HostHeader
+	if snap.DaeHostHeader != "" {
+		hostHdr = snap.DaeHostHeader
+	}
+	secret := cfg.Dae.APISecret
+	if snap.DaeAPISecret != "" {
+		secret = snap.DaeAPISecret
+	}
+
+	return dae.NewClient(apiURL, hostHdr, secret, cfg.Dae.TimeoutSeconds, cfg.Dae.NodeCacheTTLSeconds)
 }

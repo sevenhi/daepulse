@@ -25,6 +25,8 @@ var allowedProtos = map[string]bool{
 
 // FeedNode holds a validated proxy definition in memory only; never serialized to logs or UI.
 type FeedNode struct {
+	SourceID string
+	URI      string
 	Name     string
 	Provider string
 	Proto    string

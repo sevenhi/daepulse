@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"log"
-	"strings"
 	"sync"
 	"time"
 
@@ -13,20 +12,22 @@ import (
 )
 
 type Manager struct {
-	mu           sync.RWMutex
-	store        *Store
-	installer    *CoreInstaller
-	daeClient    *dae.Client
+	watchProvider  func() ([]FeedNode, error)
+	watch          map[string]NodeScore
+	mu             sync.RWMutex
+	store          *Store
+	installer      *CoreInstaller
+	daeClient      *dae.Client
 	nodeProvider   func(ctx context.Context) ([]FeedNode, error)
 	subCountFunc   func() int
 	onRunCompleted func(ctx context.Context, run QualityRun)
 	running        bool
-	currentRun   *QualityRun
-	runCancel    context.CancelFunc
-	stopCh       chan struct{}
-	wakeCh       chan struct{}
-	wg           sync.WaitGroup
-	started      bool
+	currentRun     *QualityRun
+	runCancel      context.CancelFunc
+	stopCh         chan struct{}
+	wakeCh         chan struct{}
+	wg             sync.WaitGroup
+	started        bool
 }
 
 func NewManager(dataDir string, cfg config.QualityConfig, daeClient *dae.Client) (*Manager, error) {
@@ -83,7 +84,8 @@ func (m *Manager) Start() {
 	}
 	m.started = true
 	m.mu.Unlock()
-	m.wg.Add(1)
+	m.wg.Add(2)
+	go m.watchLoop()
 	go m.schedLoop()
 }
 
@@ -181,9 +183,8 @@ func (m *Manager) Status() StatusResponse {
 	}
 	m.mu.RUnlock()
 
-	liveMembers := m.liveGroupMembers()
-	_, resolvedLive, _ := MatchLiveGroups(scores, liveMembers)
-	recs := ComputeRecommendations(scores, resolvedLive, pol)
+	// Only Studio can bind assessment records to the actual config.
+	var recs []GroupRecommendation
 	subCount := m.subscriptionCount()
 
 	return StatusResponse{
@@ -253,51 +254,7 @@ func (m *Manager) Disable() error {
 	return nil
 }
 
-func (m *Manager) EnrichedScores(scores []NodeScore) []NodeScore {
-	if len(scores) == 0 {
-		return scores
-	}
-	liveMembers := m.liveGroupMembers()
-	if len(liveMembers) == 0 {
-		return scores
-	}
-	sGroups, _, daeHealthy := MatchLiveGroups(scores, liveMembers)
-	out := make([]NodeScore, len(scores))
-	for i, s := range scores {
-		cp := s
-		if gs := sGroups[cp.Name]; len(gs) > 0 {
-			cp.InLiveGroups = gs
-			hasLiveTag := false
-			for _, t := range cp.Tags {
-				if t == "当前在线" {
-					hasLiveTag = true
-					break
-				}
-			}
-			if !hasLiveTag {
-				cp.Tags = append([]string{"当前在线"}, cp.Tags...)
-			}
-		}
-		if !cp.Alive {
-			if lm, ok := daeHealthy[cp.Name]; ok && lm.Healthy {
-				hasTag := false
-				for _, t := range cp.Tags {
-					if strings.HasPrefix(t, "dae在线") {
-						hasTag = true
-						break
-					}
-				}
-				if !hasTag {
-					cp.Tags = append(cp.Tags, "dae在线(内核不兼容)")
-				}
-			}
-		}
-		out[i] = cp
-	}
-	return out
-}
-
-func (m *Manager) liveGroupMembers() map[string][]LiveMemberInfo {
+func (m *Manager) LiveGroupMembers() map[string][]LiveMemberInfo {
 	out := map[string][]LiveMemberInfo{}
 	if m.daeClient == nil {
 		return out
@@ -330,6 +287,8 @@ func (m *Manager) liveGroupMembers() map[string][]LiveMemberInfo {
 			if nm == "" {
 				continue
 			}
+			id, _ := mm["id"].(string)
+			revision, _ := detail["config_revision"].(string)
 			proto, _ := mm["protocol"].(string)
 			healthy := false
 			latMS := 0
@@ -343,7 +302,7 @@ func (m *Manager) liveGroupMembers() map[string][]LiveMemberInfo {
 				}
 			}
 			out[name] = append(out[name], LiveMemberInfo{
-				Name:      nm,
+				Name: nm, ID: id, Revision: revision,
 				Protocol:  proto,
 				Healthy:   healthy,
 				LatencyMS: latMS,
@@ -368,7 +327,7 @@ func (m *Manager) TriggerRun(trigger string) (*QualityRun, error) {
 		m.mu.Unlock()
 		return nil, fmt.Errorf("已有评测任务正在运行")
 	}
-	id := "qr-" + time.Now().Format("20060102-150405")
+	id := "qr-" + time.Now().Format("20060102-150405.000000000")
 	ctx, cancel := context.WithCancel(context.Background())
 	run := &QualityRun{
 		ID:        id,
@@ -381,10 +340,9 @@ func (m *Manager) TriggerRun(trigger string) (*QualityRun, error) {
 	m.running = true
 	m.currentRun = run
 	m.runCancel = cancel
-	m.mu.Unlock()
-
 	cp := *run
 	m.wg.Add(1)
+	m.mu.Unlock()
 	go m.executeRun(ctx, run, pol, cs.CorePath)
 	return &cp, nil
 }
@@ -392,7 +350,7 @@ func (m *Manager) TriggerRun(trigger string) (*QualityRun, error) {
 func (m *Manager) CancelRun(id string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if !m.running || m.currentRun == nil || (id != "" && m.currentRun.ID != id) {
+	if !m.running || m.currentRun == nil || m.currentRun.Status != "running" || (id != "" && m.currentRun.ID != id) {
 		return fmt.Errorf("未找到运行中的指定任务")
 	}
 	if m.runCancel != nil {
@@ -412,7 +370,8 @@ func (m *Manager) executeRun(ctx context.Context, run *QualityRun, pol Policy, c
 		m.mu.Unlock()
 	}()
 
-	finish := func(status, errMsg string) {
+	finish := func(status, errMsg string) bool {
+		m.mu.Lock()
 		run.Status = status
 		run.Error = errMsg
 		run.FinishedAt = time.Now().Format(time.RFC3339)
@@ -424,7 +383,13 @@ func (m *Manager) executeRun(ctx context.Context, run *QualityRun, pol Policy, c
 		} else {
 			run.Phase = "失败"
 		}
-		_ = m.store.SaveRun(*run, pol.MaxRunsRetained)
+		snapshot := *run
+		m.mu.Unlock()
+		if err := m.store.SaveRun(snapshot, pol.MaxRunsRetained); err != nil {
+			log.Printf("quality: cannot persist run: %v", err)
+			return false
+		}
+		return true
 	}
 
 	m.mu.RLock()
@@ -460,9 +425,16 @@ func (m *Manager) executeRun(ctx context.Context, run *QualityRun, pol Policy, c
 	run.Phase = fmt.Sprintf("已加载 %d 个节点，准备分批评测", len(nodes))
 	m.mu.Unlock()
 
-	scoresMap := m.store.ScoresMap()
-	liveMembers := m.liveGroupMembers()
-
+	previous := m.previousScores()
+	scoresMap := make(map[string]NodeScore, len(nodes))
+	keys := map[string]string{}
+	for _, n := range nodes {
+		if _, exists := keys[n.Name]; exists {
+			finish("failed", "节点名称重复，未更新评分")
+			return
+		}
+		keys[n.Name] = m.store.Binding(n)
+	}
 	batchSize := pol.BatchSize
 	if batchSize < 1 {
 		batchSize = 20
@@ -496,15 +468,22 @@ func (m *Manager) executeRun(ctx context.Context, run *QualityRun, pol Policy, c
 				return
 			}
 			log.Printf("quality batch %d-%d error: %v", start+1, end, err)
-			continue
+			finish("failed", fmt.Sprintf("第 %d–%d 项评测内核运行失败，已保留上次评分", start+1, end))
+			return
 		}
 		for _, obs := range obsList {
 			var prev *NodeScore
-			if p, ok := scoresMap[obs.Name]; ok {
+			if _, ok := keys[obs.Name]; !ok {
+				finish("failed", "评测对象不一致")
+				return
+			}
+			if p, ok := previous[obs.Name]; ok && p.Binding != "" && p.Binding == keys[obs.Name] {
 				cp := p
 				prev = &cp
 			}
 			ns := ApplyObservation(prev, obs, pol)
+			ns.Binding = keys[obs.Name]
+			ns.RunID = run.ID
 			scoresMap[ns.Name] = ns
 			allUpdated = append(allUpdated, ns)
 			if ns.Alive {
@@ -516,28 +495,39 @@ func (m *Manager) executeRun(ctx context.Context, run *QualityRun, pol Policy, c
 		}
 		m.mu.Lock()
 		run.Stage1Alive = aliveCount
+		if end == len(nodes) || end%50 == 0 {
+			log.Printf("quality: evaluated %d/%d", end, len(nodes))
+		}
 		run.Stage2Done = end
 		run.ProgressPct = 5 + int(90*end/len(nodes))
 		m.mu.Unlock()
 	}
 
+	if ctx.Err() != nil {
+		finish("canceled", "")
+		return
+	}
+	if len(scoresMap) != len(nodes) || len(allUpdated) != len(nodes) {
+		finish("failed", "评测批次不完整，保留上次评分")
+		return
+	}
+	m.mu.Lock()
+	run.Phase = "复核 AI 候选的出口与入口响应"
+	m.mu.Unlock()
+	m.repeatAI(ctx, corePath, pol, scoresMap, nodes)
+	if ctx.Err() != nil {
+		finish("canceled", "")
+		return
+	}
+	for i, n := range allUpdated {
+		allUpdated[i] = scoresMap[n.Name]
+	}
 	if err := m.store.SaveScores(scoresMap); err != nil {
 		finish("failed", fmt.Sprintf("保存评分失败: %v", err))
 		return
 	}
-	// Populate InLiveGroups using fuzzy live matcher
-	if len(liveMembers) > 0 {
-		sGroups, _, _ := MatchLiveGroups(allUpdated, liveMembers)
-		for i := range allUpdated {
-			if gs := sGroups[allUpdated[i].Name]; len(gs) > 0 {
-				allUpdated[i].InLiveGroups = gs
-				sc := scoresMap[allUpdated[i].Name]
-				sc.InLiveGroups = gs
-				scoresMap[allUpdated[i].Name] = sc
-			}
-		}
-		_ = m.store.SaveScores(scoresMap)
-	}
+	m.watch = nil
+	m.mu.Lock()
 	run.Nodes = allUpdated
 	run.Summary = map[string]any{
 		"total":    len(nodes),
@@ -545,7 +535,10 @@ func (m *Manager) executeRun(ctx context.Context, run *QualityRun, pol Policy, c
 		"alive":    aliveCount,
 		"ai_ready": aiCount,
 	}
-	finish("succeeded", "")
+	m.mu.Unlock()
+	if !finish("succeeded", "") {
+		return
+	}
 
 	m.mu.RLock()
 	cb := m.onRunCompleted

@@ -406,6 +406,12 @@ func (m *Manager) Refresh(ctx context.Context, id string) (*PublicSource, error)
 
 // MergedNodes returns deduplicated nodes across all enabled sources, pinned sources first.
 func (m *Manager) MergedNodes(ctx context.Context) ([]ParsedNode, error) {
+	return m.merge(ctx, true)
+}
+
+// CachedNodes never refreshes subscriptions during inspection or publication.
+func (m *Manager) CachedNodes() ([]ParsedNode, error) { return m.merge(context.Background(), false) }
+func (m *Manager) merge(ctx context.Context, refresh bool) ([]ParsedNode, error) {
 	sources := m.store.Sources()
 	var pinned, normal []Source
 	for _, s := range sources {
@@ -423,7 +429,7 @@ func (m *Manager) MergedNodes(ctx context.Context) ([]ParsedNode, error) {
 	var out []ParsedNode
 	for _, s := range ordered {
 		nodes := m.store.NodesForSource(s.ID)
-		if len(nodes) == 0 {
+		if len(nodes) == 0 && refresh {
 			if _, err := m.Refresh(ctx, s.ID); err == nil {
 				nodes = m.store.NodesForSource(s.ID)
 			}

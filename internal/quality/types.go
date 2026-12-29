@@ -13,18 +13,18 @@ type Policy struct {
 	DownloadProxy       string   `json:"download_proxy"`
 	BypassDSCP          int      `json:"bypass_dscp"`
 	BatchSize           int      `json:"batch_size"`
-	ScheduleMode        string   `json:"schedule_mode"`        // "weekly" | "interval" | "manual"
-	ScheduleWeekdays    []int    `json:"schedule_weekdays"`    // 0=Sun..6=Sat, default [6]
-	ScheduleTimeHHMM    string   `json:"schedule_time_hhmm"`   // default "03:00"
-	ScheduleIntervalH   int      `json:"schedule_interval_h"`  // default 168
-	BlackoutWindows     []string `json:"blackout_windows"`     // default ["19:30-23:30"]
-	PublishMode         string   `json:"publish_mode"`         // "auto_safe" | "manual"
-	ExcludedAICountries []string `json:"excluded_ai_countries"`// default ["HK","CN","RU","MO"]
-	PinnedAINodes       []string `json:"pinned_ai_nodes"`      // default []
-	MinScoreDelta       float64  `json:"min_score_delta"`      // default 15
-	ReplaceAfterFails   int      `json:"replace_after_fails"`  // default 2
-	MaxRunsRetained     int      `json:"max_runs_retained"`    // default 30
-	EnableSpeedTest     bool     `json:"enable_speed_test"`    // default false
+	ScheduleMode        string   `json:"schedule_mode"`         // "weekly" | "interval" | "manual"
+	ScheduleWeekdays    []int    `json:"schedule_weekdays"`     // 0=Sun..6=Sat, default [6]
+	ScheduleTimeHHMM    string   `json:"schedule_time_hhmm"`    // default "03:00"
+	ScheduleIntervalH   int      `json:"schedule_interval_h"`   // default 168
+	BlackoutWindows     []string `json:"blackout_windows"`      // default ["19:30-23:30"]
+	PublishMode         string   `json:"publish_mode"`          // "auto_safe" | "manual"
+	ExcludedAICountries []string `json:"excluded_ai_countries"` // default ["HK","CN","RU","MO"]
+	PinnedAINodes       []string `json:"pinned_ai_nodes"`       // default []
+	MinScoreDelta       float64  `json:"min_score_delta"`       // default 15
+	ReplaceAfterFails   int      `json:"replace_after_fails"`   // default 2
+	MaxRunsRetained     int      `json:"max_runs_retained"`     // default 30
+	EnableSpeedTest     bool     `json:"enable_speed_test"`     // default false
 }
 
 func DefaultPolicy(cfg config.QualityConfig) Policy {
@@ -192,16 +192,34 @@ type CoreStatus struct {
 }
 
 type InstallCoreRequest struct {
-	Mode           string `json:"mode"`            // "local" | "download"
-	CoreType       string `json:"core_type"`       // "mihomo"
-	LocalPath      string `json:"local_path"`      // used when mode == "local"
-	Mirror         string `json:"mirror"`          // "auto" | "" | custom prefix
-	ProxyURL       string `json:"proxy_url"`       // optional http/socks proxy
-	SubStoreURL    string `json:"substore_url"`    // optional: set & enable together
-	EnableQuality  bool   `json:"enable_quality"`  // default true when invoked from wizard
+	Mode          string `json:"mode"`           // "local" | "download"
+	CoreType      string `json:"core_type"`      // "mihomo"
+	LocalPath     string `json:"local_path"`     // used when mode == "local"
+	Mirror        string `json:"mirror"`         // "auto" | "" | custom prefix
+	ProxyURL      string `json:"proxy_url"`      // optional http/socks proxy
+	SubStoreURL   string `json:"substore_url"`   // optional: set & enable together
+	EnableQuality bool   `json:"enable_quality"` // default true when invoked from wizard
 }
 
 type NodeScore struct {
+	AIRepeat      string                 `json:"ai_repeat,omitempty"`
+	RepeatP95     int                    `json:"repeat_p95,omitempty"`
+	Identity      string                 `json:"identity,omitempty"`
+	ObservedAlias string                 `json:"observed_alias,omitempty"`
+	Details       map[string]ProbeDetail `json:"probe_details,omitempty"`
+	Business      BusinessHistory        `json:"-"`
+	Evidence      map[string]Assessment  `json:"evidence,omitempty"`
+	FailureWindow string                 `json:"failure_window,omitempty"`
+
+	Alias         string             `json:"alias,omitempty"`
+	VerifiedAI    bool               `json:"verified_ai,omitempty"`
+	Binding       string             `json:"-"`
+	RunID         string             `json:"run_id,omitempty"`
+	AIFailures    int                `json:"ai_failures,omitempty"`
+	AIStreak      int                `json:"ai_streak,omitempty"`
+	AIWindow      string             `json:"ai_window,omitempty"`
+	Checks        map[string]bool    `json:"checks,omitempty"`
+	BusinessReady bool               `json:"-"`
 	Name          string             `json:"name"`
 	Provider      string             `json:"provider,omitempty"`
 	Proto         string             `json:"proto"`

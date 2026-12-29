@@ -119,3 +119,18 @@ test('telemetry disabled view shows 1-click toggle for admin without config.yaml
   assert.doesNotMatch(viewerHtml, /开启定时巡检/);
   assert.match(viewerHtml, /解锁管理模式后可开启/);
 });
+
+test('AI score rows distinguish TCP equivalence, repeat results and household evidence', () => {
+  const scores = component('components/studio/NodeScoresTab', 'NodeScoresTab');
+  const entry = {
+    name: 'Sample', proto: 'ss', alias: 'NodeA', identity: 'tcp', ai_repeat: 'failed',
+    alive: true, p50_ms: 70, p95_ms: 110, uptime_ewma: 100, group_scores: { ai_service: 100 },
+  };
+  const props = { coreReady: true, scores: [entry], groupTab: 'ai_service', household: { NodeA: 24 }, query: '' };
+  const html = scores(props);
+  assert.match(html, /TCP 参数核对一致 · NodeA/);
+  assert.match(html, /复测未通过/);
+  assert.match(html, /无法据此推算对话成功率/);
+  assert.doesNotMatch(html, /同出口复测通过|AI 推荐/);
+  assert.match(scores({ ...props, scores: [{ ...entry, ai_repeat: 'passed' }] }), /同出口复测通过/);
+});

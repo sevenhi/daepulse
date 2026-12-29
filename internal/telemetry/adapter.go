@@ -23,14 +23,14 @@ var (
 	hexNodeRe = regexp.MustCompile(`^n_[0-9a-f]+$`)
 	backupRe  = regexp.MustCompile(`^\d{8}-\d{6}$`)
 	siteMap   = map[string]string{
-		"gemini.google.com/":                  "gemini",
-		"daily-cloudcode-pa.googleapis.com/":  "agy",
-		"www.gstatic.com/generate_204":        "gstatic",
-		"www.baidu.com/":                      "control",
-		"chatgpt.com/":                        "chatgpt",
-		"api.openai.com/v1/models":            "openai_api",
-		"auth.openai.com/":                    "openai_auth",
-		"www.google.com/generate_204":         "google",
+		"gemini.google.com/":                 "gemini",
+		"daily-cloudcode-pa.googleapis.com/": "agy",
+		"www.gstatic.com/generate_204":       "gstatic",
+		"www.baidu.com/":                     "control",
+		"chatgpt.com/":                       "chatgpt",
+		"api.openai.com/v1/models":           "openai_api",
+		"auth.openai.com/":                   "openai_auth",
+		"www.google.com/generate_204":        "google",
 	}
 	ExpectedTargets = map[string]int{
 		"chatgpt":     200,
@@ -45,6 +45,7 @@ var (
 )
 
 type Adapter struct {
+	previous   map[string]counters
 	cfg        config.TelemetryConfig
 	dataDir    string
 	dae        *dae.Client

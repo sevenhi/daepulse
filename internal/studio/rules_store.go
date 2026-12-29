@@ -13,8 +13,8 @@ import (
 )
 
 var (
-	identRe    = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9_-]{0,31}$`)
-	dportValRe = regexp.MustCompile(`^[0-9,\s-]+$`)
+	identRe            = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9_-]{0,31}$`)
+	dportValRe         = regexp.MustCompile(`^[0-9,\s-]+$`)
 	reservedGroupNames = map[string]bool{
 		"direct":      true,
 		"must_direct": true,
@@ -166,8 +166,13 @@ func (rs *RulesStore) SaveRules(rules []CustomRule) error {
 	}
 	rs.mu.Lock()
 	defer rs.mu.Unlock()
+	old := rs.bundle.CustomRules
 	rs.bundle.CustomRules = cleaned
-	return rs.saveLocked()
+	if err := rs.saveLocked(); err != nil {
+		rs.bundle.CustomRules = old
+		return err
+	}
+	return nil
 }
 
 func (rs *RulesStore) SaveGroups(groups []CustomGroup) error {
@@ -186,8 +191,25 @@ func (rs *RulesStore) SaveGroups(groups []CustomGroup) error {
 	}
 	rs.mu.Lock()
 	defer rs.mu.Unlock()
+	for _, old := range rs.bundle.CustomGroups {
+		if seen[old.Name] {
+			continue
+		}
+		for _, rule := range rs.bundle.CustomRules {
+			line, _ := ValidateAndRenderRule(rule)
+			_, target, _ := strings.Cut(line, "->")
+			if strings.TrimSpace(target) == old.Name {
+				return fmt.Errorf("规则仍引用 %s，请先移除引用", old.Name)
+			}
+		}
+	}
+	old := rs.bundle.CustomGroups
 	rs.bundle.CustomGroups = cleaned
-	return rs.saveLocked()
+	if err := rs.saveLocked(); err != nil {
+		rs.bundle.CustomGroups = old
+		return err
+	}
+	return nil
 }
 
 func (rs *RulesStore) SaveGeoConfig(cfg GeoDataConfig) error {
@@ -259,6 +281,9 @@ func ValidateAndRenderRule(r CustomRule) (string, error) {
 	val := strings.TrimSpace(r.Value)
 	act := strings.TrimSpace(r.Action)
 
+	if strings.Contains(val, "daepulse:") || strings.Contains(r.Comment, "daepulse:") {
+		return "", fmt.Errorf("规则不能包含保留标记")
+	}
 	if strings.ContainsAny(val, "\r\n{}") {
 		return "", fmt.Errorf("规则内容不能包含换行或花括号")
 	}
