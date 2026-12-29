@@ -9,25 +9,43 @@ import (
 
 	"github.com/sevenhi/daepulse/internal/config"
 	"github.com/sevenhi/daepulse/internal/dae"
+	"github.com/sevenhi/daepulse/internal/subscriptions"
 )
 
+const maxTrojanSidecars = 8
+
+// TrojanSidecar is a memory-only artifact tied to a succeeded quality run.
+// It is never serialized or written to disk.
+type TrojanSidecar struct {
+	RunID      string
+	Generation uint64
+	Snapshot   subscriptions.Snapshot
+	Payload    any
+}
+
 type Manager struct {
-	watchProvider  func() ([]FeedNode, error)
-	watch          map[string]NodeScore
-	mu             sync.RWMutex
-	store          *Store
-	installer      *CoreInstaller
-	daeClient      *dae.Client
-	nodeProvider   func(ctx context.Context) ([]FeedNode, error)
-	subCountFunc   func() int
-	onRunCompleted func(ctx context.Context, run QualityRun)
-	running        bool
-	currentRun     *QualityRun
-	runCancel      context.CancelFunc
-	stopCh         chan struct{}
-	wakeCh         chan struct{}
-	wg             sync.WaitGroup
-	started        bool
+	watchProvider            func() ([]FeedNode, error)
+	watch                    map[string]NodeScore
+	mu                       sync.RWMutex
+	store                    *Store
+	installer                *CoreInstaller
+	daeClient                *dae.Client
+	nodeProvider             func(ctx context.Context) ([]FeedNode, error)
+	sourceNodeProvider       func(ctx context.Context) ([]FeedNode, subscriptions.Snapshot, error)
+	liveGroupProvider        func() map[string][]LiveMemberInfo
+	subCountFunc             func() int
+	onRunCompleted           func(ctx context.Context, run QualityRun)
+	running                  bool
+	currentRun               *QualityRun
+	runCancel                context.CancelFunc
+	stopCh                   chan struct{}
+	wakeCh                   chan struct{}
+	wg                       sync.WaitGroup
+	started                  bool
+	sourceGeneration         uint64
+	trojanSidecars           map[string]TrojanSidecar
+	trojanSidecarOrder       []string
+	trojanSidecarInvalidator func(prev []TrojanSidecar, next subscriptions.Snapshot)
 }
 
 func NewManager(dataDir string, cfg config.QualityConfig, daeClient *dae.Client) (*Manager, error) {
@@ -53,9 +71,131 @@ func (m *Manager) SetNodeProvider(fn func(ctx context.Context) ([]FeedNode, erro
 	m.mu.Unlock()
 }
 
+// SetSourceNodeProvider registers an atomic provider that returns both the
+// merged feed nodes and the source snapshot from the same generation.
+func (m *Manager) SetSourceNodeProvider(fn func(ctx context.Context) ([]FeedNode, subscriptions.Snapshot, error)) {
+	m.mu.Lock()
+	m.sourceNodeProvider = fn
+	m.mu.Unlock()
+}
+
+// SetTrojanSidecarInvalidator registers a callback invoked when source
+// generation advances or the source snapshot becomes incomplete.
+func (m *Manager) SetTrojanSidecarInvalidator(fn func(prev []TrojanSidecar, next subscriptions.Snapshot)) {
+	m.mu.Lock()
+	m.trojanSidecarInvalidator = fn
+	m.mu.Unlock()
+}
+
+// ObserveSourceSnapshot records the latest source generation and invalidates
+// any sidecars from older generations. The invalidator callback runs outside
+// the manager lock.
+func (m *Manager) ObserveSourceSnapshot(snap subscriptions.Snapshot) []TrojanSidecar {
+	m.mu.Lock()
+	changed := snap.Generation != m.sourceGeneration || snap.TrojanSourceIncomplete
+	var stale []TrojanSidecar
+	if changed {
+		for _, id := range m.trojanSidecarOrder {
+			if sc, ok := m.trojanSidecars[id]; ok {
+				stale = append(stale, sc)
+			}
+		}
+		m.trojanSidecars = nil
+		m.trojanSidecarOrder = nil
+	}
+	m.sourceGeneration = snap.Generation
+	inv := m.trojanSidecarInvalidator
+	m.mu.Unlock()
+	if changed && inv != nil {
+		inv(stale, snap)
+	}
+	return stale
+}
+
+// LatestTrojanSidecar returns the newest memory-only sidecar, if any.
+func (m *Manager) LatestTrojanSidecar() (TrojanSidecar, bool) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if len(m.trojanSidecarOrder) == 0 {
+		return TrojanSidecar{}, false
+	}
+	id := m.trojanSidecarOrder[len(m.trojanSidecarOrder)-1]
+	sc, ok := m.trojanSidecars[id]
+	return sc, ok
+}
+
+// SetTrojanSidecarPayload attaches derived in-memory metadata to a sidecar.
+// It returns false when the run is absent or no longer at the observed
+// generation.
+func (m *Manager) SetTrojanSidecarPayload(runID string, payload any) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	sc, ok := m.trojanSidecars[runID]
+	if !ok || sc.Generation != m.sourceGeneration {
+		return false
+	}
+	sc.Payload = payload
+	m.trojanSidecars[runID] = sc
+	return true
+}
+
+// RecordTrojanSidecar registers an in-memory sidecar only for the latest
+// succeeded persisted run and a complete source snapshot. It is intended for
+// integration wiring/tests that perform the same checks as executeRun.
+func (m *Manager) RecordTrojanSidecar(runID string, snap subscriptions.Snapshot) bool {
+	if snap.TrojanSourceIncomplete || runID == "" {
+		return false
+	}
+	runs := m.store.RunIndex()
+	if len(runs) == 0 || runs[0].ID != runID || runs[0].Status != "succeeded" {
+		return false
+	}
+	m.storeTrojanSidecar(runID, snap)
+	sc, ok := m.LatestTrojanSidecar()
+	return ok && sc.RunID == runID
+}
+
+// TrojanSidecarCount returns the number of live in-memory sidecars.
+func (m *Manager) TrojanSidecarCount() int {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return len(m.trojanSidecarOrder)
+}
+
+func (m *Manager) storeTrojanSidecar(runID string, snap subscriptions.Snapshot) {
+	if snap.TrojanSourceIncomplete {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if snap.Generation != m.sourceGeneration {
+		return
+	}
+	if m.trojanSidecars == nil {
+		m.trojanSidecars = map[string]TrojanSidecar{}
+	}
+	if _, exists := m.trojanSidecars[runID]; !exists {
+		m.trojanSidecarOrder = append(m.trojanSidecarOrder, runID)
+	}
+	m.trojanSidecars[runID] = TrojanSidecar{RunID: runID, Generation: snap.Generation, Snapshot: snap}
+	for len(m.trojanSidecarOrder) > maxTrojanSidecars {
+		oldest := m.trojanSidecarOrder[0]
+		m.trojanSidecarOrder = m.trojanSidecarOrder[1:]
+		delete(m.trojanSidecars, oldest)
+	}
+}
+
 func (m *Manager) SetSubCountFunc(fn func() int) {
 	m.mu.Lock()
 	m.subCountFunc = fn
+	m.mu.Unlock()
+}
+
+// SetLiveGroupProvider optionally supplies runtime group members without a
+// DAE API round trip (used by integration wiring/tests).
+func (m *Manager) SetLiveGroupProvider(fn func() map[string][]LiveMemberInfo) {
+	m.mu.Lock()
+	m.liveGroupProvider = fn
 	m.mu.Unlock()
 }
 
@@ -256,6 +396,15 @@ func (m *Manager) Disable() error {
 
 func (m *Manager) LiveGroupMembers() map[string][]LiveMemberInfo {
 	out := map[string][]LiveMemberInfo{}
+	m.mu.RLock()
+	provider := m.liveGroupProvider
+	m.mu.RUnlock()
+	if provider != nil {
+		if got := provider(); got != nil {
+			return got
+		}
+		return out
+	}
 	if m.daeClient == nil {
 		return out
 	}
@@ -394,11 +543,23 @@ func (m *Manager) executeRun(ctx context.Context, run *QualityRun, pol Policy, c
 
 	m.mu.RLock()
 	provider := m.nodeProvider
+	sourceProvider := m.sourceNodeProvider
 	m.mu.RUnlock()
 
 	var nodes []FeedNode
+	var sourceSnap subscriptions.Snapshot
+	sourceSnapValid := false
 	var err error
-	if provider != nil {
+	if sourceProvider != nil {
+		nodes, sourceSnap, err = sourceProvider(ctx)
+		if err != nil {
+			log.Printf("quality unified subscription provider error: %v", err)
+		} else {
+			sourceSnapValid = true
+			m.ObserveSourceSnapshot(sourceSnap)
+		}
+	}
+	if len(nodes) == 0 && provider != nil {
 		nodes, err = provider(ctx)
 		if err != nil {
 			log.Printf("quality unified subscription provider error: %v", err)
@@ -538,6 +699,9 @@ func (m *Manager) executeRun(ctx context.Context, run *QualityRun, pol Policy, c
 	m.mu.Unlock()
 	if !finish("succeeded", "") {
 		return
+	}
+	if sourceSnapValid {
+		m.storeTrojanSidecar(run.ID, sourceSnap)
 	}
 
 	m.mu.RLock()

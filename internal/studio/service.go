@@ -31,6 +31,9 @@ type Service struct {
 	rules     *RulesStore
 	geo       *GeoDataManager
 	last      *CandidateReport
+	// Memory-only Trojan invalidation diagnostics (never persisted).
+	lastTrojanStale     []TrojanStaleBinding
+	trojanInvalidations int
 }
 
 func NewService(cfg config.StudioConfig, subs *subscriptions.Manager, qm *quality.Manager, daeCli *dae.Client, dataDir ...string) *Service {
@@ -40,7 +43,7 @@ func NewService(cfg config.StudioConfig, subs *subscriptions.Manager, qm *qualit
 	}
 	dep := NewDeployer(cfg, WithDataDir(dd), WithDAEClient(daeCli))
 	rs := OpenRulesStore(dd)
-	return &Service{
+	svc := &Service{
 		cfg:      cfg,
 		subs:     subs,
 		quality:  qm,
@@ -50,6 +53,53 @@ func NewService(cfg config.StudioConfig, subs *subscriptions.Manager, qm *qualit
 		rules:    rs,
 		geo:      NewGeoDataManager(cfg, rs, qm, dep),
 	}
+	if qm != nil {
+		qm.SetTrojanSidecarInvalidator(func(prev []quality.TrojanSidecar, next subscriptions.Snapshot) {
+			svc.handleTrojanSidecarInvalidation(prev, next)
+		})
+	}
+	return svc
+}
+
+func (s *Service) handleTrojanSidecarInvalidation(prev []quality.TrojanSidecar, next subscriptions.Snapshot) {
+	var payload *trojanSidecarPayload
+	for _, sc := range prev {
+		if p, ok := sc.Payload.(*trojanSidecarPayload); ok && p != nil {
+			payload = p
+		}
+	}
+	var stale []TrojanStaleBinding
+	if payload != nil && len(payload.Bindings) > 0 {
+		srcExt, err := extractSourceTrojanStrict(next)
+		var nextInputs []TrojanNodeInput
+		if err == nil {
+			nextInputs = srcExt.Inputs
+		}
+		var nextSnap TrojanSnapshot
+		if ts, serr := BuildTrojanSnapshot(payload.LiveInputs, nextInputs); serr == nil {
+			nextSnap = ts
+		}
+		stale = InvalidateTrojanBindings(payload.Bindings, nextSnap)
+	}
+	s.mu.Lock()
+	s.lastTrojanStale = stale
+	s.trojanInvalidations++
+	s.mu.Unlock()
+}
+
+// LastTrojanStaleBindings returns the latest in-memory invalidation result.
+func (s *Service) LastTrojanStaleBindings() []TrojanStaleBinding {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return append([]TrojanStaleBinding(nil), s.lastTrojanStale...)
+}
+
+// TrojanInvalidationCount reports how many source-generation invalidation
+// callbacks have fired in this process.
+func (s *Service) TrojanInvalidationCount() int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.trojanInvalidations
 }
 
 func (s *Service) SetDeployer(d Deployer) {
@@ -198,7 +248,9 @@ func (s *Service) build(ctx context.Context) (CandidateReport, DeployPayload) {
 			livePatchedBase = liveText
 			fullConfig = liveText
 			if s.quality != nil {
+				certState := s.trojanCertState(liveText)
 				scores := verifiedScores(s.quality.Store(), liveText, nodes, time.Now())
+				enrichScoresCert(scores, certState)
 				review = &AIReview{}
 				fullConfig, groupDiffs, recs = s.managedCandidate(liveText, scores, review)
 				// Older results may only populate the historical retest list.
@@ -269,8 +321,23 @@ func (s *Service) build(ctx context.Context) (CandidateReport, DeployPayload) {
 		blockMsg = "配置校验未通过，请展开校验明细查看原因"
 	}
 
+	reportCertMode := ""
+	reportInsecure := false
+	for _, d := range groupDiffs {
+		if d.InsecureTLS {
+			reportInsecure = true
+		}
+		if d.CertMode != "" {
+			reportCertMode = d.CertMode
+		}
+	}
+	if reportInsecure {
+		reportCertMode = TrojanCertModeInsecure
+	}
 	report := CandidateReport{
 		AIReview:          review,
+		CertMode:          reportCertMode,
+		InsecureTLS:       reportInsecure,
 		GeneratedAt:       time.Now().Format(time.RFC3339),
 		ConfigMode:        configMode,
 		PublishMode:       publishMode,
@@ -339,6 +406,16 @@ func (s *Service) publish(ctx context.Context, trigger, revision string, reviewe
 	if trigger == "auto_safe" && rep.ConfigMode == subscriptions.ConfigModeFreshManaged {
 		return PublishResult{}, fmt.Errorf("新机模板仅允许手动发布")
 	}
+	if trigger == "auto_safe" {
+		if reason := autoSafeDiffGuardReason(rep.GroupDiffs); reason != "" && len(rep.Recommendations) == 0 {
+			log.Printf("studio auto_safe: publish blocked by downgrade guard (%s)", reason)
+			return PublishResult{Mode: s.cfg.DeployMode, ConfigMode: rep.ConfigMode, Trigger: trigger, Message: reason, At: time.Now().Format(time.RFC3339)}, fmt.Errorf("%s", reason)
+		}
+		if blocked, reason := s.autoSafeLiveGuard(ctx, rep.Recommendations); blocked {
+			log.Printf("studio auto_safe: publish blocked by downgrade guard (%s)", reason)
+			return PublishResult{Mode: s.cfg.DeployMode, ConfigMode: rep.ConfigMode, Trigger: trigger, Message: reason, At: time.Now().Format(time.RFC3339)}, fmt.Errorf("%s", reason)
+		}
+	}
 	if !rep.DeployReady {
 		msg := rep.DeployBlockMsg
 		if msg == "" && !rep.HasChanges {
@@ -404,6 +481,76 @@ func (s *Service) ResumeAuto() error {
 	})
 }
 
+// trojanCertState collects strict live/source proof metadata. Proof requires a
+// current in-process quality sidecar tied to the latest succeeded run; after a
+// restart no proof is inherited from disk.
+func (s *Service) trojanCertState(live string) trojanCertState {
+	st := trojanCertState{
+		AliasProto: map[string]string{},
+		Proof:      map[string]string{},
+	}
+	liveExt, err := extractLiveTrojanStrict(live)
+	if err != nil {
+		return st
+	}
+	st.ExtractOK = true
+	st.LiveAliases = liveExt
+	st.LiveInputs = liveExt.Inputs
+	st.AliasProto = liveExt.AliasProto
+	if s.quality == nil || s.subs == nil {
+		return st
+	}
+	snap := s.subs.CachedSnapshot()
+	s.quality.ObserveSourceSnapshot(snap)
+	side, ok := s.quality.LatestTrojanSidecar()
+	if !ok || side.Generation != snap.Generation || side.Snapshot.TrojanSourceIncomplete {
+		return st
+	}
+	runs := s.quality.Store().RunIndex()
+	if len(runs) == 0 || runs[0].Status != "succeeded" || runs[0].ID != side.RunID {
+		return st
+	}
+	proof, ts, _, err := buildTrojanProofFromSnapshot(live, side.Snapshot)
+	if err != nil {
+		return st
+	}
+	st.Proof = proof
+	st.Bindings = ts.Pairs
+	st.SourceSnap = side.Snapshot
+	st.ProofReady = true
+	s.quality.SetTrojanSidecarPayload(side.RunID, &trojanSidecarPayload{
+		Bindings:   ts.Pairs,
+		LiveInputs: liveExt.Inputs,
+	})
+	return st
+}
+
+const autoSafeLiveReadReason = "自动发布前无法重新读取线上配置，需人工复核"
+
+func autoSafeDiffGuardReason(diffs []GroupDiff) string {
+	for _, d := range diffs {
+		if d.Reason == autoSafeCertGuardReason {
+			return autoSafeCertGuardReason
+		}
+	}
+	return ""
+}
+
+func (s *Service) autoSafeLiveGuard(ctx context.Context, recs []quality.GroupRecommendation) (bool, string) {
+	if len(recs) == 0 {
+		return false, ""
+	}
+	s.mu.RLock()
+	dep := s.deployer
+	s.mu.RUnlock()
+	live, _, err := dep.ReadLiveConfig(ctx)
+	if err != nil {
+		return true, autoSafeLiveReadReason
+	}
+	st := s.trojanCertState(live)
+	return autoSafeBlocked(recs, st, nil)
+}
+
 // MaybeAutoPublish evaluates auto_safe guardrails after a scheduled quality run succeeds.
 func (s *Service) MaybeAutoPublish(ctx context.Context, run quality.QualityRun) (bool, string) {
 	s.autoMu.Lock()
@@ -435,6 +582,14 @@ func (s *Service) MaybeAutoPublish(ctx context.Context, run quality.QualityRun) 
 		return false, "需要最新完整的定时评测"
 	}
 	rep := s.Rebuild(ctx)
+	if reason := autoSafeDiffGuardReason(rep.GroupDiffs); reason != "" && len(rep.Recommendations) == 0 {
+		log.Printf("studio auto_safe: held for human review (%s)", reason)
+		return false, reason
+	}
+	if blocked, reason := s.autoSafeLiveGuard(ctx, rep.Recommendations); blocked {
+		log.Printf("studio auto_safe: downgrade guard blocked (%s)", reason)
+		return false, reason
+	}
 	if !rep.DeployReady {
 		return false, rep.DeployBlockMsg
 	}
