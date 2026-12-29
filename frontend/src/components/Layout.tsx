@@ -79,6 +79,7 @@ export function Layout({
   themeMode,
   onCycleTheme,
   connected,
+  daepulseVersion,
   daeVersion,
   streamState,
   admin,
@@ -89,6 +90,7 @@ export function Layout({
   themeMode: ThemeMode;
   onCycleTheme: () => void;
   connected: boolean;
+  daepulseVersion?: string;
   daeVersion?: string;
   streamState: 'connecting' | 'open' | 'error';
   admin: AdminControls;
@@ -152,6 +154,13 @@ export function Layout({
   const lockLabel = admin.isLanOpen ? '内网免密' : admin.unlocked ? '管理已解锁' : admin.canRead ? '观察者' : '访客';
   const themeInfo = THEME_META[themeMode];
   const ThemeIcon = themeInfo.icon;
+  const pulseRaw = (daepulseVersion || '').trim();
+  const pulseVersionLabel = pulseRaw
+    ? pulseRaw.startsWith('v') || pulseRaw.startsWith('V')
+      ? pulseRaw
+      : `v${pulseRaw}`
+    : 'unknown';
+  const sidebarVersionTitle = `DaePulse ${pulseVersionLabel}${daeVersion ? ` · dae ${daeVersion}` : ''}`;
 
   const onLockClick = () => {
     if (admin.isLanOpen) {
@@ -181,14 +190,14 @@ export function Layout({
           <div className="flex items-center gap-3 min-w-0">
             <div
               className="h-9 w-9 shrink-0 rounded-xl bg-gradient-to-br from-teal-500 to-teal-900 flex items-center justify-center text-teal-100 shadow-sm"
-              title={collapsed ? `DaePulse${daeVersion ? ` · dae ${daeVersion}` : ''}` : undefined}
+              title={collapsed ? sidebarVersionTitle : undefined}
             >
               <Activity className="h-5 w-5" />
             </div>
             {!collapsed && (
-              <div className="min-w-0">
+              <div className="min-w-0" title={sidebarVersionTitle}>
                 <div className="font-bold tracking-tight text-base truncate">DaePulse</div>
-                <div className="text-[11px] muted-text truncate">{daeVersion ? `dae ${daeVersion}` : '控制面'}</div>
+                <div className="text-[11px] muted-text truncate">{pulseVersionLabel}</div>
               </div>
             )}
           </div>
@@ -303,7 +312,7 @@ export function Layout({
           <div className="h-8 w-8 rounded-xl bg-gradient-to-br from-teal-500 to-teal-900 flex items-center justify-center text-teal-100">
             <Activity className="h-4 w-4" />
           </div>
-          <span className="font-bold text-sm">DaePulse</span>
+          <span className="font-bold text-sm" title={sidebarVersionTitle}>DaePulse</span>
           <StatusBadge tone={!admin.canRead ? 'neutral' : !connected ? 'bad' : streamState === 'open' ? 'good' : 'warn'}>
             {!admin.canRead ? '访客' : !connected ? '离线' : streamState === 'open' ? '在线' : '连接中'}
           </StatusBadge>

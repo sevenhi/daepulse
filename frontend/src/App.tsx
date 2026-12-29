@@ -44,8 +44,23 @@ export function App() {
   const active = admin.canRead && visible && admin.setupCompleted;
   const { tick, streamState } = useLiveStream(active);
   const [overview, setOverview] = useState<OverviewResponse | null>(null);
+  const [daepulseVersion, setDaepulseVersion] = useState('');
   const [telemetryError, setTelemetryError] = useState(false);
   const [telemetry, setTelemetry] = useState<TelemetrySummary | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    apiFetch<{ version?: string }>('/api/health')
+      .then((health) => {
+        if (!cancelled) setDaepulseVersion(typeof health?.version === 'string' ? health.version.trim() : '');
+      })
+      .catch(() => {
+        if (!cancelled) setDaepulseVersion('');
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const loadOverview = useCallback(() => {
     apiFetch<OverviewResponse>('/api/overview')
@@ -104,6 +119,7 @@ export function App() {
           themeMode={themeMode}
           onCycleTheme={cycleTheme}
           connected={connected}
+          daepulseVersion={daepulseVersion}
           daeVersion={overview?.dae_version}
           streamState={streamState}
           admin={admin}
