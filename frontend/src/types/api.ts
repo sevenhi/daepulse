@@ -595,3 +595,61 @@ export interface StudioRulesResponse {
   geodata: GeoDataConfig;
   available_nodes: string[];
 }
+
+export type SystemUpdateStatus =
+  | 'installed'
+  | 'latest'
+  | 'unknown'
+  | 'check_failed'
+  | 'up_to_date'
+  | 'update_available'
+  | 'not_checked';
+
+export interface SystemBinaryStatus {
+  path: string;
+  exists: boolean;
+  size_bytes: number;
+  modified_at?: string;
+}
+
+export interface SystemBackupItem {
+  size_bytes: number;
+  modified_at?: string;
+}
+
+export interface SystemBackupSummary {
+  directory: string;
+  prefix: string;
+  exists: boolean;
+  count: number;
+  latest_at?: string;
+  items: SystemBackupItem[];
+}
+
+export interface SystemComponentUpdate {
+  name: string;
+  installed_version: string;
+  installed_version_status: SystemUpdateStatus;
+  latest_version: string;
+  latest_version_status: SystemUpdateStatus;
+  status: SystemUpdateStatus;
+  checksum_material_available: boolean;
+  target_asset?: string;
+  checksum_asset?: string;
+  arch: string;
+  os: string;
+  binary: SystemBinaryStatus;
+  backup: SystemBackupSummary;
+  disk_free_bytes: number | null;
+}
+
+export interface SystemUpdatesResponse {
+  latest_version: string;
+  check_status: SystemUpdateStatus;
+  checksum_material_available: boolean;
+  rate_limited: boolean;
+  cooldown_remaining_seconds: number;
+  checked_at?: string;
+  daepulse: SystemComponentUpdate;
+  dae: SystemComponentUpdate;
+}

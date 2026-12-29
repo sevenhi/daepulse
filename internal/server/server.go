@@ -24,6 +24,7 @@ import (
 	"github.com/sevenhi/daepulse/internal/state"
 	"github.com/sevenhi/daepulse/internal/studio"
 	"github.com/sevenhi/daepulse/internal/subscriptions"
+	"github.com/sevenhi/daepulse/internal/systemupdates"
 	"github.com/sevenhi/daepulse/internal/telemetry"
 )
 
@@ -38,6 +39,7 @@ type Server struct {
 	quality   *quality.Manager
 	subs      *subscriptions.Manager
 	studio    *studio.Service
+	updates   systemUpdatesProvider
 	distFS    fs.FS
 	mux       *http.ServeMux
 	setupMu   sync.Mutex
@@ -129,6 +131,11 @@ func New(cfg *config.Config, st *state.Store, distFS fs.FS) *Server {
 		})
 	}
 
+	// Local diagnostics never perform an outbound /version call. No trusted
+	// in-process dae version cache exists yet, so dae reports "unknown" unless
+	// a caller explicitly requests release metadata with check=1.
+	updatesSvc := systemupdates.New(Version, nil)
+
 	s := &Server{
 		cfg:       cfg,
 		store:     st,
@@ -138,6 +145,7 @@ func New(cfg *config.Config, st *state.Store, distFS fs.FS) *Server {
 		quality:   qm,
 		subs:      subsMgr,
 		studio:    studioSvc,
+		updates:   updatesSvc,
 		distFS:    distFS,
 		mux:       http.NewServeMux(),
 	}
@@ -181,6 +189,9 @@ func (s *Server) routes() {
 	m.HandleFunc("GET /api/settings", s.requireAdmin(s.handleGetSettings))
 	m.HandleFunc("PUT /api/settings", s.requireAdmin(s.handleUpdateSettings))
 	m.HandleFunc("GET /api/audit", s.requireAdmin(s.handleAudit))
+
+	// Read-only system/core version diagnostics (Slice 1)
+	m.HandleFunc("GET /api/system/updates", s.requireAdmin(s.handleSystemUpdates))
 
 	// Overview & SSE & History
 	m.HandleFunc("GET /api/overview", s.requireRead(s.handleOverview))
