@@ -446,6 +446,106 @@ func TestExplicitCheckStatuses(t *testing.T) {
 		if res3.Daepulse.TargetAsset != "" || res3.Daepulse.Status != StatusUnknown || res3.Daepulse.ChecksumMaterialAvailable {
 			t.Fatalf("prerelease asset must not satisfy stable tag: %+v", res3.Daepulse)
 		}
+
+		// Reviewer counterexamples against installed 0.2.5 / release v0.2.6:
+		// all must be rejected by strict full-filename matching.
+		for _, badName := range []string{
+			"daepulse-v0.2.6-rc1-linux-arm64",
+			"daepulse-linux-arm64.v0.2.5",
+			"daepulse-linux-arm64.txt",
+		} {
+			sc, _ := newTestService(t)
+			configureReleaseServers(t, sc,
+				releaseBody("v0.2.6",
+					asset(badName, 123),
+					asset("SHA256SUMS", 456),
+				),
+				daeRelease("2026.12.05", true),
+			)
+			resc := sc.Get(context.Background(), true)
+			if resc.Daepulse.Status != StatusUnknown || resc.Daepulse.TargetAsset != "" || resc.Daepulse.ChecksumMaterialAvailable {
+				t.Fatalf("counterexample %q must be rejected: %+v", badName, resc.Daepulse)
+			}
+			if resc.Daepulse.Status == StatusUpdateAvailable {
+				t.Fatalf("counterexample %q must never claim update_available", badName)
+			}
+		}
+
+		// Valid positive names: archive suffixes, underscore separators, exact
+		// version segment, and .exe only for windows.
+		positiveCases := []struct {
+			name      string
+			component string
+			tag       string
+			arch      string
+			goos      string
+			asset     string
+			status    string
+		}{
+			{"unversioned_tar_gz", "daepulse", "v0.2.6", "arm64", "linux", "daepulse-linux-arm64.tar.gz", StatusUpdateAvailable},
+			{"unversioned_tgz", "daepulse", "v0.2.6", "arm64", "linux", "daepulse-linux-arm64.tgz", StatusUpdateAvailable},
+			{"unversioned_zip_dae", "dae", "2026.12.06", "arm64", "linux", "dae-linux-arm64.zip", StatusUpdateAvailable},
+			{"unversioned_zip_daepulse", "daepulse", "v0.2.6", "arm64", "linux", "daepulse-linux-arm64.zip", StatusUpdateAvailable},
+			{"versioned_underscore_tar_gz", "daepulse", "v0.2.6", "arm64", "linux", "daepulse_0.2.6_linux_arm64.tar.gz", StatusUpdateAvailable},
+			{"versioned_v_hyphen_plain", "daepulse", "v0.2.6", "arm64", "linux", "daepulse-v0.2.6-linux-arm64", StatusUpdateAvailable},
+			{"windows_exe", "daepulse", "v0.2.6", "amd64", "windows", "daepulse-windows-amd64.exe", StatusUpdateAvailable},
+		}
+		for _, tc := range positiveCases {
+			sp, _ := newTestService(t)
+			sp.arch = tc.arch
+			sp.goos = tc.goos
+			dpBody := daepulseRelease("v0.2.5", true)
+			daeBody := daeRelease("2026.12.05", true)
+			if tc.component == "daepulse" {
+				dpBody = releaseBody(tc.tag,
+					asset(tc.asset, 123),
+					asset("SHA256SUMS", 456),
+				)
+			} else {
+				daeBody = releaseBody(tc.tag,
+					asset(tc.asset, 321),
+					asset("checksums.txt", 654),
+				)
+			}
+			configureReleaseServers(t, sp, dpBody, daeBody)
+			resp := sp.Get(context.Background(), true)
+			got := resp.Daepulse
+			if tc.component == "dae" {
+				got = resp.Dae
+			}
+			if got.TargetAsset != tc.asset || got.Status != tc.status || !got.ChecksumMaterialAvailable {
+				t.Fatalf("positive case %s (%q) failed: %+v", tc.name, tc.asset, got)
+			}
+		}
+	})
+
+	t.Run("nil_dae_provider_explicit_check_is_safe_and_offline", func(t *testing.T) {
+		s := New("0.2.5", nil)
+		s.arch = testArch
+		s.goos = testOS
+		var hits atomic.Int32
+		dp, dae := newReleaseServers(t,
+			func(w http.ResponseWriter, r *http.Request) {
+				hits.Add(1)
+				_, _ = w.Write([]byte(daepulseRelease("v0.2.6", true)))
+			},
+			func(w http.ResponseWriter, r *http.Request) {
+				hits.Add(1)
+				_, _ = w.Write([]byte(daeRelease("2026.12.06", true)))
+			},
+		)
+		s.daepulseReleaseURL = dp.URL
+		s.daeReleaseURL = dae.URL
+		res := s.Get(context.Background(), true)
+		if hits.Load() != 2 {
+			t.Fatalf("explicit check should make exactly two release metadata requests, got %d", hits.Load())
+		}
+		if res.Daepulse.Status != StatusUpdateAvailable || res.Dae.InstalledVersion != StatusUnknown || res.Dae.Status != StatusUnknown {
+			t.Fatalf("nil dae provider explicit check should keep dae unknown: %+v", res)
+		}
+		if res.Dae.InstalledVersionStatus != StatusUnknown || res.Dae.ChecksumMaterialAvailable {
+			t.Fatalf("nil dae provider must not fabricate dae version/checksum: %+v", res.Dae)
+		}
 	})
 
 	t.Run("same_number_prerelease_to_stable", func(t *testing.T) {
@@ -643,6 +743,31 @@ func TestExplicitCheckStatuses(t *testing.T) {
 				}
 			})
 		}
+
+		t.Run("cross_origin_redirect_rejected", func(t *testing.T) {
+			s, _ := newTestService(t)
+			var targetHits atomic.Int32
+			target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				targetHits.Add(1)
+				_, _ = w.Write([]byte(daepulseRelease("v9.9.9", true)))
+			}))
+			defer target.Close()
+			var sourceHits atomic.Int32
+			src := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				sourceHits.Add(1)
+				http.Redirect(w, r, target.URL+"/second-hop", http.StatusFound)
+			}))
+			defer src.Close()
+			s.daepulseReleaseURL = src.URL + "/daepulse"
+			s.daeReleaseURL = src.URL + "/dae"
+			res := s.Get(context.Background(), true)
+			if res.Daepulse.Status != StatusCheckFailed || res.Dae.Status != StatusCheckFailed {
+				t.Fatalf("cross-origin redirect should be check_failed: %+v", res)
+			}
+			if sourceHits.Load() != 2 || targetHits.Load() != 0 {
+				t.Fatalf("cross-origin redirect must not be followed: source_hits=%d target_hits=%d", sourceHits.Load(), targetHits.Load())
+			}
+		})
 	})
 
 	t.Run("oversized_body_rejected", func(t *testing.T) {

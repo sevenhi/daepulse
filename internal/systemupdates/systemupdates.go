@@ -8,7 +8,6 @@ import (
 	"io"
 	"net/http"
 	"os"
-	"regexp"
 	"runtime"
 	"sort"
 	"strconv"
@@ -47,8 +46,6 @@ const (
 	releaseMetadataAccept     = "application/vnd.github+json"
 	daeVersionLookupTimeout   = 2 * time.Second
 )
-
-var assetBaseVersionRe = regexp.MustCompile(`(?i)(?:^|[-_])v?([0-9]+\.[0-9]+\.[0-9]+)`)
 
 type BinaryStatus struct {
 	Path       string `json:"path"`
@@ -373,23 +370,25 @@ type releaseAsset struct {
 
 func findTargetAsset(assets []releaseAsset, componentName, osName, arch, tag string, tagVer semver) (releaseAsset, bool) {
 	componentToken := strings.ToLower(strings.TrimSpace(componentName))
-	if componentToken == "" || osName == "" || arch == "" {
+	osToken := strings.ToLower(strings.TrimSpace(osName))
+	archToken := strings.ToLower(strings.TrimSpace(arch))
+	if componentToken != "daepulse" && componentToken != "dae" {
 		return releaseAsset{}, false
 	}
+	if osToken == "" || archToken == "" {
+		return releaseAsset{}, false
+	}
+	allowed := allowedTargetAssetNames(componentToken, osToken, archToken, tag, tagVer)
 	candidates := make([]releaseAsset, 0, 2)
 	for _, asset := range assets {
 		if asset.Size <= 0 {
 			continue
 		}
 		name := strings.ToLower(strings.TrimSpace(asset.Name))
-		if name == "" || isChecksumAssetName(name) || isSignatureAssetName(name) {
+		if name == "" {
 			continue
 		}
-		tokens := splitAssetTokens(name)
-		if !containsToken(tokens, componentToken) || !containsToken(tokens, osName) || !containsToken(tokens, arch) {
-			continue
-		}
-		if !assetVersionCompatible(name, tag, tagVer) {
+		if _, ok := allowed[name]; !ok {
 			continue
 		}
 		candidates = append(candidates, asset)
@@ -407,101 +406,70 @@ func findTargetAsset(assets []releaseAsset, componentName, osName, arch, tag str
 	return candidates[0], true
 }
 
-func splitAssetTokens(name string) []string {
-	return strings.FieldsFunc(name, func(r rune) bool {
-		return !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9')
-	})
+// allowedTargetAssetNames generates the complete, anchored set of valid
+// full-filename target patterns for one component/OS/arch/release tag:
+//
+//	<component><sep><os><sep><arch><suffix>
+//	<component><sep><version><sep><os><sep><arch><suffix>
+//
+// Separators are '-' or '_'. Suffixes are strictly allowlisted: no suffix
+// (plain binary), .tar.gz, .tgz, .zip, and .exe only for windows. Any extra
+// token, unknown version, unrecognized suffix, dot-version suffix, or
+// prerelease mismatch is rejected because the full lowercased filename must
+// equal one generated name exactly.
+func allowedTargetAssetNames(component, osName, arch, tag string, tagVer semver) map[string]struct{} {
+	allowed := map[string]struct{}{}
+	suffixes := []string{"", ".tar.gz", ".tgz", ".zip"}
+	if osName == "windows" {
+		suffixes = append(suffixes, ".exe")
+	}
+	seps := []string{"-", "_"}
+	addBase := func(base string) {
+		for _, suffix := range suffixes {
+			allowed[base+suffix] = struct{}{}
+		}
+	}
+	for _, sep1 := range seps {
+		for _, sep2 := range seps {
+			addBase(component + sep1 + osName + sep2 + arch)
+		}
+	}
+	for _, version := range releaseTagVersionVariants(tag, tagVer) {
+		for _, sep1 := range seps {
+			for _, sep2 := range seps {
+				for _, sep3 := range seps {
+					addBase(component + sep1 + version + sep2 + osName + sep3 + arch)
+				}
+			}
+		}
+	}
+	return allowed
 }
 
-func containsToken(tokens []string, want string) bool {
-	for _, token := range tokens {
-		if token == want {
-			return true
+func releaseTagVersionVariants(tag string, tagVer semver) []string {
+	variants := make([]string, 0, 5)
+	seen := map[string]bool{}
+	add := func(v string) {
+		v = strings.ToLower(strings.TrimSpace(v))
+		if v == "" || seen[v] {
+			return
 		}
+		seen[v] = true
+		variants = append(variants, v)
 	}
-	return false
-}
-
-func assetVersionCompatible(nameLower, tag string, tagVer semver) bool {
-	matches := assetBaseVersionRe.FindAllStringSubmatchIndex(nameLower, -1)
-	tokens := make([]string, 0, len(matches))
-	for _, match := range matches {
-		start, end := match[2], match[3]
-		if end < len(nameLower) {
-			next := nameLower[end]
-			if !(next == '-' || next == '_' || next == '.') {
-				continue
-			}
-		}
-		if !tagVer.hasPre && end < len(nameLower) && nameLower[end] == '-' {
-			seg := nameLower[end+1:]
-			if cut := strings.IndexAny(seg, "-_."); cut >= 0 {
-				seg = seg[:cut]
-			}
-			if isPrereleaseLabel(seg) {
-				return false
-			}
-		}
-		tokens = append(tokens, nameLower[start:end])
-	}
-	if len(tokens) == 0 {
-		return true // release naming omits version; component+OS+arch still bound
-	}
-	for _, token := range tokens {
-		v, ok := parseSemver(token)
-		if !ok || v.major != tagVer.major || v.minor != tagVer.minor || v.patch != tagVer.patch {
-			return false
-		}
-	}
+	raw := strings.ToLower(strings.TrimSpace(tag))
+	add(raw)
+	noV := strings.TrimPrefix(strings.TrimPrefix(raw, "v"), "v")
+	add(noV)
+	add("v" + noV)
+	core := fmt.Sprintf("%d.%d.%d", tagVer.major, tagVer.minor, tagVer.patch)
+	canonical := core
 	if tagVer.hasPre {
-		// If the asset names a version and the release is a prerelease, require
-		// the full prerelease tag spelling so a stable asset is not accepted.
-		full := strings.ToLower(strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(tag), "v"), "V"))
-		if !containsBoundarySubstring(nameLower, full) {
-			return false
-		}
+		canonical += "-" + strings.Join(tagVer.pre, ".")
 	}
-	return true
-}
-
-func containsBoundarySubstring(haystack, needle string) bool {
-	if needle == "" {
-		return false
-	}
-	offset := 0
-	for {
-		idx := strings.Index(haystack[offset:], needle)
-		if idx < 0 {
-			return false
-		}
-		idx += offset
-		beforeOK := idx == 0 || isAssetSeparator(haystack[idx-1])
-		afterIdx := idx + len(needle)
-		afterOK := afterIdx == len(haystack) || isAssetSeparator(haystack[afterIdx])
-		if beforeOK && afterOK {
-			return true
-		}
-		offset = idx + 1
-	}
-}
-
-func isAssetSeparator(b byte) bool {
-	return b == '-' || b == '_' || b == '.'
-}
-
-func isPrereleaseLabel(seg string) bool {
-	if seg == "" {
-		return false
-	}
-	if seg[0] >= '0' && seg[0] <= '9' {
-		return true
-	}
-	switch seg {
-	case "alpha", "beta", "rc", "pre", "preview", "dev", "nightly", "canary", "test":
-		return true
-	default:
-		return false
-	}
+	add(canonical)
+	add("v" + canonical)
+	return variants
 }
 
 func findChecksumAsset(assets []releaseAsset, targetName string) (string, bool) {
