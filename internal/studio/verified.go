@@ -21,6 +21,8 @@ func (s *Service) LabelScores(ctx context.Context, scores []quality.NodeScore) {
 		n.Alias = ""
 		n.ObservedAlias = ""
 		n.Identity = ""
+		n.CertMode = ""
+		n.InsecureTLS = false
 		n.Tags = slices.DeleteFunc(slices.Clone(n.Tags), func(tag string) bool {
 			return tag == "当前在线" || tag == "AI 推荐" || strings.HasPrefix(tag, "dae在线")
 		})
@@ -45,6 +47,8 @@ func (s *Service) LabelScores(ctx context.Context, scores []quality.NodeScore) {
 		observed[v.Binding] = v.Name
 	}
 	verified := verifiedScores(s.quality.Store(), live, nodes, now)
+	certState := s.trojanCertState(live)
+	enrichScoresCert(verified, certState)
 	current, _, _ := quality.MatchLiveGroups(verified, s.quality.LiveGroupMembers())
 	byKey := map[string]quality.NodeScore{}
 	for _, v := range verified {
@@ -59,6 +63,8 @@ func (s *Service) LabelScores(ctx context.Context, scores []quality.NodeScore) {
 			n.Evidence = bound.Evidence
 			n.InLiveGroups = current[n.Alias]
 			n.VerifiedAI = bound.BusinessReady && bound.AIReady
+			n.CertMode = bound.CertMode
+			n.InsecureTLS = bound.InsecureTLS
 			if len(n.InLiveGroups) > 0 {
 				n.Tags = append(n.Tags, "在用成员")
 			}
@@ -147,6 +153,13 @@ func (s *Service) managedCandidate(live string, scores []quality.NodeScore, outp
 		return live, nil, nil
 	}
 	pol := s.quality.Store().Policy()
+	certState := s.trojanCertState(live)
+	setDiffCert := func(d *GroupDiff, alias string, score quality.NodeScore) {
+		if mode, ok := certState.certModeFor(alias, score); ok {
+			d.CertMode = mode
+			d.InsecureTLS = mode == TrojanCertModeInsecure
+		}
+	}
 	byAlias := map[string]quality.NodeScore{}
 	for _, score := range scores {
 		byAlias[score.Name] = score
@@ -210,18 +223,31 @@ func (s *Service) managedCandidate(live string, scores []quality.NodeScore, outp
 		e := n.Evidence[r.Group]
 		detail += fmt.Sprintf(" · 业务连续通过 %d 个窗口，含晚高峰 · 首响应 P95 %d ms", e.Windows, e.P95)
 		if !e.Ready || r.Group == "ai_service" && !n.BusinessReady {
-			diffs = append(diffs, GroupDiff{Group: r.Group, Skipped: r.Added, Reason: fmt.Sprintf("保留原组 · AI 初筛 %d/3，缺少有效业务验证 · %s", n.AIStreak, detail)})
+			d := GroupDiff{Group: r.Group, Skipped: r.Added, Reason: fmt.Sprintf("保留原组 · AI 初筛 %d/3，缺少有效业务验证 · %s", n.AIStreak, detail)}
+			setDiffCert(&d, r.Added[0], n)
+			diffs = append(diffs, d)
 			continue
+		}
+		if pol.PublishMode == "auto_safe" {
+			if blocked, reason := autoSafeBlocked([]quality.GroupRecommendation{r}, certState, byAlias); blocked {
+				d := GroupDiff{Group: r.Group, Skipped: r.Added, Reason: reason}
+				setDiffCert(&d, r.Added[0], n)
+				diffs = append(diffs, d)
+				continue
+			}
 		}
 		if r.Group == "ai_service" {
 			detail += fmt.Sprintf(" · %d 个初筛窗口 · 5 项业务验证通过", n.AIStreak)
 		}
 		patched, ds, err := PatchManagedGroups(next, []quality.GroupRecommendation{r}, pol.PinnedAINodes)
 		if err != nil || len(ds) != 1 || len(ds[0].Skipped) > 0 || !slices.Equal(ds[0].Added, r.Added) || !slices.Equal(ds[0].Removed, r.Removed) || !sameMembers(r.Current, ds[0]) {
-			diffs = append(diffs, GroupDiff{Group: r.Group, Skipped: r.Added, Reason: "运行成员与配置不一致，保留原组"})
+			d := GroupDiff{Group: r.Group, Skipped: r.Added, Reason: "运行成员与配置不一致，保留原组"}
+			setDiffCert(&d, r.Added[0], n)
+			diffs = append(diffs, d)
 			continue
 		}
 		ds[0].Reason = detail
+		setDiffCert(&ds[0], r.Added[0], n)
 		accepted = append(accepted, r)
 		next = patched
 		diffs = append(diffs, ds[0])
