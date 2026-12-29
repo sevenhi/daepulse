@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -19,7 +20,16 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+type ProbeDetail struct {
+	Code  int    `json:"code"`
+	MS    int    `json:"ms"`
+	Error string `json:"error,omitempty"`
+}
+
 type NodeObservation struct {
+	Details       map[string]ProbeDetail
+	Business      BusinessHistory
+	Checks        map[string]bool
 	Name          string
 	Provider      string
 	Proto         string
@@ -36,12 +46,23 @@ type NodeObservation struct {
 	CheckedAt     string
 }
 
-func freeLocalPort() (int, error) {
+// Keep all ports bound until every proxy listener and relay in the batch
+// has been allocated. Releasing each immediately allows a later relay to
+// take the same loopback port before the core starts.
+type batchPorts []net.Listener
+
+func (p *batchPorts) release() {
+	for _, ln := range *p {
+		_ = ln.Close()
+	}
+	*p = nil
+}
+func (p *batchPorts) reserve() (int, error) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return 0, err
 	}
-	defer ln.Close()
+	*p = append(*p, ln)
 	return ln.Addr().(*net.TCPAddr).Port, nil
 }
 
@@ -60,6 +81,8 @@ func RunMihomoBatch(ctx context.Context, corePath string, dscp int, store *Store
 	}
 	relay := NewRelayPool(ctx, dscp)
 	defer relay.Close()
+	var ports batchPorts
+	defer ports.release()
 
 	tmpDir, err := os.MkdirTemp("", "daepulse-pq-*")
 	if err != nil {
@@ -81,7 +104,7 @@ func RunMihomoBatch(ctx context.Context, corePath string, dscp int, store *Store
 		if err != nil {
 			return nil, fmt.Errorf("relay setup failed: %w", err)
 		}
-		lp, err := freeLocalPort()
+		lp, err := ports.reserve()
 		if err != nil {
 			return nil, err
 		}
@@ -99,14 +122,14 @@ func RunMihomoBatch(ctx context.Context, corePath string, dscp int, store *Store
 	}
 
 	cfgData, err := yaml.Marshal(map[string]any{
-		"allow-lan":  false,
+		"allow-lan":    false,
 		"bind-address": "127.0.0.1",
-		"mode":       "rule",
-		"log-level":  "silent",
-		"ipv6":       false,
-		"proxies":    proxies,
-		"listeners":  listeners,
-		"rules":      []string{"MATCH,DIRECT"},
+		"mode":         "rule",
+		"log-level":    "silent",
+		"ipv6":         false,
+		"proxies":      proxies,
+		"listeners":    listeners,
+		"rules":        []string{"MATCH,DIRECT"},
 	})
 	if err != nil {
 		return nil, err
@@ -119,6 +142,7 @@ func RunMihomoBatch(ctx context.Context, corePath string, dscp int, store *Store
 	cmd := exec.CommandContext(ctx, corePath, "-d", tmpDir, "-f", cfgPath)
 	cmd.Stdout = io.Discard
 	cmd.Stderr = io.Discard
+	ports.release()
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("启动 mihomo 失败: %w", err)
 	}
@@ -170,6 +194,7 @@ func RunMihomoBatch(ctx context.Context, corePath string, dscp int, store *Store
 func makeProxyClient(port int, timeout time.Duration) *http.Client {
 	pu, _ := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", port))
 	return &http.Client{
+		CheckRedirect: noRedirect,
 		Transport: &http.Transport{
 			Proxy:               http.ProxyURL(pu),
 			DisableKeepAlives:   true,
@@ -254,10 +279,11 @@ func probeSingleNode(ctx context.Context, node FeedNode, port int, store *Store,
 	cInfo := makeProxyClient(port, 5*time.Second)
 	if code, _, body, err := timedReq(ctx, cInfo, http.MethodGet, "https://ipinfo.io/json", 4096); err == nil && code == 200 {
 		var info struct {
+			IP      string `json:"ip"`
 			Country string `json:"country"`
 			Org     string `json:"org"`
 		}
-		if json.Unmarshal(body, &info) == nil {
+		if json.Unmarshal(body, &info) == nil && store != nil && obs.ExitHash != "" && store.HashExitIP(info.IP) == obs.ExitHash {
 			obs.CountryIPInfo = strings.ToUpper(strings.TrimSpace(info.Country))
 			if strings.HasPrefix(info.Org, "AS") {
 				if sp := strings.IndexByte(info.Org, ' '); sp > 0 {
@@ -278,27 +304,34 @@ func probeSingleNode(ctx context.Context, node FeedNode, port int, store *Store,
 	// Stage 2C: AI probes (skip if primary country is excluded)
 	aiEligible := obs.CountryCF != "" && !excludedAI[obs.CountryCF] && (obs.CountryIPInfo == "" || !excludedAI[obs.CountryIPInfo])
 	if aiEligible {
-		okGPT, okAPI, okGemini, okCC := false, false, false, false
-		if code, tms, _, err := timedReq(ctx, c2, http.MethodHead, "https://chatgpt.com/", 0); err == nil && (code == 200 || code == 301 || code == 302) {
-			okGPT = true
-			samples = append(samples, tms)
+		obs.Checks = map[string]bool{}
+		obs.Details = map[string]ProbeDetail{}
+		obs.AIReady = true
+		for _, probe := range []struct {
+			name, url string
+			codes     []int
+		}{
+			{"ChatGPT", "https://chatgpt.com/", []int{200}},
+			{"OpenAI", "https://api.openai.com/v1/models", []int{401, 200}},
+			{"Gemini", "https://gemini.google.com/", []int{200}},
+			{"Cloud Code", "https://daily-cloudcode-pa.googleapis.com/", []int{404, 401, 200}},
+		} {
+			code, tms, _, err := timedReq(ctx, c2, http.MethodHead, probe.url, 0)
+			obs.Details[probe.name] = ProbeDetail{code, tms, classifyErr(err)}
+			ok := err == nil && slices.Contains(probe.codes, code)
+			obs.Checks[probe.name] = ok
+			if ok {
+				samples = append(samples, tms)
+			} else {
+				obs.AIReady = false
+			}
 		}
-		if code, tms, _, err := timedReq(ctx, c2, http.MethodHead, "https://api.openai.com/v1/models", 0); err == nil && (code == 401 || code == 200) {
-			okAPI = true
-			samples = append(samples, tms)
-		}
-		if code, tms, _, err := timedReq(ctx, c2, http.MethodHead, "https://gemini.google.com/", 0); err == nil && (code == 200 || code == 301 || code == 302) {
-			okGemini = true
-			samples = append(samples, tms)
-		}
-		if code, tms, _, err := timedReq(ctx, c2, http.MethodHead, "https://daily-cloudcode-pa.googleapis.com/", 0); err == nil && (code == 404 || code == 401 || code == 200) {
-			okCC = true
-			samples = append(samples, tms)
-		}
-		obs.AIReady = okGPT && okAPI && okGemini && okCC
 	}
 
 	obs.LatencyMS, obs.P95MS = calcStats(samples)
+	if store != nil && obs.CountryCF != "" && obs.CountryCF == obs.CountryIPInfo && obs.ASN != "" {
+		obs.Business = store.observeBusiness(ctx, node, port, obs.ExitHash)
+	}
 	return obs
 }
 

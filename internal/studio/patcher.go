@@ -131,19 +131,13 @@ func parseFilterNames(argStr string) []string {
 	return out
 }
 
-func resolveAlias(candidate string, exactSet map[string]bool, byKey map[string][]string) string {
+func resolveAlias(candidate string, exactSet map[string]bool) string {
 	c := strings.TrimSpace(candidate)
 	if c == "" {
 		return ""
 	}
 	if exactSet[c] {
 		return c
-	}
-	k := quality.CanonicalNodeKey(c)
-	if list := byKey[k]; len(list) == 1 {
-		return list[0]
-	} else if len(list) > 1 {
-		return list[0]
 	}
 	return ""
 }
@@ -159,13 +153,8 @@ func PatchManagedGroups(liveConfig string, recs []quality.GroupRecommendation, p
 
 	aliases := ExtractNodeAliases(liveConfig)
 	exactSet := make(map[string]bool, len(aliases))
-	byKey := map[string][]string{}
 	for _, a := range aliases {
 		exactSet[a] = true
-		k := quality.CanonicalNodeKey(a)
-		if k != "" {
-			byKey[k] = append(byKey[k], a)
-		}
 	}
 
 	pinnedSet := map[string]bool{}
@@ -210,6 +199,9 @@ func PatchManagedGroups(liveConfig string, recs []quality.GroupRecommendation, p
 				}
 				continue
 			}
+			if filterLineIdx >= 0 {
+				return liveConfig, nil, fmt.Errorf("分组包含多个非置顶筛选器")
+			}
 			if filterLineIdx < 0 {
 				filterLineIdx = i
 				filterIndent = m[1]
@@ -223,7 +215,7 @@ func PatchManagedGroups(liveConfig string, recs []quality.GroupRecommendation, p
 		var skipped []string
 		seen := map[string]bool{}
 		for _, cand := range rec.Proposed {
-			alias := resolveAlias(cand, exactSet, byKey)
+			alias := resolveAlias(cand, exactSet)
 			if alias == "" {
 				skipped = append(skipped, cand)
 				continue
@@ -365,11 +357,11 @@ func mapKeys(m map[string]bool) []string {
 }
 
 // SelectNodesForCustomGroup picks live-compatible node aliases for a user-defined group.
-func SelectNodesForCustomGroup(g CustomGroup, scores []quality.NodeScore, exactSet map[string]bool, byKey map[string][]string) (selected []string, pinned []string, skipped []string) {
+func SelectNodesForCustomGroup(g CustomGroup, scores []quality.NodeScore, exactSet map[string]bool) (selected []string, pinned []string, skipped []string) {
 	seen := map[string]bool{}
 	if g.Mode == "manual" {
 		for _, n := range g.ManualNodes {
-			alias := resolveAlias(n, exactSet, byKey)
+			alias := resolveAlias(n, exactSet)
 			if alias == "" {
 				skipped = append(skipped, n)
 				continue
@@ -398,7 +390,7 @@ func SelectNodesForCustomGroup(g CustomGroup, scores []quality.NodeScore, exactS
 
 	pinnedSet := map[string]bool{}
 	for _, p := range g.PinnedNodes {
-		alias := resolveAlias(p, exactSet, byKey)
+		alias := resolveAlias(p, exactSet)
 		if alias == "" {
 			skipped = append(skipped, p)
 			continue
@@ -426,7 +418,7 @@ func SelectNodesForCustomGroup(g CustomGroup, scores []quality.NodeScore, exactS
 		if exclude[ccCF] || exclude[ccIP] {
 			continue
 		}
-		if g.RequireAI && !s.AIReady {
+		if g.RequireAI && (!s.AIReady || !s.BusinessReady || s.GroupScores["ai_service"] <= 0) {
 			continue
 		}
 		if g.RequireStream && !s.StreamReady {
@@ -447,7 +439,7 @@ func SelectNodesForCustomGroup(g CustomGroup, scores []quality.NodeScore, exactS
 		if len(selected)+len(pinned) >= maxNodes {
 			break
 		}
-		alias := resolveAlias(c.Name, exactSet, byKey)
+		alias := resolveAlias(c.Name, exactSet)
 		if alias == "" || pinnedSet[alias] || seen[alias] {
 			continue
 		}
@@ -483,12 +475,8 @@ func PatchCustomGroups(cfgText string, groups []CustomGroup, scores []quality.No
 	}
 	aliases := ExtractNodeAliases(cfgText)
 	exactSet := make(map[string]bool, len(aliases))
-	byKey := map[string][]string{}
 	for _, a := range aliases {
 		exactSet[a] = true
-		if k := quality.CanonicalNodeKey(a); k != "" {
-			byKey[k] = append(byKey[k], a)
-		}
 	}
 
 	var diffs []GroupDiff
@@ -498,7 +486,7 @@ func PatchCustomGroups(cfgText string, groups []CustomGroup, scores []quality.No
 		if err != nil {
 			continue
 		}
-		selected, pinned, skipped := SelectNodesForCustomGroup(ng, scores, exactSet, byKey)
+		selected, pinned, skipped := SelectNodesForCustomGroup(ng, scores, exactSet)
 		effective := len(selected) + len(pinned)
 		if effective < ng.MinNodes || effective == 0 {
 			diffs = append(diffs, GroupDiff{

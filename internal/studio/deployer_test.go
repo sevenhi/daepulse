@@ -141,8 +141,8 @@ esac
 		Trigger:    "manual",
 		FullConfig: newCfg,
 	})
-	if err == nil || !pubRes.RolledBack {
-		t.Fatalf("expected auto-rollback on failed verification, got res=%+v err=%v", pubRes, err)
+	if err == nil || pubRes.RolledBack || pubRes.Steps[len(pubRes.Steps)-1].Status != "fail" {
+		t.Fatalf("failed recovery verification must not report healthy rollback, got res=%+v err=%v", pubRes, err)
 	}
 	restored, _ := os.ReadFile(cfgFile)
 	if string(restored) != oldCfg {
@@ -201,6 +201,12 @@ func TestFreshPublishAutoSyncsAPISecret(t *testing.T) {
 	var syncedSecret string
 	shouldPass := false
 	verifier := func(context.Context) ([]StepResult, bool) {
+		if daeCli.Endpoint().APISecret == "oldsecret" {
+			if seenDuringVerify == "" {
+				t.Fatal("expected candidate verification before recovery")
+			}
+			return []StepResult{{Name: "mock-recovery", Status: "ok"}}, true
+		}
 		seenDuringVerify = daeCli.Endpoint().APISecret
 		return []StepResult{{Name: "mock", Status: "ok"}}, shouldPass
 	}

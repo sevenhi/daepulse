@@ -3,8 +3,10 @@ package quality
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"os"
 	"os/exec"
@@ -350,11 +352,24 @@ func BuildSingBoxOutbound(n FeedNode, tag, relayHost string, relayPort int) (map
 
 // RunSingBoxBatch evaluates a batch of nodes via an isolated temporary sing-box process + DSCP relay.
 func RunSingBoxBatch(ctx context.Context, corePath string, dscp int, store *Store, policy Policy, batch []FeedNode) ([]NodeObservation, error) {
+	results, err := runSingBoxOnce(ctx, corePath, dscp, store, policy, batch)
+	if ctx.Err() == nil && errors.Is(err, errCoreStartup) {
+		log.Print("quality: sing-box 启动异常，重新分配端口并重试本批次")
+		return runSingBoxOnce(ctx, corePath, dscp, store, policy, batch)
+	}
+	return results, err
+}
+
+var errCoreStartup = errors.New("sing-box 启动异常")
+
+func runSingBoxOnce(ctx context.Context, corePath string, dscp int, store *Store, policy Policy, batch []FeedNode) ([]NodeObservation, error) {
 	if len(batch) == 0 {
 		return nil, nil
 	}
 	relay := NewRelayPool(ctx, dscp)
 	defer relay.Close()
+	var ports batchPorts
+	defer ports.release()
 
 	tmpDir, err := os.MkdirTemp("", "daepulse-sb-*")
 	if err != nil {
@@ -392,7 +407,7 @@ func RunSingBoxBatch(ctx context.Context, corePath string, dscp int, store *Stor
 			results[i] = NodeObservation{Name: n.Name, Provider: n.Provider, Proto: n.Proto, ErrorKind: "UNSUPPORTED", CheckedAt: nowStr}
 			continue
 		}
-		lp, err := freeLocalPort()
+		lp, err := ports.reserve()
 		if err != nil {
 			results[i] = NodeObservation{Name: n.Name, Provider: n.Provider, Proto: n.Proto, ErrorKind: "PORT", CheckedAt: nowStr}
 			continue
@@ -433,35 +448,33 @@ func RunSingBoxBatch(ctx context.Context, corePath string, dscp int, store *Stor
 	cmd := exec.CommandContext(ctx, corePath, "run", "-c", cfgPath)
 	cmd.Stdout = io.Discard
 	cmd.Stderr = io.Discard
+	ports.release()
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("启动 sing-box 失败: %w", err)
 	}
-	defer func() {
-		if cmd.Process != nil {
-			_ = cmd.Process.Kill()
-			_ = cmd.Wait()
+	done := make(chan struct{})
+	go func() { _ = cmd.Wait(); close(done) }()
+	defer func() { _ = cmd.Process.Kill(); <-done }()
+	deadline := time.NewTimer(10 * time.Second)
+	defer deadline.Stop()
+	for _, item := range runList {
+		for {
+			conn, e := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", item.port), 250*time.Millisecond)
+			if e == nil {
+				_ = conn.Close()
+				break
+			}
+			select {
+			case <-done:
+				return nil, fmt.Errorf("%w: 内核提前退出", errCoreStartup)
+			case <-deadline.C:
+				return nil, fmt.Errorf("%w: 监听端口超时", errCoreStartup)
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(120 * time.Millisecond):
+			}
 		}
-	}()
-
-	firstPort := runList[0].port
-	ready := false
-	deadline := time.Now().Add(10 * time.Second)
-	for time.Now().Before(deadline) {
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-		conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", firstPort), 250*time.Millisecond)
-		if err == nil {
-			_ = conn.Close()
-			ready = true
-			break
-		}
-		time.Sleep(150 * time.Millisecond)
 	}
-	if !ready {
-		return nil, fmt.Errorf("sing-box 监听端口启动超时")
-	}
-
 	excluded := map[string]bool{}
 	for _, cc := range policy.ExcludedAICountries {
 		excluded[strings.ToUpper(strings.TrimSpace(cc))] = true
@@ -476,5 +489,10 @@ func RunSingBoxBatch(ctx context.Context, corePath string, dscp int, store *Stor
 		}(item)
 	}
 	wg.Wait()
+	select {
+	case <-done:
+		return nil, fmt.Errorf("sing-box 评测期间退出，丢弃本批次")
+	default:
+	}
 	return results, nil
 }

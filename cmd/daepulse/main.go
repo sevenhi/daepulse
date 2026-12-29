@@ -22,6 +22,7 @@ func main() {
 	addr := flag.String("addr", "", "listen address override (e.g. 0.0.0.0:8765)")
 	dataDir := flag.String("data-dir", "", "data directory override for state.json and audit.jsonl")
 	showVersion := flag.Bool("version", false, "print version and exit")
+	review := flag.Bool("review-nodes", false, "review existing local node scores without starting services")
 	flag.Parse()
 
 	if *showVersion {
@@ -33,6 +34,12 @@ func main() {
 	if err != nil {
 		log.Fatalf("load config: %v", err)
 	}
+	if *review {
+		if err := server.ReviewNodes(cfg, os.Stdout); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 	st, err := state.Open(cfg.ResolvedDataDir())
 	if err != nil {
 		log.Fatalf("open state store: %v", err)
@@ -43,6 +50,8 @@ func main() {
 	}
 
 	srv := server.New(cfg, st, distFS)
+	stopQuality := watchQuality(srv)
+	defer stopQuality()
 	httpSrv := &http.Server{
 		Addr:              cfg.ListenAddr(),
 		Handler:           srv.Handler(),

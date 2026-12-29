@@ -117,29 +117,33 @@ func TestScorerAIExclusionAndHysteresis(t *testing.T) {
 	}
 	us1 := ApplyObservation(nil, NodeObservation{
 		Name: "US_1", Alive: true, LatencyMS: 180, P95MS: 220,
-		CountryCF: "US", CountryIPInfo: "US", ASN: "AS1", AIReady: true, StreamReady: true, CheckedAt: "2026-12-26T03:00:00Z",
+		ExitHash: "test", CountryCF: "US", CountryIPInfo: "US", ASN: "AS1", AIReady: true, StreamReady: true, CheckedAt: "2026-12-26T03:00:00Z",
 	}, pol)
 	us2 := ApplyObservation(nil, NodeObservation{
 		Name: "US_2", Alive: true, LatencyMS: 200, P95MS: 240,
-		CountryCF: "US", CountryIPInfo: "US", ASN: "AS1", AIReady: true, StreamReady: true, CheckedAt: "2026-12-26T03:00:00Z",
+		ExitHash: "test", CountryCF: "US", CountryIPInfo: "US", ASN: "AS1", AIReady: true, StreamReady: true, CheckedAt: "2026-12-26T03:00:00Z",
 	}, pol)
 	us3 := ApplyObservation(nil, NodeObservation{
 		Name: "US_3", Alive: true, LatencyMS: 260, P95MS: 300,
-		CountryCF: "US", CountryIPInfo: "US", ASN: "AS2", AIReady: true, StreamReady: true, CheckedAt: "2026-12-26T03:00:00Z",
+		ExitHash: "test", CountryCF: "US", CountryIPInfo: "US", ASN: "AS2", AIReady: true, StreamReady: true, CheckedAt: "2026-12-26T03:00:00Z",
 	}, pol)
 	pinned := ApplyObservation(nil, NodeObservation{
-		Name: "SELF_SG_GCP_01", Alive: true, LatencyMS: 300, P95MS: 350,
-		CountryCF: "SG", CountryIPInfo: "SG", ASN: "AS15169", AIReady: true, CheckedAt: "2026-12-26T03:00:00Z",
+		Name: "SYNTH_NODE_06", Alive: true, LatencyMS: 300, P95MS: 350,
+		CountryCF: "SG", CountryIPInfo: "SG", ASN: "AS64512", AIReady: true, CheckedAt: "2026-12-26T03:00:00Z",
 	}, pol)
 	// Hysteresis: failing node triggers recommendation while keeping pinned node
 	badCur := ApplyObservation(nil, NodeObservation{
 		Name: "BAD_OLD", Alive: false, ErrorKind: "TIMEOUT", CheckedAt: "2026-12-26T03:00:00Z",
 	}, pol)
 	badCur.ConsecFails = 2
+	for _, n := range []*NodeScore{&us1, &us2, &us3} {
+		n.BusinessReady = true
+		n.Evidence = map[string]Assessment{"ai_service": {Ready: true}}
+	}
 
 	recs := ComputeRecommendations(
 		[]NodeScore{hk, us1, us2, us3, pinned, badCur},
-		map[string][]string{"ai_service": {"SELF_SG_GCP_01", "BAD_OLD"}},
+		map[string][]string{"ai_service": {"SYNTH_NODE_06", "BAD_OLD"}},
 		pol,
 	)
 	if len(recs) != 1 || recs[0].Group != "ai_service" {
@@ -147,7 +151,7 @@ func TestScorerAIExclusionAndHysteresis(t *testing.T) {
 	}
 	foundPinned := false
 	for _, n := range recs[0].Proposed {
-		if n == "SELF_SG_GCP_01" {
+		if n == "SYNTH_NODE_06" {
 			foundPinned = true
 		}
 		if n == "HK_Fast" {
@@ -155,7 +159,7 @@ func TestScorerAIExclusionAndHysteresis(t *testing.T) {
 		}
 	}
 	if !foundPinned {
-		t.Fatalf("expected pinned node SELF_SG_GCP_01 preserved, got %v", recs[0].Proposed)
+		t.Fatalf("expected pinned node SYNTH_NODE_06 preserved, got %v", recs[0].Proposed)
 	}
 }
 

@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 
 	"github.com/sevenhi/daepulse/internal/config"
@@ -156,16 +157,39 @@ func (s *Store) SavePolicy(p Policy) error {
 	return nil
 }
 
+// The binding is stored only in local scores.json, never in an API response.
+type storedScore struct {
+	NodeScore
+	Key     string          `json:"binding,omitempty"`
+	Windows BusinessHistory `json:"business_windows,omitempty"`
+}
+
+func (s *Store) Binding(n FeedNode) string {
+	uri, _, _ := strings.Cut(n.URI, "#")
+	if n.SourceID == "" || uri == "" || len(n.Raw) == 0 {
+		return ""
+	}
+	raw, err := json.Marshal([]any{"node-v1", n.SourceID, n.Proto, n.Server, n.Port, uri, n.Raw})
+	if err != nil {
+		return ""
+	}
+	h := hmac.New(sha256.New, s.exitKey)
+	h.Write(raw)
+	return hex.EncodeToString(h.Sum(nil))
+}
+
 func (s *Store) loadScores() {
 	raw, err := os.ReadFile(s.scoresPath)
 	if err != nil {
 		return
 	}
-	var list []NodeScore
+	var list []storedScore
 	if json.Unmarshal(raw, &list) == nil {
 		m := make(map[string]NodeScore, len(list))
 		for _, n := range list {
-			m[n.Name] = n
+			n.Binding = n.Key
+			n.Business = n.Windows
+			m[n.Name] = n.NodeScore
 		}
 		s.scores = m
 	}
@@ -198,9 +222,9 @@ func (s *Store) ScoresMap() map[string]NodeScore {
 }
 
 func (s *Store) SaveScores(m map[string]NodeScore) error {
-	list := make([]NodeScore, 0, len(m))
+	list := make([]storedScore, 0, len(m))
 	for _, n := range m {
-		list = append(list, n)
+		list = append(list, storedScore{n, n.Binding, n.Business})
 	}
 	sort.Slice(list, func(i, j int) bool { return list[i].Name < list[j].Name })
 	s.mu.Lock()
