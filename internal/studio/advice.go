@@ -22,15 +22,17 @@ type AIReview struct {
 	Candidates []ReviewRow `json:"candidates"`
 }
 type ReviewRow struct {
-	Name    string  `json:"name"`
-	Reason  string  `json:"reason"`
-	Country string  `json:"country,omitempty"`
-	ASN     string  `json:"asn,omitempty"`
-	Score   float64 `json:"score"`
-	P95     int     `json:"p95"`
-	Streak  int     `json:"streak"`
-	Seen    int     `json:"seen,omitempty"`
-	Moving  int     `json:"moving,omitempty"`
+	Name        string  `json:"name"`
+	Reason      string  `json:"reason"`
+	Country     string  `json:"country,omitempty"`
+	ASN         string  `json:"asn,omitempty"`
+	Score       float64 `json:"score"`
+	P95         int     `json:"p95"`
+	Streak      int     `json:"streak"`
+	Seen        int     `json:"seen,omitempty"`
+	Moving      int     `json:"moving,omitempty"`
+	CertMode    string  `json:"cert_mode,omitempty"`
+	InsecureTLS bool    `json:"insecure_tls,omitempty"`
 }
 
 func reviewAI(scores []quality.NodeScore, members []quality.LiveMemberInfo, pol quality.Policy, household Household) AIReview {
@@ -48,7 +50,7 @@ func reviewAI(scores []quality.NodeScore, members []quality.LiveMemberInfo, pol 
 		}
 	}
 	row := func(n quality.NodeScore) ReviewRow {
-		return ReviewRow{Name: n.Name, Country: n.CountryCF, ASN: n.ASN, Score: n.GroupScores["ai_service"], P95: n.P95MS, Streak: n.AIStreak}
+		return ReviewRow{Name: n.Name, Country: n.CountryCF, ASN: n.ASN, Score: n.GroupScores["ai_service"], P95: n.P95MS, Streak: n.AIStreak, CertMode: n.CertMode, InsecureTLS: n.InsecureTLS}
 	}
 	current, exits, asns, countries := map[string]bool{}, map[string]bool{}, map[string]int{}, map[string]bool{}
 	for _, m := range members {

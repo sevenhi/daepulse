@@ -76,6 +76,17 @@ func New(cfg *config.Config, st *state.Store, distFS fs.FS) *Server {
 				return out, nil
 			}
 			qm.SetNodeProvider(func(ctx context.Context) ([]quality.FeedNode, error) { return toFeed(subsMgr.MergedNodes(ctx)) })
+			qm.SetSourceNodeProvider(func(ctx context.Context) ([]quality.FeedNode, subscriptions.Snapshot, error) {
+				snap, err := subsMgr.Snapshot(ctx)
+				if err != nil {
+					return nil, snap, err
+				}
+				feeds, err := toFeed(snap.MergedNodes, nil)
+				if err != nil {
+					return nil, snap, err
+				}
+				return feeds, snap, nil
+			})
 			qm.SetWatchProvider(func() ([]quality.FeedNode, error) { return toFeed(subsMgr.CachedNodes()) })
 		}
 		qm.Start()
