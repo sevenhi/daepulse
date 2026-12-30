@@ -1,8 +1,10 @@
 package upgrade
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"reflect"
 	"slices"
 	"syscall"
 	"time"
@@ -28,21 +30,35 @@ func (m *machine) healthy(s record, p proof, original bool) bool {
 		if e != nil || id != s.Live {
 			return false
 		}
-		web, e := p.check(m.keys, data, "0.0.0", m.arch)
+		web, e := p.check(m.recoveryKeys, data, "0.0.0", m.arch)
 		if e != nil {
 			return false
 		}
-		health := o.Get("/api/health")
+		if m.access("GET", o.SHA, "/api/health", true, false) != 200 {
+			return false
+		}
+		get := func(path string) reply {
+			code := route("GET", path, false, web)
+			if code == 423 {
+				return reply{Code: 423}
+			}
+			r := o.Get(path)
+			if r.Code != code {
+				return reply{Code: 423}
+			}
+			return r
+		}
+		health := get("/api/health")
 		var h struct{ Version string }
 		if health.Code != 200 || json.Unmarshal(health.Body, &h) != nil || h.Version != p.Version {
 			return false
 		}
 		for _, path := range []string{"/api/system/updates", "/api/overview", "/api/system/upgrade/status"} {
-			if o.Get(path).Code != 401 {
+			if get(path).Code != 401 {
 				return false
 			}
 		}
-		if !webOK(web, o.Get) {
+		if !webOK(web, get) {
 			return false
 		}
 	}
@@ -53,7 +69,7 @@ func (m *machine) oldDisk(s record) bool {
 	if e != nil || id != s.Original {
 		return false
 	}
-	_, e = s.Old.check(m.keys, data, "0.0.0", m.arch)
+	_, e = s.Old.check(m.recoveryKeys, data, "0.0.0", m.arch)
 	return e == nil
 }
 func (m *machine) fail(s *record) error {
@@ -89,6 +105,9 @@ func (m *machine) observeParent(job string) error {
 		m.gate.release()
 		return nil
 	}
+	if !s.Phase.open() && !m.env.now().Before(s.BootUntil) {
+		return m.fail(&s)
+	}
 	if s.Phase != armed || m.env.alive(s.Worker.Proc) {
 		return busy
 	}
@@ -114,9 +133,16 @@ func (m *machine) execute(a ack) error {
 		m.env.advance(wait)
 	}
 	// Re-read both signed artifacts from pinned identities immediately before stop.
-	backup, _, e := m.readBackup(s.Job)
+	o := m.env.observe()
+	if o.Panel != s.Parent || o.Exe != s.Original || o.SHA != s.Old.SHA {
+		return m.fail(&s)
+	}
+	backup, _, e := m.boundBackup(s)
 	if e != nil || backup.SHA != s.Old.SHA || !m.oldDisk(s) || !m.staged(s) {
 		return m.finishOld(&s, recovered)
+	}
+	if m.v.sealed(s) || !m.env.now().Before(s.BootUntil) {
+		return m.fail(&s)
 	}
 	if !m.env.stop(s.Parent, 15*time.Second) || m.env.alive(s.Parent) || !m.env.quiet() {
 		return m.finishOld(&s, refused)
@@ -127,8 +153,11 @@ func (m *machine) execute(a ack) error {
 	if e = m.persist(&s, switching); e != nil {
 		return e
 	}
-	if !m.oldDisk(s) || !m.staged(s) {
+	if _, _, err := m.boundBackup(s); err != nil || !m.env.quiet() || !m.oldDisk(s) || !m.staged(s) {
 		return m.rollback(&s)
+	}
+	if m.v.sealed(s) || !m.env.now().Before(s.BootUntil) {
+		return m.fail(&s)
 	}
 	if e = m.replace(s.stage()); e != nil {
 		return m.rollback(&s)
@@ -158,7 +187,7 @@ func (m *machine) verifyLive(s *record, old bool, end phase) error {
 	}
 	data, id, e := m.v.read("panel", 0555)
 	if e == nil && id == s.Live {
-		if _, e = p.check(m.keys, data, "0.0.0", m.arch); e == nil && m.env.start(p, id) && m.healthy(*s, p, false) {
+		if _, e = p.check(m.recoveryKeys, data, "0.0.0", m.arch); e == nil && m.startChecked(s, p, id) && m.healthy(*s, p, false) {
 			if e = m.finish(s, end); e != nil {
 				return e
 			}
@@ -175,11 +204,20 @@ func (m *machine) rollback(s *record) error {
 	if e := m.persist(s, rolling); e != nil {
 		return e
 	}
-	p, data, e := m.readBackup(s.Job)
+	p, data, e := m.boundBackup(*s)
 	if e != nil || p.SHA != s.Old.SHA || p.Version != s.Old.Version {
 		return m.fail(s)
 	}
-	if !m.env.quiet() && !m.env.stop(m.env.observe().Panel, 15*time.Second) || !m.env.quiet() {
+	if m.v.sealed(*s) || !m.env.now().Before(s.BootUntil) || !m.ownedDisk(*s) {
+		return m.fail(s)
+	}
+	if !m.env.quiet() {
+		o := m.env.observe()
+		if !s.Started.valid() || o.Panel != s.Started || o.Exe != s.Stage || o.SHA != s.Next.SHA || !m.env.stop(s.Started, 15*time.Second) || !m.env.quiet() {
+			return m.fail(s)
+		}
+	}
+	if !m.env.quiet() {
 		return m.fail(s)
 	}
 	_, _, e = m.v.read("panel", 0555)
@@ -191,7 +229,11 @@ func (m *machine) rollback(s *record) error {
 	if e != nil {
 		return m.fail(s)
 	}
-	if m.replace(name) != nil {
+	s.Restore = id
+	if m.v.save(*s) != nil {
+		return m.fail(s)
+	}
+	if _, _, err := m.boundBackup(*s); err != nil || !m.env.quiet() || !m.ownedDisk(*s) || m.v.sealed(*s) || !m.env.now().Before(s.BootUntil) || m.replace(name) != nil {
 		m.v.remove(name, id, 0555)
 		return m.fail(s)
 	}
@@ -206,6 +248,16 @@ func (m *machine) rollback(s *record) error {
 // last process was killed without running a defer. No automatic unlock.
 func (m *machine) watch() error {
 	l, e := m.v.lock()
+	if e == busy {
+		s, err := m.v.load()
+		if err == nil && !s.Phase.open() && !m.env.now().Before(s.BootUntil) {
+			if _, err = m.v.create("failed-"+s.Nonce, []byte(manual), 0600); err != nil && !m.v.sealed(s) {
+				return busy
+			}
+			return denied
+		}
+		return busy
+	}
 	if e != nil {
 		return e
 	}
@@ -223,7 +275,7 @@ func (m *machine) watch() error {
 	if s.Attempts >= 3 && !m.env.alive(s.Worker.Proc) {
 		return m.fail(&s)
 	}
-	if s.Phase == boot && !m.env.now().Before(s.BootUntil) {
+	if !m.env.now().Before(s.BootUntil) {
 		return m.fail(&s)
 	}
 	return busy
@@ -244,7 +296,11 @@ func (m *machine) recover(job string, x executor) error {
 	if s.Phase.open() {
 		return nil
 	}
-	if !x.valid() || !m.env.upgrader(x) {
+	base, ready := m.env.baseline()
+	if !m.env.now().Before(s.BootUntil) {
+		return m.fail(&s)
+	}
+	if x.Proc.Boot != base.Dae.Boot || !x.valid() || !m.env.upgrader(x) {
 		return denied
 	}
 	resume := s.Phase == boot && s.Worker == x
@@ -268,23 +324,33 @@ func (m *machine) recover(job string, x executor) error {
 		s.Attempts++
 		s.Worker = x
 		s.History = append(s.History, x.id())
-		s.BootUntil = m.env.now().Add(60 * time.Second)
+
 		if e = m.persist(&s, boot); e != nil {
 			return e
 		}
 	}
-	base, ready := m.env.baseline()
+
 	if !m.env.now().Before(s.BootUntil) {
 		return m.fail(&s)
 	}
 	if !ready {
 		return deferred
 	}
-	if !base.valid() || base.Config != s.Base.Config || base.Listen != s.Base.Listen || base.Dae.Boot == s.Base.Dae.Boot && base.Dae != s.Base.Dae {
+	if !base.valid() || base.Config != s.Base.Config || base.Listen != s.Base.Listen {
+		return m.fail(&s)
+	}
+	if base.Dae.Boot == s.Base.Dae.Boot && base.Dae != s.Base.Dae {
+		// Drift disqualifies the update. Pin the independently healthy daemon
+		// only for restoring the signed old image with unchanged configuration.
+		s.Base = base
 		return m.rollback(&s)
 	}
 	s.Base = base
 	data, id, e := m.v.read("panel", 0555)
+	if e == nil && id == s.Restore && digest(data) == s.Old.SHA {
+		s.Live = id
+		return m.verifyLive(&s, true, rolled)
+	}
 	if s.Resume == rolling || s.Resume == restoring && s.Live != s.Stage {
 		return m.rollback(&s)
 	}
@@ -324,7 +390,7 @@ func (m *machine) startup(expected proof, deadline time.Time) error {
 	if e != nil {
 		return denied
 	}
-	if _, e = expected.check(m.keys, data, "0.0.0", m.arch); e != nil {
+	if _, e = expected.check(m.recoveryKeys, data, "0.0.0", m.arch); e != nil {
 		return denied
 	}
 	if !m.env.quiet() {
@@ -338,4 +404,49 @@ func (m *machine) startup(expected proof, deadline time.Time) error {
 		return denied
 	}
 	return nil
+}
+
+func (m *machine) boundBackup(s record) (proof, []byte, error) {
+	raw, _, e := m.v.read(s.backup()+".json", 0600)
+	var md metadata
+	if e != nil || json.Unmarshal(raw, &md) != nil || md.Job != s.Job || md.Original != s.Original || md.Copy != s.Backup || !reflect.DeepEqual(md.Old, s.Old) {
+		return proof{}, nil, denied
+	}
+	data, id, e := m.v.read(s.backup(), 0555)
+	if e != nil || id != s.Backup {
+		return proof{}, nil, denied
+	}
+	_, e = s.Old.check(m.recoveryKeys, data, "0.0.0", m.arch)
+	return s.Old, data, e
+}
+func (m *machine) ownedDisk(s record) bool {
+	_, id, e := m.v.read("panel", 0555)
+	return errors.Is(e, syscall.ENOENT) || e == nil && (id == s.Stage || id == s.Original || id == s.Restore || id == s.Live)
+}
+func (m *machine) startChecked(s *record, p proof, id fileID) bool {
+	if !m.env.quiet() && (!s.Started.valid() || s.Started != m.env.instance()) {
+		return false
+	}
+	if !m.env.start(p, id) {
+		return false
+	}
+	s.Started = m.env.instance()
+	return s.Started.valid() && m.v.save(*s) == nil
+}
+
+// Independent observer runs outside the executor. The supervisor supplies
+// cancellation for shutdown. Contention is retried without renewing the job.
+func (m *machine) supervise(ctx context.Context) error {
+	tick := time.NewTicker(20 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-tick.C:
+			if e := m.watch(); e != busy {
+				return e
+			}
+		}
+	}
 }

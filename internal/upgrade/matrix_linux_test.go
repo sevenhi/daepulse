@@ -140,7 +140,7 @@ func TestMatrix(t *testing.T) {
 			for i := range f.base.Config {
 				f.base.Config[i] = digest([]byte{byte(i)})
 			}
-			m := &machine{v: v, keys: []ed25519.PublicKey{pub}, arch: "amd64", env: f}
+			m := &machine{dispatch: sendAck(f), recoveryKeys: []ed25519.PublicKey{pub}, v: v, keys: []ed25519.PublicKey{pub}, arch: "amd64", env: f}
 			b := binding{"session", "upgrade", target.SHA, old.Version, randomID()}
 			r := request{b, m.gate.issue(b, f.now()), origin, true, old, target, next, f.panel, f.base}
 			fn(t, m, f, r)
@@ -280,6 +280,16 @@ func TestMatrix(t *testing.T) {
 				t.Fatal("not killed")
 			}
 			m.fault = nil
+			loc := m.v.locate(r.Bind.Job)
+			m.v.close()
+			reopened, err := reopen(loc)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer reopened.close()
+			// Drop all parent, gate and admission state. Only the independent
+			// historical verifier and supervisor locator survive this restart.
+			m = &machine{v: reopened, env: f, arch: "amd64", recoveryKeys: []ed25519.PublicKey{pub}}
 			f.panel = process{}
 			if point == "damaged" {
 				path := m.v.dir.Name() + "/panel"
@@ -308,6 +318,22 @@ func TestMatrix(t *testing.T) {
 						}
 						return nil
 					}
+					if i == 2 {
+						after := m.fault
+						m.fault = func(p string) error {
+							if p == "before:boot_recovering" {
+								return denied
+							}
+							return nil
+						}
+						m.recover(r.Bind.Job, x)
+						if state(t, m, boot).Attempts != 2 {
+							t.Fatal("early budget consumption")
+						}
+						m.fault = after
+						x.Proc.Ticks++
+						f.worker = x
+					}
 					m.recover(r.Bind.Job, x)
 					s := state(t, m, boot)
 					if s.Attempts != i+1 {
@@ -318,12 +344,12 @@ func TestMatrix(t *testing.T) {
 					f.worker = x
 				}
 				m.fault = nil
-				m.watch()
+				autoSeal(t, m)
 				state(t, m, manual)
 				return
 			}
 			if f.delayed {
-				if m.recover(r.Bind.Job, x) != deferred || m.access(old.SHA, "/", true, false) != 423 {
+				if m.recover(r.Bind.Job, x) != deferred || m.access("GET", old.SHA, "/", true, false) != 423 {
 					t.Fatal("handoff")
 				}
 				if point == "boot-timeout" {
@@ -381,6 +407,7 @@ func TestMatrix(t *testing.T) {
 				os.WriteFile(path, next, 0555)
 				os.Chmod(path, 0555)
 				m.execute(a)
+				state(t, m, manual)
 				if f.stops != 0 {
 					t.Fatal()
 				}
@@ -414,7 +441,7 @@ func TestMatrix(t *testing.T) {
 					if p == "after:rollback_verifying" {
 						sha = old.SHA
 					}
-					if m.access(sha, "/assets/app.js", true, false) != 200 || m.access(sha, "/api/overview", true, false) != 401 || m.access("bad", "/", true, false) != 423 || m.access(sha, "/write", true, true) != 423 {
+					if m.access("GET", sha, "/assets/app.js", true, false) != 200 || m.access("GET", sha, "/api/overview", true, false) != 401 || m.access("GET", "bad", "/", true, false) != 423 || m.access("GET", sha, "/write", true, true) != 423 {
 						t.Fatal("restricted")
 					}
 				}
@@ -425,7 +452,7 @@ func TestMatrix(t *testing.T) {
 			if mode == "ok" {
 				want = complete
 			}
-			if mode == "both" {
+			if mode == "both" || mode == "ticks" || mode == "exe" {
 				want = manual
 			}
 			s := state(t, m, want)
@@ -461,7 +488,7 @@ func TestMatrix(t *testing.T) {
 		go func() { result <- m.recover(a.Job, x) }()
 		<-entered
 		deadline := f.now().Add(65 * time.Second)
-		if m.startup(old, deadline) != busy || m.access(old.SHA, "/", true, false) != 423 {
+		if m.startup(old, deadline) != busy || m.access("GET", old.SHA, "/", true, false) != 423 {
 			t.Fatal("boot barrier")
 		}
 		close(release)
@@ -520,6 +547,232 @@ func TestMatrix(t *testing.T) {
 			}
 		}
 	})
+	for _, mode := range []string{"held", "finalExit", "child", "missing", "late", "write", "flush", "deadline", "cleanup", "backup", "foreign", "replace", "driftSame", "badBoot", "renew", "sync", "lockMissing", "stateMissing", "stateCopy", "lockCopy", "startup"} {
+		run("Revision-"+mode, func(t *testing.T, m *machine, f *simulation, r request) {
+			v := m.v
+			root := v.dir.Name() + "/"
+			switch mode {
+			case "startup":
+				m.keys = nil
+				if submit(m, r) != 503 || m.startup(old, f.now().Add(time.Minute)) != nil {
+					t.Fatal("startup")
+				}
+				return
+			case "child":
+				wait := spawnFixture(t, childRequest{Loc: v.locate(""), ReadOnly: true})
+				status := submit(m, r)
+				wait()
+				if status != 409 {
+					t.Fatal(status)
+				}
+				r.Token = m.gate.issue(r.Bind, f.now())
+				m.dispatch = func(loc locator, a ack) error {
+					spawnFixture(t, childRequest{Loc: loc, Ack: a, Now: f.now()})()
+					return nil
+				}
+			case "late", "missing":
+				m.dispatch = func(loc locator, a ack) error {
+					if mode == "late" {
+						f.advance(16 * time.Second)
+						return sendAck(f)(loc, a)
+					}
+					return nil
+				}
+				if submit(m, r) != 500 || f.stops != 0 {
+					t.Fatal(mode)
+				}
+				state(t, m, dead)
+				return
+			case "write", "flush":
+				if m.admit(context.Background(), r, badWriter{httptest.NewRecorder(), mode == "flush"}) != 502 {
+					t.Fatal("lost response")
+				}
+				s := state(t, m, armed)
+				a := ack{s.Job, s.Nonce, s.Worker}
+				if m.observeParent(s.Job) != busy || m.execute(a) != nil || m.execute(a) == nil || f.stops != 1 {
+					t.Fatal("duplicate owner")
+				}
+				state(t, m, complete)
+				return
+			}
+			a := arm(t, m, r)
+			s := state(t, m, armed)
+			if m.access("POST", old.SHA, "/api/health", true, false) != 423 || m.access("GET", old.SHA, "/api/health", true, false) != 200 {
+				t.Fatal("armed access")
+			}
+			switch mode {
+			case "lockMissing", "stateMissing", "stateCopy", "lockCopy":
+				loc := v.locate(s.Job)
+				v.close()
+				name := stateName
+				if strings.HasPrefix(mode, "lock") {
+					name = lockName
+				}
+				path := root + name
+				raw, _ := os.ReadFile(path)
+				if os.Rename(path, path+"-held") != nil {
+					t.Fatal()
+				}
+				if strings.HasSuffix(mode, "Copy") {
+					if os.WriteFile(path, raw, 0600) != nil {
+						t.Fatal()
+					}
+				}
+				if _, e := reopen(loc); e == nil {
+					t.Fatal("reset")
+				}
+				return
+			case "sync":
+				v.syncFault = func(phase) error { return denied }
+				s.Phase = complete
+				if v.save(s) == nil {
+					t.Fatal()
+				}
+				raw, _, _ := v.read(stateName, 0600)
+				if !bytes.Contains(raw, []byte("completed")) {
+					t.Fatal()
+				}
+				m.gate.release()
+				if _, e := m.enter(); e == nil || m.access("GET", old.SHA, "/", true, false) != 423 {
+					t.Fatal("undurable open")
+				}
+				if _, e := reopen(v.locate(s.Job)); e == nil {
+					t.Fatal()
+				}
+				return
+			case "held":
+				l, e := v.lock()
+				if e != nil {
+					t.Fatal(e)
+				}
+				defer l.Close()
+				f.advance(time.Minute)
+				autoSeal(t, m)
+			case "finalExit":
+				f.panel = process{}
+				f.worker = executor{}
+				for range 2 {
+					spawnFixture(t, childRequest{Loc: v.locate(s.Job), Now: f.now(), Crash: "after:boot_recovering"})()
+				}
+				spawnFixture(t, childRequest{Loc: v.locate(s.Job), Now: f.now(), Crash: "before:boot_recovering"})()
+				if state(t, m, boot).Attempts != 2 {
+					t.Fatal("early charge")
+				}
+				observer, err := reopen(v.locate(s.Job))
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer observer.close()
+				monitor := machine{v: observer, env: f}
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				done := make(chan error, 1)
+				go func() { done <- monitor.supervise(ctx) }()
+				spawnFixture(t, childRequest{Loc: v.locate(s.Job), Now: f.now(), Crash: "after:boot_recovering"})()
+				if <-done != denied || state(t, m, manual).Attempts != 3 {
+					t.Fatal("automatic seal")
+				}
+			case "deadline":
+				f.advance(time.Minute)
+				autoSeal(t, m)
+			case "cleanup":
+				n := 0
+				m.fault = func(p string) error {
+					if p == "cleanup" {
+						n++
+						return denied
+					}
+					return nil
+				}
+				f.worker = executor{}
+				m.observeParent(s.Job)
+				if n != 3 {
+					t.Fatal(n)
+				}
+			case "foreign":
+				f.panel.Ticks++
+				m.execute(a)
+			case "backup":
+				for _, name := range []string{s.backup(), s.backup() + ".json"} {
+					if os.Rename(root+name, root+name+"-held") != nil {
+						t.Fatal()
+					}
+				}
+				copy := s
+				if m.backup(&copy, data) != nil {
+					t.Fatal()
+				}
+				m.execute(a)
+				if f.stops != 0 {
+					t.Fatal()
+				}
+				if _, e := os.Stat(root + s.backup() + "-held"); e != nil {
+					t.Fatal()
+				}
+				state(t, m, recovered)
+				return
+			case "replace":
+				f.mode = "version"
+				m.fault = func(p string) error {
+					if p == "after:rolling_back" {
+						if os.Rename(root+"panel", root+"saved") != nil {
+							t.Fatal()
+						}
+						if _, e := v.create("panel", []byte("foreign"), 0555); e != nil {
+							t.Fatal()
+						}
+					}
+					return nil
+				}
+				m.execute(a)
+				b, _, _ := v.read("panel", 0555)
+				if string(b) != "foreign" || f.stops != 1 {
+					t.Fatal("touched foreign file")
+				}
+			case "badBoot", "driftSame", "renew":
+				f.panel = process{}
+				x := f.launch("", "").Worker
+				x.Proc.Ticks++
+				f.worker = x
+				if mode == "badBoot" {
+					f.base.Dae.Boot = "B"
+					if m.recover(s.Job, x) == nil {
+						t.Fatal()
+					}
+					state(t, m, armed)
+					return
+				}
+				if mode == "driftSame" {
+					f.base.Dae.Ticks++
+					m.recover(s.Job, x)
+					state(t, m, rolled)
+					return
+				}
+				f.delayed = true
+				for range 2 {
+					f.advance(20 * time.Second)
+					x.Proc.Ticks++
+					x.UUID = randomID()
+					f.worker = x
+					if m.recover(s.Job, x) != deferred || !state(t, m, boot).BootUntil.Equal(s.BootUntil) {
+						t.Fatal("renewal")
+					}
+				}
+				f.advance(20 * time.Second)
+				autoSeal(t, m)
+			default:
+				if e := m.execute(a); e != nil {
+					t.Fatal(e)
+				}
+				state(t, m, complete)
+				return
+			}
+			state(t, m, manual)
+			if mode == "foreign" && f.stops != 0 {
+				t.Fatal("unknown process stopped")
+			}
+		})
+	}
 	run("F11-drain", func(t *testing.T, m *machine, f *simulation, r request) {
 		done, e := m.enter()
 		if e != nil {
@@ -580,5 +833,19 @@ func TestSignedWebBoundary(t *testing.T) {
 		}) {
 			t.Fatal("accepted incomplete or unsafe signed page")
 		}
+	}
+}
+
+func (f *simulation) instance() process { return f.panel }
+func sendAck(f *simulation) func(locator, ack) error {
+	return func(loc locator, a ack) error {
+		v, e := reopen(loc)
+		if e != nil {
+			return e
+		}
+		defer v.close()
+		child := machine{v: v, env: f}
+		_, e = child.acknowledge(a)
+		return e
 	}
 }

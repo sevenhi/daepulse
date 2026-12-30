@@ -19,10 +19,11 @@ func randomID() string { var b [16]byte; rand.Read(b[:]); return hex.EncodeToStr
 
 type fileID struct{ Dev, Ino uint64 }
 type vault struct {
-	pin    *os.File
-	dir    *os.File
-	lockID fileID
-	dev    uint64
+	syncFault func(phase) error
+	pin       *os.File
+	dir       *os.File
+	lockID    fileID
+	dev       uint64
 }
 
 const lockName = "upgrade.lock"
@@ -83,12 +84,13 @@ func (v *vault) open(name string, flags int, mode uint32) (*os.File, fileID, err
 	return f, fileID{s.Dev, s.Ino}, nil
 }
 
-func (v *vault) lock() (*os.File, error) {
+func (v *vault) lock() (*os.File, error) { return v.acquire(syscall.LOCK_EX) }
+func (v *vault) acquire(mode int) (*os.File, error) {
 	f, id, e := v.open(lockName, syscall.O_RDWR, 0600)
 	if e != nil {
 		return nil, e
 	}
-	if syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) != nil {
+	if syscall.Flock(int(f.Fd()), mode|syscall.LOCK_NB) != nil {
 		f.Close()
 		return nil, busy
 	}
@@ -161,11 +163,29 @@ func (v *vault) save(s record) error {
 		v.remove(tmp, id, 0600)
 		return e
 	}
-	return v.dir.Sync()
+	// Publish a commit witness only after the directory entry is durable.
+	if v.syncFault != nil && v.syncFault(s.Phase) != nil {
+		return denied
+	}
+	if e = v.dir.Sync(); e != nil {
+		return e
+	}
+	if _, e = v.pin.WriteAt(witness(id, raw), 0); e != nil {
+		return e
+	}
+	return v.pin.Sync()
+}
+func witness(id fileID, b []byte) []byte {
+	raw, _ := json.Marshal(id)
+	return []byte(digest(append(raw, b...)))
 }
 func (v *vault) load() (record, error) {
 	var s record
-	b, _, e := v.read(stateName, 0600)
+	b, id, e := v.read(stateName, 0600)
+	mark, lock, err := v.read(lockName, 0600)
+	if err != nil || lock != v.lockID || !bytes.Equal(mark, witness(id, b)) {
+		return record{}, denied
+	}
 	if e != nil || json.Unmarshal(b, &s) != nil {
 		return record{}, denied
 	}
@@ -179,5 +199,57 @@ func (v *vault) load() (record, error) {
 	if sum != digest(body) {
 		return record{}, denied
 	}
+	if v.sealed(s) {
+		s.Phase = manual
+	}
 	return s, nil
+}
+
+// A separate, monotonic veto can only restrict access. It never competes
+// with the state writer or needs the wedged executor to release flock.
+func (v *vault) sealed(s record) bool {
+	if s.Job == "" {
+		return false
+	}
+	_, _, e := v.read("failed-"+s.Nonce, 0600)
+	return !errors.Is(e, syscall.ENOENT)
+}
+
+// Supplied by the independent supervisor, never inferred from a missing vault.
+type locator struct {
+	Path       string
+	Root, Lock fileID
+	Job        string
+}
+
+func (v *vault) locate(job string) locator {
+	var d syscall.Stat_t
+	if syscall.Fstat(v.fd(), &d) != nil {
+		return locator{}
+	}
+	return locator{v.dir.Name(), fileID{d.Dev, d.Ino}, v.lockID, job}
+}
+func (v *vault) close() { v.pin.Close(); v.dir.Close() }
+func reopen(loc locator) (*vault, error) {
+	fd, e := syscall.Open(loc.Path, syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	if e != nil {
+		return nil, e
+	}
+	v := &vault{dir: os.NewFile(uintptr(fd), loc.Path), dev: loc.Root.Dev, lockID: loc.Lock}
+	if v.locate(loc.Job) != loc {
+		v.dir.Close()
+		return nil, denied
+	}
+	pin, id, e := v.open(lockName, syscall.O_RDWR, 0600)
+	if e != nil {
+		v.dir.Close()
+		return nil, e
+	}
+	v.pin = pin
+	s, e := v.load()
+	if e != nil || id != loc.Lock || s.Job != loc.Job {
+		v.close()
+		return nil, denied
+	}
+	return v, nil
 }

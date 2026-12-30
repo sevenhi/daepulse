@@ -107,6 +107,8 @@ type ack struct {
 	Worker     executor
 }
 type record struct {
+	Started                            process
+	Restore                            fileID
 	Checksum                           string
 	Phase, Resume                      phase
 	Job, Nonce, Action                 string
@@ -201,14 +203,20 @@ func (m *machine) enter() (func(), error) {
 	g := &m.gate
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	lease, err := m.v.acquire(syscall.LOCK_SH)
+	if err != nil {
+		return nil, busy
+	}
 	s, e := m.v.load()
 	if g.closed || e != nil || !s.Phase.open() {
+		lease.Close()
 		return nil, busy
 	}
 	g.active++
 	return func() {
 		g.mu.Lock()
 		defer g.mu.Unlock()
+		lease.Close()
 		g.active--
 		if g.active == 0 && g.drained != nil {
 			close(g.drained)
@@ -238,17 +246,20 @@ type environment interface {
 	quiet() bool
 	supervisedWithoutPendingStop() bool
 	start(proof, fileID) bool
+	instance() process
 	observe() sample
 	baseline() (baseline, bool)
 }
 type machine struct {
-	v     *vault
-	keys  []ed25519.PublicKey
-	arch  string
-	env   environment
-	gate  gate
-	fault func(string) error
-	space func() (uint64, uint64)
+	recoveryKeys []ed25519.PublicKey // independently provisioned historical signers
+	dispatch     func(locator, ack) error
+	v            *vault
+	keys         []ed25519.PublicKey
+	arch         string
+	env          environment
+	gate         gate
+	fault        func(string) error
+	space        func() (uint64, uint64)
 }
 
 func (m *machine) point(name string) error {
@@ -260,6 +271,9 @@ func (m *machine) point(name string) error {
 func (m *machine) persist(s *record, p phase) error {
 	if e := m.point("before:" + string(p)); e != nil {
 		return e
+	}
+	if p != manual && (m.v.sealed(*s) || !m.env.now().Before(s.BootUntil)) {
+		return m.fail(s)
 	}
 	s.Phase = p
 	if !s.valid() {
@@ -287,7 +301,7 @@ func (m *machine) room(old, next int) bool {
 
 // Restricted boot never consults flock. Auth is evaluated before serving
 // anything except the signed page, its exact assets, and health.
-func (m *machine) access(sha, path string, local, auth bool) int {
+func (m *machine) access(method, sha, path string, local, auth bool) int {
 	s, e := m.v.load()
 	if e != nil || s.Phase == manual {
 		return 423
@@ -295,19 +309,25 @@ func (m *machine) access(sha, path string, local, auth bool) int {
 	if s.Phase.open() {
 		return 0
 	} // delegate to normal authenticated router
-	if !local || s.Phase != verifying && s.Phase != restoring {
+	if method != "GET" && method != "HEAD" || !local || s.Phase != verifying && s.Phase != restoring && s.Phase != armed {
 		return 423
 	}
 	p := s.Next
-	if s.Phase == restoring && s.Live != s.Stage {
+	if s.Phase == armed || s.Phase == restoring && s.Live != s.Stage {
 		p = s.Old
 	}
 	data, id, e := m.v.read("panel", 0555)
 	if e != nil || id != s.Live || sha != p.SHA {
 		return 423
 	}
-	web, e := p.check(m.keys, data, "0.0.0", m.arch)
+	web, e := p.check(m.recoveryKeys, data, "0.0.0", m.arch)
 	if e != nil {
+		return 423
+	}
+	return route(method, path, auth, web)
+}
+func route(method, path string, auth bool, web map[string]string) int {
+	if method != "GET" && method != "HEAD" {
 		return 423
 	}
 	if path == "/api/health" || web[path] != "" {
@@ -361,7 +381,7 @@ func (m *machine) admit(ctx context.Context, r request, w http.ResponseWriter) i
 	if e != nil || !r.Base.valid() || !r.Parent.valid() || !managed(b.Current) || b.Action == "upgrade" && !managed(r.Target.Version) {
 		return 400
 	}
-	if _, e = r.Current.check(m.keys, old, "0.0.0", m.arch); e != nil {
+	if _, e = r.Current.check(m.recoveryKeys, old, "0.0.0", m.arch); e != nil {
 		return 400
 	}
 	obs := m.env.observe()
@@ -387,7 +407,7 @@ func (m *machine) admit(ctx context.Context, r request, w http.ResponseWriter) i
 	if !m.room(len(old), len(r.Binary)) {
 		return 507
 	}
-	s := record{Job: b.Job, Nonce: randomID(), Action: b.Action, Parent: r.Parent, Base: r.Base, Old: r.Current, Next: r.Target, Original: id, Live: id}
+	s := record{BootUntil: m.env.now().Add(60 * time.Second), Job: b.Job, Nonce: randomID(), Action: b.Action, Parent: r.Parent, Base: r.Base, Old: r.Current, Next: r.Target, Original: id, Live: id}
 	if e = m.persist(&s, preparing); e != nil {
 		return 500
 	}
@@ -419,7 +439,10 @@ func (m *machine) admit(ctx context.Context, r request, w http.ResponseWriter) i
 	if a.Job != s.Job || a.Nonce != s.Nonce || !a.Worker.valid() {
 		return abort(dead, 500)
 	}
-	s.Ack, e = m.acknowledge(a)
+	if m.dispatch == nil || m.dispatch(m.v.locate(s.Job), a) != nil {
+		return abort(dead, 500)
+	}
+	_, s.Ack, e = m.v.read(s.ackName(), 0600)
 	if e != nil || !m.ackOK(s, a.Worker) || !m.env.upgrader(a.Worker) {
 		return abort(dead, 500)
 	}
@@ -434,8 +457,11 @@ func (m *machine) admit(ctx context.Context, r request, w http.ResponseWriter) i
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(202)
-	json.NewEncoder(w).Encode(map[string]string{"job_id": s.Job, "executor_id": s.Worker.id()})
-	http.NewResponseController(w).Flush()
+	writeErr := json.NewEncoder(w).Encode(map[string]string{"job_id": s.Job, "executor_id": s.Worker.id()})
+	// Once armed, only the executor may proceed, even on a lost response.
+	if writeErr != nil || http.NewResponseController(w).Flush() != nil {
+		return 502
+	}
 	return 202
 }
 func (s record) floor() string {
@@ -454,7 +480,7 @@ func (m *machine) staged(s record) bool {
 	if e != nil || id != s.Stage {
 		return false
 	}
-	_, e = s.Next.check(m.keys, b, s.floor(), m.arch)
+	_, e = s.Next.check(m.recoveryKeys, b, s.floor(), m.arch)
 	return e == nil
 }
 
@@ -487,10 +513,18 @@ func (m *machine) readBackup(job string) (proof, []byte, error) {
 	if e != nil || id != meta.Copy {
 		return proof{}, nil, denied
 	}
-	_, e = meta.Old.check(m.keys, data, "0.0.0", m.arch)
+	_, e = meta.Old.check(m.recoveryKeys, data, "0.0.0", m.arch)
 	return meta.Old, data, e
 }
 func (m *machine) finish(s *record, p phase) error {
+	for range 3 {
+		if m.point("cleanup") == nil && m.clean(s, p) == nil {
+			return nil
+		}
+	}
+	return m.fail(s)
+}
+func (m *machine) clean(s *record, p phase) error {
 	if s.Stage.Ino != 0 && m.v.remove(s.stage(), s.Stage, 0555) != nil {
 		return denied
 	}
