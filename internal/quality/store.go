@@ -17,6 +17,15 @@ import (
 	"github.com/sevenhi/daepulse/internal/config"
 )
 
+// StoreRevision is a monotonic process-local revision for each persisted
+// decision input. Publish gates compare revisions before and after slow work
+// so concurrent policy, score/evidence or run changes have a total order.
+type StoreRevision struct {
+	Policy uint64
+	Scores uint64
+	Runs   uint64
+}
+
 // Store handles 0600 atomic JSON persistence under <dataDir>/quality/.
 type Store struct {
 	mu           sync.RWMutex
@@ -31,6 +40,9 @@ type Store struct {
 	policy       Policy
 	scores       map[string]NodeScore
 	runIndex     []QualityRun
+	policyRev    uint64
+	scoresRev    uint64
+	runsRev      uint64
 }
 
 func OpenStore(dataDir string, defaults config.QualityConfig) (*Store, error) {
@@ -75,6 +87,29 @@ func (s *Store) HistoryBinding() string {
 	return s.historyToken
 }
 
+// Revision returns the current monotonic revision for policy, score/evidence
+// and run-index state.
+func (s *Store) Revision() StoreRevision {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return StoreRevision{Policy: s.policyRev, Scores: s.scoresRev, Runs: s.runsRev}
+}
+
+// PolicyRuns returns a consistent copy of the policy, run index and revision
+// under one read lock.
+func (s *Store) PolicyRuns() (Policy, []QualityRun, StoreRevision) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	cp := s.policy
+	cp.ScheduleWeekdays = append([]int(nil), s.policy.ScheduleWeekdays...)
+	cp.BlackoutWindows = append([]string(nil), s.policy.BlackoutWindows...)
+	cp.ExcludedAICountries = append([]string(nil), s.policy.ExcludedAICountries...)
+	cp.PinnedAINodes = append([]string(nil), s.policy.PinnedAINodes...)
+	runs := make([]QualityRun, len(s.runIndex))
+	copy(runs, s.runIndex)
+	return cp, runs, StoreRevision{Policy: s.policyRev, Scores: s.scoresRev, Runs: s.runsRev}
+}
+
 // InvalidateBusinessHistory drops in-memory business evidence for one node
 // identity (for example after an in-memory certificate mode change).
 func (s *Store) InvalidateBusinessHistory(binding string) {
@@ -83,6 +118,7 @@ func (s *Store) InvalidateBusinessHistory(binding string) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.scoresRev++
 	for name, n := range s.scores {
 		if n.Binding == binding {
 			n.Business = nil
@@ -188,6 +224,7 @@ func (s *Store) SavePolicy(p Policy) error {
 		return err
 	}
 	s.policy = p
+	s.policyRev++
 	return nil
 }
 
@@ -270,6 +307,7 @@ func (s *Store) SaveScores(m map[string]NodeScore) error {
 		return err
 	}
 	s.scores = m
+	s.scoresRev++
 	return nil
 }
 
@@ -335,5 +373,9 @@ func (s *Store) SaveRun(run QualityRun, maxRetained int) error {
 		}
 		s.runIndex = s.runIndex[:maxRetained]
 	}
-	return writeJSONAtomic(s.indexPath, s.runIndex)
+	if err := writeJSONAtomic(s.indexPath, s.runIndex); err != nil {
+		return err
+	}
+	s.runsRev++
+	return nil
 }

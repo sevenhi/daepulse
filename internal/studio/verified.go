@@ -22,6 +22,7 @@ func (s *Service) LabelScores(ctx context.Context, scores []quality.NodeScore) {
 		n.ObservedAlias = ""
 		n.Identity = ""
 		n.CertMode = ""
+		n.CertModeSource = ""
 		n.InsecureTLS = false
 		n.Tags = slices.DeleteFunc(slices.Clone(n.Tags), func(tag string) bool {
 			return tag == "当前在线" || tag == "AI 推荐" || strings.HasPrefix(tag, "dae在线")
@@ -65,6 +66,7 @@ func (s *Service) LabelScores(ctx context.Context, scores []quality.NodeScore) {
 			n.InLiveGroups = current[n.Alias]
 			n.VerifiedAI = bound.BusinessReady && bound.AIReady
 			n.CertMode = bound.CertMode
+			n.CertModeSource = bound.CertModeSource
 			n.InsecureTLS = bound.InsecureTLS
 			if len(n.InLiveGroups) > 0 {
 				n.Tags = append(n.Tags, "在用成员")

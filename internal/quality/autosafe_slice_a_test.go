@@ -35,6 +35,131 @@ func sliceAObs(at time.Time, checks map[string]checkResult, exit, binding, token
 	return obs
 }
 
+func TestSliceACertModeSamplerStampsInMemoryProvenance(t *testing.T) {
+	cases := []struct {
+		name       string
+		node       FeedNode
+		wantMode   string
+		wantSource string
+	}{
+		{
+			name:       "trojan_uri_default_strict",
+			node:       FeedNode{Name: "n", Proto: "trojan", URI: "trojan://p@example.com:443?sni=example.com#frag"},
+			wantMode:   CertModeStrict,
+			wantSource: certSourceURIDefault,
+		},
+		{
+			name:       "trojan_uri_allow_insecure",
+			node:       FeedNode{Name: "n", Proto: "trojan", URI: "trojan://p@example.com:443?allowInsecure=1"},
+			wantMode:   CertModeInsecure,
+			wantSource: "uri_allowinsecure",
+		},
+		{
+			name:       "trojan_uri_cert_mode_pin",
+			node:       FeedNode{Name: "n", Proto: "trojan", URI: "trojan://p@example.com:443?cert_mode=pin&cert_pin=abc"},
+			wantMode:   CertModePin,
+			wantSource: certSourceURICertMode,
+		},
+		{
+			name:       "trojan_uri_cert_pin",
+			node:       FeedNode{Name: "n", Proto: "trojan", URI: "trojan://p@example.com:443?cert_pin=abc"},
+			wantMode:   CertModePin,
+			wantSource: certSourceURICertPin,
+		},
+		{
+			name:       "trojan_uri_explicit_conflicts_with_skip",
+			node:       FeedNode{Name: "n", Proto: "trojan", URI: "trojan://p@example.com:443?cert_mode=strict&allowInsecure=1"},
+			wantMode:   "",
+			wantSource: "",
+		},
+		{
+			name:       "trojan_clash_skip_true",
+			node:       FeedNode{Name: "n", Proto: "trojan", Raw: map[string]any{"skip-cert-verify": true}},
+			wantMode:   CertModeInsecure,
+			wantSource: certSourceClashSkip,
+		},
+		{
+			name:       "trojan_clash_default_strict",
+			node:       FeedNode{Name: "n", Proto: "trojan", Raw: map[string]any{"sni": "example.com"}},
+			wantMode:   CertModeStrict,
+			wantSource: certSourceClashDefault,
+		},
+		{
+			name:       "non_trojan_not_applicable",
+			node:       FeedNode{Name: "n", Proto: "anytls", URI: "anytls://p@example.com:443"},
+			wantMode:   "",
+			wantSource: certSourceNotApplicable,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			obs := NewNodeObservation(tc.node, nil, "2026-12-26T00:00:00Z")
+			if obs.CertMode != tc.wantMode || obs.CertModeSource != tc.wantSource {
+				t.Fatalf("mode=%q source=%q want mode=%q source=%q", obs.CertMode, obs.CertModeSource, tc.wantMode, tc.wantSource)
+			}
+		})
+	}
+}
+
+func TestSliceAAssessRejectsCountryInfoConflictAndOutOfOrderWindows(t *testing.T) {
+	pol := sliceAPolicy()
+	binding := sliceABinding()
+	token := "history-token"
+	at := time.Date(2026, 12, 25, 12, 30, 0, 0, time.UTC) // 20:30 Asia/Shanghai
+	tier, definition, tag := BusinessProvenance(pol, binding)
+	windows := []BusinessWindow{
+		{At: at.Add(-2 * time.Hour).Unix(), Status: "ok", Target: "OpenAI", FirstMS: 900, Schema: BusinessWindowSchema, EvidenceTier: tier, ProbeRules: BusinessProbeRules, WindowDefinition: definition, BindingTag: tag},
+		{At: at.Add(-time.Hour).Unix(), Status: "ok", Target: "OpenAI", FirstMS: 900, Schema: BusinessWindowSchema, EvidenceTier: tier, ProbeRules: BusinessProbeRules, WindowDefinition: definition, BindingTag: tag},
+		{At: at.Unix(), Status: "ok", Target: "OpenAI", FirstMS: 900, Schema: BusinessWindowSchema, EvidenceTier: tier, ProbeRules: BusinessProbeRules, WindowDefinition: definition, BindingTag: tag},
+	}
+	base := func() NodeScore {
+		return NodeScore{
+			Name: "candidate", Binding: binding, HistoryBinding: token, EvidenceTier: EvidenceTierMonitorStreaming,
+			CurrentBusinessObserved: true, LastCheckedAt: at.Format(time.RFC3339), Alive: true,
+			CountryCF: "US", CountryIPInfo: "US", ASN: "AS1", ExitHash: "exit",
+			AIReady: true, AIStreak: 3, StreamReady: true,
+			Business: BusinessHistory{"ai_service": append([]BusinessWindow(nil), windows...)},
+		}
+	}
+	good := base()
+	good.RefreshEvidenceWithPolicy(at, pol)
+	if !good.BusinessReady {
+		t.Fatalf("good fixture must be ready: %+v", good.Evidence["ai_service"])
+	}
+	for _, tc := range []struct {
+		name   string
+		mutate func(*NodeScore)
+	}{
+		{name: "country_ipinfo_conflict", mutate: func(s *NodeScore) { s.CountryIPInfo = "DE" }},
+		{name: "country_ipinfo_missing", mutate: func(s *NodeScore) { s.CountryIPInfo = "" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := base()
+			tc.mutate(&s)
+			s.RefreshEvidenceWithPolicy(at, pol)
+			if s.BusinessReady || s.Evidence["ai_service"].Ready {
+				t.Fatalf("country/ipinfo mismatch must not be ready: %+v", s.Evidence["ai_service"])
+			}
+			if s.Evidence["ai_service"].Reason != "出口信息不完整或不一致" {
+				t.Fatalf("unexpected reason: %+v", s.Evidence["ai_service"])
+			}
+		})
+	}
+	t.Run("out_of_order_windows", func(t *testing.T) {
+		s := base()
+		last := at.Add(-time.Hour)
+		s.Business["ai_service"] = []BusinessWindow{windows[0], windows[2], windows[1]}
+		s.LastCheckedAt = last.Format(time.RFC3339)
+		s.RefreshEvidenceWithPolicy(last.Add(15*time.Minute), pol)
+		if s.BusinessReady || s.Evidence["ai_service"].Ready {
+			t.Fatalf("out-of-order windows must not be ready: %+v", s.Evidence["ai_service"])
+		}
+		if s.Evidence["ai_service"].Reason != "业务窗口时间异常" {
+			t.Fatalf("unexpected reason: %+v", s.Evidence["ai_service"])
+		}
+	})
+}
+
 func sliceAApply(prev *NodeScore, at time.Time, checks map[string]checkResult, exit, binding, token string, policy Policy) NodeScore {
 	obs := sliceAObs(at, checks, exit, binding, token, true, true)
 	n := ApplyObservation(prev, obs, policy)
@@ -212,13 +337,17 @@ func TestSliceAIdentityCertTierChangesInvalidateHistory(t *testing.T) {
 	}
 
 	certPrev := n
-	certPrev.CertMode = "strict"
+	certPrev.Proto = "trojan"
+	certPrev.CertMode = CertModeStrict
+	certPrev.CertModeSource = certSourceURIDefault
 	certObs := sliceAObs(at.Add(3*time.Hour), healthy, "A", binding, token, true, true)
-	certObs.CertMode = "insecure"
+	certObs.Proto = "trojan"
+	certObs.CertMode = CertModeInsecure
+	certObs.CertModeSource = "uri_allowinsecure"
 	certChanged := ApplyObservation(&certPrev, certObs, pol)
 	certChanged.RefreshEvidenceWithPolicy(at.Add(3*time.Hour), pol)
-	if certChanged.CertMode != "insecure" || len(certChanged.Business["ai_service"]) != 1 || certChanged.BusinessReady {
-		t.Fatalf("cert mode change must invalidate history: mode=%q windows=%d ready=%v", certChanged.CertMode, len(certChanged.Business["ai_service"]), certChanged.BusinessReady)
+	if certChanged.CertMode != CertModeInsecure || certChanged.CertModeSource != "uri_allowinsecure" || len(certChanged.Business["ai_service"]) != 1 || certChanged.BusinessReady {
+		t.Fatalf("cert mode change must invalidate history: mode=%q source=%q windows=%d ready=%v", certChanged.CertMode, certChanged.CertModeSource, len(certChanged.Business["ai_service"]), certChanged.BusinessReady)
 	}
 	raw, err := json.Marshal(certChanged)
 	if err != nil {

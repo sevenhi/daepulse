@@ -730,12 +730,18 @@ routing {
 			keepScore.RunID = runID
 			keepScore.ASN = "AS3"
 			keepScore.CertMode = TrojanCertModeStrict
+			keepScore.CertModeSource = "default_strict"
 			keepScore.RefreshEvidenceWithPolicy(now, pol)
 			candScore := sliceAScore(pol, "CAND", candBinding, env.qm.Store().HistoryBinding(), now, 94)
 			candScore.Proto = "trojan"
 			candScore.RunID = runID
 			candScore.ASN = "AS2"
 			candScore.CertMode = tc.priorCertMode
+			if tc.priorCertMode == TrojanCertModeStrict {
+				candScore.CertModeSource = "default_strict"
+			} else if tc.priorCertMode == TrojanCertModeInsecure {
+				candScore.CertModeSource = "uri_allowinsecure"
+			}
 			candScore.InsecureTLS = tc.priorCertMode == TrojanCertModeInsecure
 			candScore.RefreshEvidenceWithPolicy(now, pol)
 			if !candScore.BusinessReady || len(candScore.Business["ai_service"]) != 3 {
@@ -775,5 +781,519 @@ routing {
 				t.Fatalf("store history must be invalidated cleanly after production reject: %+v", stored)
 			}
 		})
+	}
+}
+
+func TestSliceACommitGateBarrierRechecksFreshClockAndRevisions(t *testing.T) {
+	ctx := context.Background()
+	peak1 := time.Date(2026, 12, 25, 11, 30, 0, 0, time.UTC) // 19:30 Asia/Shanghai
+	peak2 := time.Date(2026, 12, 25, 12, 30, 0, 0, time.UTC) // 20:30 Asia/Shanghai
+	baseBlackout := time.Date(2026, 12, 26, 11, 29, 59, 0, time.UTC)
+	baseNormal := time.Date(2026, 12, 26, 16, 0, 0, 0, time.UTC)
+	type barrierCase struct {
+		name            string
+		baseNow         time.Time
+		windows         []time.Time
+		mutate          func(t *testing.T, env *sliceARealEnv, setNow func(time.Time), baseNow time.Time)
+		wantReason      string
+		wantPaused      bool
+		wantPauseReason string
+	}
+	cases := []barrierCase{
+		{
+			name:    "blackout_crossed_during_recompute",
+			baseNow: baseBlackout,
+			windows: []time.Time{peak1, peak2, baseBlackout},
+			mutate: func(t *testing.T, _ *sliceARealEnv, setNow func(time.Time), baseNow time.Time) {
+				setNow(baseNow.Add(2 * time.Second)) // 19:30:01
+			},
+			wantReason: "in_blackout_window",
+		},
+		{
+			name:    "72h_plus_1s_crossed_during_recompute",
+			baseNow: baseNormal,
+			windows: []time.Time{baseNormal.Add(-72 * time.Hour), baseNormal.Add(-time.Hour), baseNormal},
+			mutate: func(t *testing.T, _ *sliceARealEnv, setNow func(time.Time), baseNow time.Time) {
+				setNow(baseNow.Add(time.Second))
+			},
+			wantReason: "evidence_changed",
+		},
+		{
+			name:    "auto_paused_set_during_recompute",
+			baseNow: baseNormal,
+			windows: []time.Time{peak1, peak2, baseNormal},
+			mutate: func(t *testing.T, env *sliceARealEnv, _ func(time.Time), _ time.Time) {
+				if err := env.svc.State().Update(func(st *StudioState) {
+					st.AutoPaused = true
+					st.AutoPauseReason = "concurrent pause"
+				}); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantReason:      "auto_paused",
+			wantPaused:      true,
+			wantPauseReason: "concurrent pause",
+		},
+		{
+			name:    "same_run_evidence_revoked_during_recompute",
+			baseNow: baseNormal,
+			windows: []time.Time{peak1, peak2, baseNormal},
+			mutate: func(t *testing.T, env *sliceARealEnv, _ func(time.Time), _ time.Time) {
+				score, ok := env.qm.Store().ScoresMap()["better"]
+				if !ok || score.Binding == "" {
+					t.Fatal("missing better score fixture")
+				}
+				env.qm.Store().InvalidateBusinessHistory(score.Binding)
+			},
+			wantReason: "evidence_changed",
+		},
+		{
+			name:    "subscription_generation_changed_during_recompute",
+			baseNow: baseNormal,
+			windows: []time.Time{peak1, peak2, baseNormal},
+			mutate: func(t *testing.T, env *sliceARealEnv, _ func(time.Time), _ time.Time) {
+				if _, err := env.svc.subs.Create(context.Background(), subscriptions.CreateRequest{
+					Type: subscriptions.SourceTypeManual, RawURIs: "anytls://test@192.0.2.9:443#extra",
+				}); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantReason: "source_snapshot_changed",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var clockMu sync.Mutex
+			current := tc.baseNow
+			setNow := func(ts time.Time) {
+				clockMu.Lock()
+				current = ts
+				clockMu.Unlock()
+			}
+			nowFn := func() time.Time {
+				clockMu.Lock()
+				defer clockMu.Unlock()
+				return current
+			}
+			entered := make(chan struct{})
+			release := make(chan struct{})
+			var enteredOnce sync.Once
+			var calls, reloads int32
+			reloader := func(context.Context, string) error {
+				atomic.AddInt32(&reloads, 1)
+				return nil
+			}
+			env := newSliceARealAutoEnv(t, tc.baseNow, tc.windows, reloader, nil, nowFn)
+			env.qm.SetLiveGroupProvider(func() map[string][]quality.LiveMemberInfo {
+				if atomic.AddInt32(&calls, 1) == 3 {
+					enteredOnce.Do(func() { close(entered) })
+					<-release
+				}
+				return map[string][]quality.LiveMemberInfo{"ai_service": {{Name: "protected"}, {Name: "incumbent"}, {Name: "keep"}}}
+			})
+			configBefore, err := os.ReadFile(env.livePath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			infoBefore, err := os.Stat(env.livePath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan struct {
+				ok     bool
+				reason string
+			}, 1)
+			go func() {
+				ok, reason := env.svc.MaybeAutoPublish(ctx, env.run)
+				done <- struct {
+					ok     bool
+					reason string
+				}{ok, reason}
+			}()
+			select {
+			case <-entered:
+			case <-time.After(5 * time.Second):
+				t.Fatal("final gate recompute did not reach LiveGroupProvider barrier")
+			}
+			// The provider barrier executes inside autoPublishCommitGate while the
+			// real deployer mutex is already held. Mutate concurrently, then release.
+			tc.mutate(t, env, setNow, tc.baseNow)
+			close(release)
+			var res struct {
+				ok     bool
+				reason string
+			}
+			select {
+			case res = <-done:
+			case <-time.After(5 * time.Second):
+				t.Fatal("auto-publish did not return after barrier release")
+			}
+			if res.ok || res.reason != tc.wantReason {
+				t.Fatalf("barrier case must defer with %q: ok=%v reason=%q", tc.wantReason, res.ok, res.reason)
+			}
+			if got := atomic.LoadInt32(&reloads); got != 0 {
+				t.Fatalf("refused gate must not reload dae: reloads=%d", got)
+			}
+			configAfter, err := os.ReadFile(env.livePath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(configAfter) != string(configBefore) {
+				t.Fatal("refused gate changed config.dae")
+			}
+			infoAfter, err := os.Stat(env.livePath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !infoAfter.ModTime().Equal(infoBefore.ModTime()) || infoAfter.Size() != infoBefore.Size() {
+				t.Fatal("refused gate wrote config.dae")
+			}
+			temps, _ := filepath.Glob(filepath.Join(env.dir, ".daepulse-next-*"))
+			if len(temps) != 0 {
+				t.Fatalf("refused gate left temp files: %v", temps)
+			}
+			st := env.svc.State().Get()
+			if st.AutoPaused != tc.wantPaused {
+				t.Fatalf("AutoPaused must be %v after refusal: %+v", tc.wantPaused, st)
+			}
+			if tc.wantPauseReason != "" && st.AutoPauseReason != tc.wantPauseReason {
+				t.Fatalf("concurrent AutoPauseReason overwritten: %+v", st)
+			}
+			if st.PublishDeferredReason != tc.wantReason {
+				t.Fatalf("deferred reason not recorded: %+v", st)
+			}
+			if st.LastAutoPublishAt != "" {
+				t.Fatalf("refused gate recorded a publish time: %+v", st)
+			}
+		})
+	}
+}
+
+func TestSliceAAutoPausedDuringActualWriteIsNotCleared(t *testing.T) {
+	ctx := context.Background()
+	baseNow := time.Date(2026, 12, 26, 16, 0, 0, 0, time.UTC)
+	peak1 := time.Date(2026, 12, 25, 11, 30, 0, 0, time.UTC)
+	peak2 := time.Date(2026, 12, 25, 12, 30, 0, 0, time.UTC)
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var enteredOnce sync.Once
+	var reloads int32
+	reloader := func(context.Context, string) error {
+		atomic.AddInt32(&reloads, 1)
+		enteredOnce.Do(func() { close(entered) })
+		<-release
+		return nil
+	}
+	env := newSliceARealAutoEnv(t, baseNow, []time.Time{peak1, peak2, baseNow}, reloader, nil, nil)
+	done := make(chan struct {
+		ok     bool
+		reason string
+	}, 1)
+	go func() {
+		ok, reason := env.svc.MaybeAutoPublish(ctx, env.run)
+		done <- struct {
+			ok     bool
+			reason string
+		}{ok, reason}
+	}()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("auto-publish did not reach deployer reload")
+	}
+	// The final gate has already passed; this concurrent pause happens while
+	// the deploy is writing/reloading and must survive the success update.
+	if err := env.svc.State().Update(func(st *StudioState) {
+		st.AutoPaused = true
+		st.AutoPauseReason = "manual pause after gate"
+	}); err != nil {
+		t.Fatal(err)
+	}
+	close(release)
+	var res struct {
+		ok     bool
+		reason string
+	}
+	select {
+	case res = <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("auto-publish did not complete")
+	}
+	if !res.ok {
+		t.Fatalf("positive control publish should succeed: reason=%q", res.reason)
+	}
+	if got := atomic.LoadInt32(&reloads); got != 1 {
+		t.Fatalf("positive publish must reload once: reloads=%d", got)
+	}
+	st := env.svc.State().Get()
+	if !st.AutoPaused || st.AutoPauseReason != "manual pause after gate" {
+		t.Fatalf("publish success must not clear a concurrent pause: %+v", st)
+	}
+	if st.LastAutoPublishAt == "" {
+		t.Fatalf("successful publish must record LastAutoPublishAt: %+v", st)
+	}
+}
+
+func sliceACertHistoryFixture(t *testing.T, now time.Time) (*Service, *quality.Manager, quality.Policy, string, string) {
+	t.Helper()
+	dir := t.TempDir()
+	qm, err := quality.NewManager(dir, config.QualityConfig{Enabled: true}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pol := sliceASavePolicy(t, qm, nil)
+	svc := NewService(config.StudioConfig{DeployMode: "local"}, nil, qm, nil, dir)
+	return svc, qm, pol, strings.Repeat("e", 64), qm.Store().HistoryBinding()
+}
+
+func sliceACertHistoryScore(pol quality.Policy, binding, token string, now time.Time, mode, source string) quality.NodeScore {
+	score := sliceAScore(pol, "candidate", binding, token, now, 95)
+	score.Proto = "trojan"
+	score.RunID = "run-cert-1"
+	score.CertMode = mode
+	score.CertModeSource = source
+	score.RefreshEvidenceWithPolicy(now, pol)
+	return score
+}
+
+func TestSliceACertHistoryRequiresSampledProvenanceAndRejectsModeChanges(t *testing.T) {
+	now := time.Date(2026, 12, 26, 16, 0, 0, 0, time.UTC)
+	strictState := trojanCertState{ProofReady: true, Proof: map[string]string{"candidate": TrojanCertModeStrict}}
+	insecureState := trojanCertState{ProofReady: true, Proof: map[string]string{"candidate": TrojanCertModeInsecure}}
+	t.Run("first_seen_missing_provenance_rejects", func(t *testing.T) {
+		svc, qm, pol, binding, token := sliceACertHistoryFixture(t, now)
+		score := sliceACertHistoryScore(pol, binding, token, now, "", "")
+		if err := qm.Store().SaveScores(map[string]quality.NodeScore{"candidate": score}); err != nil {
+			t.Fatal(err)
+		}
+		scores := []quality.NodeScore{score}
+		svc.bindHistoryCert(scores, strictState)
+		if len(scores[0].Business["ai_service"]) != 0 || scores[0].BusinessReady || scores[0].Evidence["ai_service"].Ready {
+			t.Fatalf("missing first-seen provenance must reject history: %+v", scores[0])
+		}
+		stored := qm.Store().ScoresMap()["candidate"]
+		if len(stored.Business["ai_service"]) != 0 || stored.BusinessReady || stored.Evidence["ai_service"].Ready {
+			t.Fatalf("missing first-seen provenance must clear stored history: %+v", stored)
+		}
+	})
+	t.Run("subsequent_missing_provenance_after_seen_rejects", func(t *testing.T) {
+		svc, qm, pol, binding, token := sliceACertHistoryFixture(t, now)
+		good := sliceACertHistoryScore(pol, binding, token, now, TrojanCertModeStrict, "default_strict")
+		if !good.BusinessReady || len(good.Business["ai_service"]) != 3 {
+			t.Fatalf("good fixture not ready: %+v", good.Evidence["ai_service"])
+		}
+		if err := qm.Store().SaveScores(map[string]quality.NodeScore{"candidate": good}); err != nil {
+			t.Fatal(err)
+		}
+		scores := []quality.NodeScore{good}
+		svc.bindHistoryCert(scores, strictState)
+		if len(scores[0].Business["ai_service"]) != 3 || !scores[0].BusinessReady {
+			t.Fatalf("valid sampled provenance must establish baseline and preserve history: %+v", scores[0])
+		}
+		// Same key already seen in histCert. Missing provenance in a later round
+		// must still reject inheritance rather than trusting seen state.
+		missing := sliceACertHistoryScore(pol, binding, token, now, "", "")
+		if err := qm.Store().SaveScores(map[string]quality.NodeScore{"candidate": missing}); err != nil {
+			t.Fatal(err)
+		}
+		next := []quality.NodeScore{missing}
+		svc.bindHistoryCert(next, strictState)
+		if len(next[0].Business["ai_service"]) != 0 || next[0].BusinessReady || next[0].Evidence["ai_service"].Ready {
+			t.Fatalf("subsequent missing provenance must reject history even when seen: %+v", next[0])
+		}
+		stored := qm.Store().ScoresMap()["candidate"]
+		if len(stored.Business["ai_service"]) != 0 || stored.BusinessReady || stored.Evidence["ai_service"].Ready {
+			t.Fatalf("subsequent missing provenance must clear stored history: %+v", stored)
+		}
+	})
+	modePairs := []struct {
+		name        string
+		firstMode   string
+		firstSource string
+		nextMode    string
+		nextSource  string
+		firstState  trojanCertState
+		nextState   trojanCertState
+	}{
+		{
+			name: "strict_to_insecure", firstMode: TrojanCertModeStrict, firstSource: "default_strict",
+			nextMode: TrojanCertModeInsecure, nextSource: "uri_allowinsecure",
+			firstState: strictState, nextState: insecureState,
+		},
+		{
+			name: "insecure_to_strict", firstMode: TrojanCertModeInsecure, firstSource: "uri_allowinsecure",
+			nextMode: TrojanCertModeStrict, nextSource: "default_strict",
+			firstState: insecureState, nextState: strictState,
+		},
+	}
+	for _, tc := range modePairs {
+		t.Run("mode_change_"+tc.name, func(t *testing.T) {
+			svc, qm, pol, binding, token := sliceACertHistoryFixture(t, now)
+			first := sliceACertHistoryScore(pol, binding, token, now, tc.firstMode, tc.firstSource)
+			if err := qm.Store().SaveScores(map[string]quality.NodeScore{"candidate": first}); err != nil {
+				t.Fatal(err)
+			}
+			scores := []quality.NodeScore{first}
+			svc.bindHistoryCert(scores, tc.firstState)
+			if len(scores[0].Business["ai_service"]) != 3 || !scores[0].BusinessReady {
+				t.Fatalf("initial provenance mode must preserve history: %+v", scores[0])
+			}
+			changed := sliceACertHistoryScore(pol, binding, token, now, tc.nextMode, tc.nextSource)
+			if err := qm.Store().SaveScores(map[string]quality.NodeScore{"candidate": changed}); err != nil {
+				t.Fatal(err)
+			}
+			next := []quality.NodeScore{changed}
+			svc.bindHistoryCert(next, tc.nextState)
+			if len(next[0].Business["ai_service"]) != 0 || next[0].BusinessReady || next[0].Evidence["ai_service"].Ready {
+				t.Fatalf("cert mode change must reject/clear history: %+v", next[0])
+			}
+			stored := qm.Store().ScoresMap()["candidate"]
+			if len(stored.Business["ai_service"]) != 0 || stored.BusinessReady || stored.Evidence["ai_service"].Ready {
+				t.Fatalf("cert mode change must clear stored history: %+v", stored)
+			}
+		})
+	}
+}
+
+func TestSliceAThreeRoundSampledScoringRebuildStrictTrojan(t *testing.T) {
+	ctx := context.Background()
+	oldURI := synthTrojanURI("SYNTH_CRED_OLD", "192.0.2.70", "443", "old.example.invalid", "", "OLD")
+	keepURI := synthTrojanURI("SYNTH_CRED_KEEP", "192.0.2.73", "443", "keep.example.invalid", "", "KEEP")
+	candURI := synthTrojanURI("SYNTH_CRED_CAND", "192.0.2.71", "443", "cand.example.invalid", "", "CAND")
+	live := `dns {
+    upstream {
+        googledns: 'tcp+udp://8.8.8.8:53'
+    }
+    routing {
+        request {
+            qname(geosite:category-ads-all) -> reject
+        }
+    }
+}
+node {
+    PROTECTED: 'anytls://x@192.0.2.72:443'
+    OLD: '` + oldURI + `'
+    KEEP: '` + keepURI + `'
+    CAND: '` + candURI + `'
+}
+group {
+    ai_service {
+        filter: name('PROTECTED') [add_latency: -1000ms]
+        filter: name('OLD', 'KEEP')
+        policy: min_moving_avg
+    }
+}
+routing {
+    dscp(4) -> must_direct
+    pname(tailscaled) && l4proto(udp) -> must_direct
+    dip(geoip: private) && !dport(53) -> must_direct
+    dip(geoip: cn) && !dport(53) -> must_direct
+    domain(geosite: google) -> ai_service
+    fallback: ai_service
+}
+`
+	env := newSynthEnv(t, live, oldURI+"\n"+keepURI+"\n"+candURI, true, true)
+	if err := env.sm.SetConfigMode(subscriptions.ConfigModeExistingLayered); err != nil {
+		t.Fatal(err)
+	}
+	pol := sliceASavePolicy(t, env.qm, func(p *quality.Policy) { p.PinnedAINodes = []string{"PROTECTED"} })
+	env.qm.SetLiveGroupProvider(func() map[string][]quality.LiveMemberInfo {
+		return map[string][]quality.LiveMemberInfo{"ai_service": {{Name: "PROTECTED"}, {Name: "OLD"}, {Name: "KEEP"}}}
+	})
+	now := time.Date(2026, 12, 26, 16, 0, 0, 0, time.UTC)
+	env.svc.now = func() time.Time { return now }
+	runID := "run-synth-1"
+	run := quality.QualityRun{ID: runID, Status: "succeeded", Trigger: "schedule"}
+	nodes, err := env.sm.CachedNodes()
+	if err != nil || len(nodes) != 3 {
+		t.Fatalf("synthetic nodes: n=%d err=%v", len(nodes), err)
+	}
+	byName := map[string]subscriptions.ParsedNode{}
+	for _, n := range nodes {
+		byName[n.Name] = n
+	}
+	feedOf := func(n subscriptions.ParsedNode) quality.FeedNode {
+		return quality.FeedNode{
+			SourceID: n.SourceID, URI: n.OriginalURI, Provider: n.Provider,
+			Proto: n.Proto, Server: n.Server, Port: n.Port, Raw: n.ClashMap,
+		}
+	}
+	candNode, ok := byName["CAND"]
+	if !ok {
+		t.Fatalf("missing CAND source node: %+v", nodes)
+	}
+	oldNode := byName["OLD"]
+	keepNode := byName["KEEP"]
+	candFeed := feedOf(candNode)
+	candBinding := env.qm.Store().Binding(candFeed)
+	if candBinding == "" {
+		t.Fatal("empty CAND binding")
+	}
+	tier, definition, tag := quality.BusinessProvenance(pol, candBinding)
+	var candScore quality.NodeScore
+	haveScore := false
+	for i, at := range []time.Time{now.Add(-2 * time.Hour), now.Add(-time.Hour), now} {
+		obs := quality.NewNodeObservation(candFeed, env.qm.Store(), at.Format(time.RFC3339))
+		if obs.CertMode != quality.CertModeStrict || obs.CertModeSource == "" {
+			t.Fatalf("round %d sampler must stamp strict provenance: mode=%q source=%q", i, obs.CertMode, obs.CertModeSource)
+		}
+		obs.Alive = true
+		obs.LatencyMS, obs.P95MS = 180, 400
+		obs.AIReady, obs.StreamReady = true, true
+		obs.ExitHash, obs.CountryCF, obs.CountryIPInfo, obs.ASN = "CAND", "US", "US", "AS2"
+		obs.BusinessObserved = true
+		obs.Business = quality.BusinessHistory{"ai_service": {{
+			At: at.Unix(), Status: "ok", Target: "OpenAI", FirstMS: 900,
+			Schema: quality.BusinessWindowSchema, EvidenceTier: tier, ProbeRules: quality.BusinessProbeRules,
+			WindowDefinition: definition, BindingTag: tag,
+		}}}
+		if !haveScore {
+			candScore = quality.ApplyObservation(nil, obs, pol)
+			haveScore = true
+		} else {
+			candScore = quality.ApplyObservation(&candScore, obs, pol)
+		}
+	}
+	if candScore.CertMode != quality.CertModeStrict || candScore.CertModeSource == "" {
+		t.Fatalf("scoring must retain sampled strict provenance without manual CertMode: mode=%q source=%q", candScore.CertMode, candScore.CertModeSource)
+	}
+	if len(candScore.Business["ai_service"]) != 3 {
+		t.Fatalf("3-round scoring must accumulate 3 windows: %d", len(candScore.Business["ai_service"]))
+	}
+	candScore.AIRepeat = "passed"
+	candScore.RunID = runID
+	candScore.RefreshEvidenceWithPolicy(now, pol)
+	if !candScore.BusinessReady {
+		t.Fatalf("3-round sampled strict candidate not ready: %+v", candScore.Evidence["ai_service"])
+	}
+	oldBinding := env.qm.Store().Binding(feedOf(oldNode))
+	keepBinding := env.qm.Store().Binding(feedOf(keepNode))
+	oldScore := quality.NodeScore{
+		Name: "OLD", Proto: "trojan", Binding: oldBinding, HistoryBinding: env.qm.Store().HistoryBinding(),
+		RunID: runID, Alive: false, ConsecFails: 2, CountryCF: "US", CountryIPInfo: "US", ASN: "AS1", ExitHash: "OLD",
+		LastCheckedAt: now.Format(time.RFC3339), GroupScores: map[string]float64{"ai_service": 69},
+		CertMode: quality.CertModeStrict, CertModeSource: "default_strict",
+	}
+	oldScore.RefreshEvidenceWithPolicy(now, pol)
+	keepScore := sliceAScore(pol, "KEEP", keepBinding, env.qm.Store().HistoryBinding(), now, 85)
+	keepScore.Proto = "trojan"
+	keepScore.RunID = runID
+	keepScore.ASN = "AS3"
+	keepScore.CertMode = quality.CertModeStrict
+	keepScore.CertModeSource = "default_strict"
+	keepScore.RefreshEvidenceWithPolicy(now, pol)
+	if err := env.qm.Store().SaveScores(map[string]quality.NodeScore{"OLD": oldScore, "KEEP": keepScore, "CAND": candScore}); err != nil {
+		t.Fatal(err)
+	}
+	if err := env.qm.Store().SaveRun(run, 5); err != nil {
+		t.Fatal(err)
+	}
+	rep := env.svc.Rebuild(ctx)
+	if len(rep.Recommendations) != 1 || len(rep.Recommendations[0].Added) != 1 || rep.Recommendations[0].Added[0] != "CAND" {
+		t.Fatalf("real 3-round sampled scoring must recommend strict CAND: recs=%+v diffs=%+v", rep.Recommendations, rep.GroupDiffs)
+	}
+	stored := env.qm.Store().ScoresMap()["CAND"]
+	if len(stored.Business["ai_service"]) != 3 || stored.CertMode != quality.CertModeStrict || stored.CertModeSource == "" {
+		t.Fatalf("consistent sampled strict history must be preserved: %+v", stored)
 	}
 }

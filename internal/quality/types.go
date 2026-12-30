@@ -228,6 +228,7 @@ type NodeScore struct {
 	HistoryBinding          string `json:"-"`
 	CurrentBusinessObserved bool   `json:"-"`
 	CertMode                string `json:"-"`
+	CertModeSource          string `json:"-"`
 	InsecureTLS             bool   `json:"-"`
 	businessContext         *businessContext
 	RunID                   string             `json:"run_id,omitempty"`

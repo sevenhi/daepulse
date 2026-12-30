@@ -398,6 +398,7 @@ func TestSliceACertModeChangeBeforeFirstBindInvalidatesHistory(t *testing.T) {
 	binding := strings.Repeat("d", 64)
 	score := sliceAScore(pol, "candidate", binding, "session-cert", now, 95)
 	score.CertMode = TrojanCertModeInsecure
+	score.CertModeSource = "uri_allowinsecure"
 	score.InsecureTLS = true
 	score.RefreshEvidenceWithPolicy(now, pol)
 	if !score.BusinessReady || len(score.Business["ai_service"]) != 3 {

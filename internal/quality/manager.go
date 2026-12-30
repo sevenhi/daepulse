@@ -609,12 +609,14 @@ func (m *Manager) executeRun(ctx context.Context, run *QualityRun, pol Policy, c
 	previous := m.previousScores()
 	scoresMap := make(map[string]NodeScore, len(nodes))
 	keys := map[string]string{}
+	feedNodes := make(map[string]FeedNode, len(nodes))
 	for _, n := range nodes {
 		if _, exists := keys[n.Name]; exists {
 			finish("failed", "节点名称重复，未更新评分")
 			return
 		}
 		keys[n.Name] = m.store.Binding(n)
+		feedNodes[n.Name] = n
 	}
 	batchSize := pol.BatchSize
 	if batchSize < 1 {
@@ -665,6 +667,9 @@ func (m *Manager) executeRun(ctx context.Context, run *QualityRun, pol Policy, c
 			obs.Binding = keys[obs.Name]
 			if obs.HistoryBinding == "" {
 				obs.HistoryBinding = m.store.HistoryBinding()
+			}
+			if feedNode, ok := feedNodes[obs.Name]; ok {
+				obs.CertMode, obs.CertModeSource = sampleCertMode(feedNode)
 			}
 			ns := ApplyObservation(prev, obs, pol)
 			ns.Binding = keys[obs.Name]

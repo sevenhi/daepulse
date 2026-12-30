@@ -33,6 +33,7 @@ type NodeObservation struct {
 	Binding          string
 	HistoryBinding   string
 	CertMode         string
+	CertModeSource   string
 	Checks           map[string]bool
 	Name             string
 	Provider         string
@@ -246,16 +247,7 @@ func classifyErr(err error) string {
 }
 
 func probeSingleNode(ctx context.Context, node FeedNode, port int, store *Store, excludedAI map[string]bool, checkedAt string) NodeObservation {
-	obs := NodeObservation{
-		Name:      node.Name,
-		Provider:  node.Provider,
-		Proto:     node.Proto,
-		CheckedAt: checkedAt,
-	}
-	if store != nil {
-		obs.Binding = store.Binding(node)
-		obs.HistoryBinding = store.HistoryBinding()
-	}
+	obs := NewNodeObservation(node, store, checkedAt)
 
 	// Stage 1: fast alive & latency check
 	c1 := makeProxyClient(port, 6*time.Second)

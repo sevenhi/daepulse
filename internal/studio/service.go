@@ -379,11 +379,14 @@ func (s *Service) build(ctx context.Context) (CandidateReport, DeployPayload) {
 	}
 	var policy quality.Policy
 	var runID string
+	var policyRev, scoresRev, runsRev uint64
 	if s.quality != nil {
 		policy = s.quality.Store().Policy()
 		if runs := s.quality.Store().RunIndex(); len(runs) > 0 {
 			runID = runs[0].ID
 		}
+		rev := s.quality.Store().Revision()
+		policyRev, scoresRev, runsRev = rev.Policy, rev.Scores, rev.Runs
 	}
 	policyJSON, _ := json.Marshal(policy)
 
@@ -394,13 +397,17 @@ func (s *Service) build(ctx context.Context) (CandidateReport, DeployPayload) {
 	s.last = &cp
 	s.mu.Unlock()
 	return report, DeployPayload{
-		ConfigMode:         report.ConfigMode,
-		FullConfig:         fullConfig,
-		RedactedPreview:    report.StarterPreview,
-		PinnedAINodes:      report.PinnedAINodes,
-		ExpectedLiveSHA:    expectedSHA,
-		ExpectedPolicyJSON: string(policyJSON),
-		ExpectedRunID:      runID,
+		ConfigMode:               report.ConfigMode,
+		FullConfig:               fullConfig,
+		RedactedPreview:          report.StarterPreview,
+		PinnedAINodes:            report.PinnedAINodes,
+		ExpectedLiveSHA:          expectedSHA,
+		ExpectedPolicyJSON:       string(policyJSON),
+		ExpectedRunID:            runID,
+		ExpectedPolicyRev:        policyRev,
+		ExpectedScoresRev:        scoresRev,
+		ExpectedRunsRev:          runsRev,
+		ExpectedSourceGeneration: s.sourceGeneration(),
 	}
 }
 
@@ -469,11 +476,18 @@ func (s *Service) publish(ctx context.Context, trigger, revision string, reviewe
 		}
 	}
 	payload.Trigger = trigger
+	var gatePassed bool
+	var gatePauseEpoch uint64
 	if trigger == "auto_safe" && s.quality != nil {
 		expected := payload
 		expectedRecs := rep.Recommendations
 		payload.PreCommitCheck = func() string {
-			return s.autoPublishCommitGate(ctx, dep, expected, expectedRecs)
+			reason, epoch := s.autoPublishCommitGate(ctx, dep, expected, expectedRecs)
+			if reason == "" {
+				gatePassed = true
+				gatePauseEpoch = epoch
+			}
+			return reason
 		}
 	}
 	res, err := dep.Publish(ctx, payload)
@@ -489,10 +503,14 @@ func (s *Service) publish(ctx context.Context, trigger, revision string, reviewe
 		if trigger == "auto_safe" {
 			if err == nil && res.OK {
 				st.LastAutoPublishAt = s.currentTime().Format(time.RFC3339)
-				st.AutoPaused = false
-				st.AutoPauseReason = ""
-				st.PublishDeferredReason = ""
-			} else {
+				// Only update pause fields when the exact approval epoch still
+				// matches; a concurrent AutoPaused=true must never be cleared.
+				if gatePassed && st.AutoPauseEpoch == gatePauseEpoch && !st.AutoPaused {
+					st.AutoPaused = false
+					st.AutoPauseReason = ""
+					st.PublishDeferredReason = ""
+				}
+			} else if !gatePassed || st.AutoPauseEpoch == gatePauseEpoch {
 				st.AutoPaused = true
 				st.AutoPauseReason = res.Message
 			}
@@ -680,6 +698,13 @@ func (s *Service) autoCheckTime() time.Time {
 	return s.currentTime()
 }
 
+func (s *Service) sourceGeneration() uint64 {
+	if s.subs == nil {
+		return 0
+	}
+	return s.subs.Generation()
+}
+
 func (s *Service) recordPublishDeferred(reason string) {
 	if s.state == nil {
 		return
@@ -704,40 +729,53 @@ func sameRecommendations(a, b []quality.GroupRecommendation) bool {
 // autoPublishCommitGate is the complete final auto-publish gate. It is invoked
 // by the real deployer through DeployPayload.PreCommitCheck while the deployer
 // lock is held and before any config temp write, backup, rename or dae reload.
-// Every refusal returns a deferred reason and never trips AutoPaused.
-func (s *Service) autoPublishCommitGate(ctx context.Context, dep Deployer, expected DeployPayload, expectedRecs []quality.GroupRecommendation) string {
+// Slow live-group recomputation is followed by a fresh-clock, fresh-revision
+// final gate immediately before returning to the deployer. Every refusal
+// returns a deferred reason and never trips AutoPaused.
+func (s *Service) autoPublishCommitGate(ctx context.Context, dep Deployer, expected DeployPayload, expectedRecs []quality.GroupRecommendation) (string, uint64) {
 	if s.quality == nil {
-		return "quality_unavailable"
+		return "quality_unavailable", 0
 	}
+	store := s.quality.Store()
 	st := s.state.Get()
 	if st.AutoPaused {
-		return "auto_paused"
+		return "auto_paused", 0
 	}
-	pol := s.quality.Store().Policy()
+	epoch := st.AutoPauseEpoch
+	pol, runs, revEntry := store.PolicyRuns()
 	if !pol.Enabled {
-		return "policy_disabled"
+		return "policy_disabled", 0
 	}
 	if pol.PublishMode != "auto_safe" {
-		return "publish_mode_not_auto_safe"
+		return "publish_mode_not_auto_safe", 0
 	}
 	now := s.autoCheckTime()
 	if reason := s.autoPublishGateAt(pol, now); reason != "" {
-		return reason
+		return reason, 0
 	}
 	policyJSON, _ := json.Marshal(pol)
 	if string(policyJSON) != expected.ExpectedPolicyJSON {
-		return "policy_version_changed"
+		return "policy_version_changed", 0
 	}
-	runs := s.quality.Store().RunIndex()
+	if revEntry.Policy != expected.ExpectedPolicyRev {
+		return "policy_version_changed", 0
+	}
+	if revEntry.Scores != expected.ExpectedScoresRev || revEntry.Runs != expected.ExpectedRunsRev {
+		return "evidence_changed", 0
+	}
+	sourceGen := s.sourceGeneration()
+	if sourceGen != expected.ExpectedSourceGeneration {
+		return "source_snapshot_changed", 0
+	}
 	if len(runs) == 0 || runs[0].ID != expected.ExpectedRunID || runs[0].Status != "succeeded" {
-		return "evidence_run_changed"
+		return "evidence_run_changed", 0
 	}
 	liveText, liveSHA, err := dep.ReadLiveConfig(ctx)
 	if err != nil || strings.TrimSpace(liveText) == "" {
-		return autoSafeLiveReadReason
+		return autoSafeLiveReadReason, 0
 	}
 	if expected.ExpectedLiveSHA != "" && liveSHA != expected.ExpectedLiveSHA {
-		return "live_config_changed"
+		return "live_config_changed", 0
 	}
 	var nodes []subscriptions.ParsedNode
 	if s.subs != nil {
@@ -746,28 +784,92 @@ func (s *Service) autoPublishCommitGate(ctx context.Context, dep Deployer, expec
 		}
 	}
 	certState := s.trojanCertState(liveText)
-	scores := verifiedScores(s.quality.Store(), liveText, nodes, now)
+	scores := verifiedScores(store, liveText, nodes, now)
 	s.bindHistoryCert(scores, certState)
 	enrichScoresCert(scores, certState)
 	freshConfig, freshDiffs, freshRecs := s.managedCandidate(liveText, scores)
 	if reason := autoSafeDiffGuardReason(freshDiffs); reason != "" && len(freshRecs) == 0 {
-		return reason
+		return reason, 0
 	}
 	if len(freshRecs) == 0 || !sameRecommendations(freshRecs, expectedRecs) || freshConfig != expected.FullConfig {
-		return "evidence_changed"
+		return "evidence_changed", 0
 	}
-	// Re-read policy and run identity after recomputation so a concurrent
-	// change cannot slip between the checks and the write.
-	polAfter := s.quality.Store().Policy()
+
+	// All slow queries and recomputation are complete. Re-verify using a fresh
+	// review clock and fresh synchronized revisions immediately before return.
+	nowAfter := s.autoCheckTime()
+	stAfter := s.state.Get()
+	if stAfter.AutoPaused {
+		return "auto_paused", 0
+	}
+	if stAfter.AutoPauseEpoch != epoch {
+		return "auto_state_changed", 0
+	}
+	polAfter, runsAfter, revAfter := store.PolicyRuns()
+	if !polAfter.Enabled {
+		return "policy_disabled", 0
+	}
+	if polAfter.PublishMode != "auto_safe" {
+		return "publish_mode_not_auto_safe", 0
+	}
+	if reason := s.autoPublishGateAt(polAfter, nowAfter); reason != "" {
+		return reason, 0
+	}
 	policyAfterJSON, _ := json.Marshal(polAfter)
 	if string(policyAfterJSON) != expected.ExpectedPolicyJSON {
-		return "policy_version_changed"
+		return "policy_version_changed", 0
 	}
-	runsAfter := s.quality.Store().RunIndex()
 	if len(runsAfter) == 0 || runsAfter[0].ID != expected.ExpectedRunID || runsAfter[0].Status != "succeeded" {
-		return "evidence_run_changed"
+		return "evidence_run_changed", 0
 	}
-	return ""
+	if revAfter.Policy != revEntry.Policy || revAfter.Policy != expected.ExpectedPolicyRev {
+		return "policy_version_changed", 0
+	}
+	if revAfter.Scores != revEntry.Scores || revAfter.Runs != revEntry.Runs ||
+		revAfter.Scores != expected.ExpectedScoresRev || revAfter.Runs != expected.ExpectedRunsRev {
+		return "evidence_changed", 0
+	}
+	if s.sourceGeneration() != sourceGen || sourceGen != expected.ExpectedSourceGeneration {
+		return "source_snapshot_changed", 0
+	}
+	// Fresh 72h validity check for every winning candidate window. Assess uses
+	// the fresh clock and current clock-space evidence rules.
+	byName := make(map[string]quality.NodeScore, len(scores))
+	for _, sc := range scores {
+		byName[sc.Name] = sc
+	}
+	for _, rec := range freshRecs {
+		for _, name := range rec.Added {
+			sc, ok := byName[name]
+			if !ok {
+				return "evidence_changed", 0
+			}
+			sc.RefreshEvidenceWithPolicy(nowAfter, polAfter)
+			a := sc.Evidence[rec.Group]
+			if !a.Ready || (rec.Group == "ai_service" && !sc.BusinessReady) {
+				return "evidence_changed", 0
+			}
+		}
+	}
+	// Final sync check: no state, evidence or source mutation occurred during
+	// the short candidate-window validation above.
+	stFinal := s.state.Get()
+	if stFinal.AutoPaused {
+		return "auto_paused", 0
+	}
+	if stFinal.AutoPauseEpoch != epoch {
+		return "auto_state_changed", 0
+	}
+	if revFinal := store.Revision(); revFinal != revAfter {
+		if revFinal.Policy != revAfter.Policy {
+			return "policy_version_changed", 0
+		}
+		return "evidence_changed", 0
+	}
+	if s.sourceGeneration() != sourceGen {
+		return "source_snapshot_changed", 0
+	}
+	return "", epoch
 }
 
 // autoPublishGate enforces timezone validity, fail-closed evidence tier and the

@@ -45,7 +45,11 @@ func (s *StateStore) Get() StudioState {
 func (s *StateStore) Update(fn func(st *StudioState)) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	beforePaused, beforeReason := s.state.AutoPaused, s.state.AutoPauseReason
 	fn(&s.state)
+	if s.state.AutoPaused != beforePaused || s.state.AutoPauseReason != beforeReason {
+		s.state.AutoPauseEpoch++
+	}
 	if s.dir == "" {
 		return nil
 	}

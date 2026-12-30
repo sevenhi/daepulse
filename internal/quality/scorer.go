@@ -46,12 +46,24 @@ func ApplyObservation(prev *NodeScore, obs NodeObservation, policy Policy) NodeS
 	if !obs.Alive {
 		observed = false
 	}
-	certMode := obs.CertMode
-	if certMode == "" && prev != nil {
-		certMode = prev.CertMode
+	certMode := strings.TrimSpace(obs.CertMode)
+	certSource := strings.TrimSpace(obs.CertModeSource)
+	trojan := strings.EqualFold(strings.TrimSpace(obs.Proto), "trojan") || (prev != nil && strings.EqualFold(strings.TrimSpace(prev.Proto), "trojan"))
+	if trojan && certSource == "" {
+		certMode = ""
 	}
 	mergePrev := prev
-	if prev != nil && prev.CertMode != "" && certMode != "" && prev.CertMode != certMode {
+	if trojan {
+		// Certificate-bearing Trojan history is inherited only when both the
+		// previous in-memory score and the current observation carry verifiable
+		// sampling provenance for the same mode. Persisted scores have no
+		// provenance (json:"-"), so old windows are never backfilled from the
+		// current mode.
+		mergePrev = nil
+		if prev != nil && certSource != "" && strings.TrimSpace(prev.CertModeSource) != "" && strings.TrimSpace(prev.CertMode) == certMode {
+			mergePrev = prev
+		}
+	} else if prev != nil && prev.CertMode != "" && certMode != "" && prev.CertMode != certMode {
 		cp := *prev
 		cp.Business = nil
 		mergePrev = &cp
@@ -67,6 +79,8 @@ func ApplyObservation(prev *NodeScore, obs NodeObservation, policy Policy) NodeS
 		EvidenceTier:            ctx.EvidenceTier,
 		CurrentBusinessObserved: observed,
 		CertMode:                certMode,
+		CertModeSource:          certSource,
+		InsecureTLS:             certMode == CertModeInsecure,
 		businessContext:         &ctx,
 	}
 	hasPrev := prev != nil && prev.LastCheckedAt != ""

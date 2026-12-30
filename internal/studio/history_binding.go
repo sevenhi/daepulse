@@ -53,13 +53,15 @@ func clearHistoryForCert(n *quality.NodeScore, binding, reason string, store *qu
 }
 
 // bindHistoryCert ties business history readiness to the process-local history
-// binding and the in-memory certificate mode proof. Cert mode is never added to
-// persisted score/window fields (NodeScore.CertMode remains json:"-").
+// binding and the in-memory certificate mode proof. Cert mode and its sampler
+// provenance are never added to persisted score/window fields (both remain
+// json:"-").
 //
-// On first sight the prior mode carried by the score is verified against the
-// current provable mode before prior windows are trusted. A missing/unprovable
-// prior provenance or a cert mode change before the first build rejects the
-// inherited history immediately; only a proven, consistent mode is recorded.
+// The prior mode carried by the in-memory score is verified against the
+// current provable mode before prior windows are trusted. Valid provenance
+// establishes the baseline on first sight even when history already exists; a
+// cert mode change, or missing/unprovable provenance on either first sight or
+// a later round, always rejects and clears inherited history.
 func (s *Service) bindHistoryCert(scores []quality.NodeScore, certState trojanCertState) {
 	if s.quality == nil {
 		return
@@ -72,6 +74,7 @@ func (s *Service) bindHistoryCert(scores []quality.NodeScore, certState trojanCe
 			continue
 		}
 		priorMode := strings.TrimSpace(n.CertMode)
+		priorSource := strings.TrimSpace(n.CertModeSource)
 		hasHistory := hasBusinessHistory(n)
 		currentMode, proven := provenCurrentCertMode(certState, n)
 		key := n.Binding + "|" + n.HistoryBinding
@@ -90,17 +93,27 @@ func (s *Service) bindHistoryCert(scores []quality.NodeScore, certState trojanCe
 				delete(s.histCert, key)
 			}
 		} else {
-			if seen && prev != currentMode {
+			missingPrior := currentMode != "" && (priorSource == "" || priorMode == "")
+			certChanged := priorSource != "" && priorMode != "" && priorMode != currentMode
+			switch {
+			case seen && prev != currentMode:
 				reject = true
 				reason = "证书模式已变化，历史业务窗口失效"
-			} else if priorMode != "" && priorMode != currentMode {
+			case missingPrior:
+				// Missing/unprovable sampled provenance always rejects inherited
+				// history, even when a previous round already established seen.
+				if hasHistory || n.BusinessReady || seen {
+					reject = true
+					reason = "历史业务窗口证书模式来源不可验证，窗口失效"
+					delete(s.histCert, key)
+				}
+			case certChanged:
 				reject = true
 				reason = "证书模式已变化，历史业务窗口失效"
-			} else if !seen && hasHistory && priorMode == "" && currentMode != "" {
-				reject = true
-				reason = "历史业务窗口证书模式来源不可验证，窗口失效"
 			}
-			if !reject || reason == "证书模式已变化，历史业务窗口失效" {
+			if !reject && !missingPrior {
+				s.histCert[key] = currentMode
+			} else if reason == "证书模式已变化，历史业务窗口失效" {
 				s.histCert[key] = currentMode
 			}
 		}

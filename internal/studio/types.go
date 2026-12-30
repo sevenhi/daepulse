@@ -39,14 +39,18 @@ type RollbackInfo struct {
 }
 
 type DeployPayload struct {
-	ConfigMode         string
-	Trigger            string // "manual" | "auto_safe"
-	FullConfig         string
-	RedactedPreview    string
-	PinnedAINodes      []string
-	ExpectedLiveSHA    string
-	ExpectedPolicyJSON string `json:"-"`
-	ExpectedRunID      string `json:"-"`
+	ConfigMode               string
+	Trigger                  string // "manual" | "auto_safe"
+	FullConfig               string
+	RedactedPreview          string
+	PinnedAINodes            []string
+	ExpectedLiveSHA          string
+	ExpectedPolicyJSON       string `json:"-"`
+	ExpectedRunID            string `json:"-"`
+	ExpectedPolicyRev        uint64 `json:"-"`
+	ExpectedScoresRev        uint64 `json:"-"`
+	ExpectedRunsRev          uint64 `json:"-"`
+	ExpectedSourceGeneration uint64 `json:"-"`
 	// PreCommitCheck, when set, runs inside the real deployer lock after all
 	// earlier work in Publish has acquired the lock and before any config temp
 	// file, backup, rename or dae reload. A non-empty return defers cleanly
@@ -74,6 +78,11 @@ type StudioState struct {
 	AutoPauseReason       string         `json:"auto_pause_reason,omitempty"`
 	PublishDeferredReason string         `json:"publish_deferred_reason,omitempty"`
 	LastDeploy            *PublishResult `json:"last_deploy,omitempty"`
+	// AutoPauseEpoch increments under StateStore's mutex whenever pause state
+	// or its reason changes. Auto-publish compare-and-updates against the epoch
+	// observed when its final gate passed, so a concurrent pause is never
+	// cleared or overwritten.
+	AutoPauseEpoch uint64 `json:"-"`
 }
 
 type CandidateReport struct {
