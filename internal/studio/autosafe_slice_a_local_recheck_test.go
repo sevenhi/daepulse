@@ -194,6 +194,9 @@ func TestSliceALocalManualPublishRechecksTargetAfterValidate(t *testing.T) {
 			if !strings.Contains(out.res.Message, "本地配置已变化") {
 				t.Fatalf("manual publish refusal message wrong: %+v", out.res)
 			}
+			if out.res.DeferredReason != autoPublishDeferredLiveConfigChanged {
+				t.Fatalf("manual drift must be marked as config-drift deferral: %+v", out.res)
+			}
 			for _, step := range out.res.Steps {
 				if step.Name == "backup" || step.Name == "write_config" || step.Name == "reload_dae" {
 					t.Fatalf("refused manual publish must not mutate: step=%+v", step)
@@ -260,8 +263,8 @@ func TestSliceALocalAutoPublishRechecksTargetAfterValidate(t *testing.T) {
 	case <-time.After(8 * time.Second):
 		t.Fatal("auto publish did not return after validate release")
 	}
-	if res.ok || !strings.Contains(res.reason, "本地配置已变化") {
-		t.Fatalf("auto publish must reject post-validate target change: ok=%v reason=%q", res.ok, res.reason)
+	if res.ok || res.reason != autoPublishDeferredLiveConfigChanged {
+		t.Fatalf("auto publish must defer drift with %q: ok=%v reason=%q", autoPublishDeferredLiveConfigChanged, res.ok, res.reason)
 	}
 	configAfter, err := os.ReadFile(env.livePath)
 	if err != nil {
@@ -278,6 +281,12 @@ func TestSliceALocalAutoPublishRechecksTargetAfterValidate(t *testing.T) {
 		t.Fatalf("refused auto publish must not verify: verifies=%d", got)
 	}
 	st := env.svc.State().Get()
+	if st.AutoPaused {
+		t.Fatalf("config drift must not trip AutoPaused: %+v", st)
+	}
+	if st.PublishDeferredReason != autoPublishDeferredLiveConfigChanged {
+		t.Fatalf("config drift deferred reason not recorded: %+v", st)
+	}
 	if st.LastAutoPublishAt != "" {
 		t.Fatalf("refused auto publish recorded a publish time: %+v", st)
 	}

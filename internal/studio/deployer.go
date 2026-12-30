@@ -289,16 +289,24 @@ func (d *commandDeployer) VerifyConnectivity(ctx context.Context) ([]StepResult,
 	return results, allOK
 }
 
-func deferPreCommit(payload DeployPayload, res *PublishResult) bool {
-	if payload.PreCommitCheck == nil {
+func deferCommitCheck(check func() string, res *PublishResult) bool {
+	if check == nil {
 		return false
 	}
-	if reason := payload.PreCommitCheck(); reason != "" {
+	if reason := check(); reason != "" {
 		res.Message = reason
 		res.DeferredReason = reason
 		return true
 	}
 	return false
+}
+
+func deferPreCommit(payload DeployPayload, res *PublishResult) bool {
+	return deferCommitCheck(payload.PreCommitCheck, res)
+}
+
+func deferFinalCommit(payload DeployPayload, res *PublishResult) bool {
+	return deferCommitCheck(payload.FinalCommitCheck, res)
 }
 
 func (d *commandDeployer) Publish(ctx context.Context, payload DeployPayload) (PublishResult, error) {
@@ -351,6 +359,7 @@ func (d *commandDeployer) publishLocalManaged(ctx context.Context, payload Deplo
 	}
 	if payload.ExpectedLiveSHA != "" && (!baselinePresent || baselineSHA != payload.ExpectedLiveSHA) {
 		res.Message = "本地配置已变化，请重新生成候选配置"
+		res.DeferredReason = autoPublishDeferredLiveConfigChanged
 		return res, fmt.Errorf("%s", res.Message)
 	}
 	if baselinePresent && d.studioDir() == "" {
@@ -392,34 +401,44 @@ func (d *commandDeployer) publishLocalManaged(ctx context.Context, payload Deplo
 	}
 	res.Steps = append(res.Steps, StepResult{Name: "dae_validate", Status: "ok", DurationMS: time.Since(t0).Milliseconds(), Detail: "语法校验通过"})
 
-	// Re-read the target after validate and verify the expected baseline still
-	// exists with the same SHA-256. Any external create/modify/delete during
-	// validate must abort before backup or rename, touching only our temp file.
+	// Run the slow/blocking commit gate after validate. This is where any
+	// LiveGroupProvider query or blocking snapshot read completes.
+	if deferPreCommit(payload, &res) {
+		return res, nil
+	}
+
+	// FINAL target existence + full SHA-256 re-read after all slow prechecks and
+	// before the pure in-memory final gate. Any external create/modify/delete
+	// during validate or the slow gate must abort before backup or rename,
+	// touching only our temp file.
 	postExisting, postErr := os.ReadFile(target)
 	if baselinePresent {
 		if postErr != nil {
 			if os.IsNotExist(postErr) {
 				res.Message = "本地配置已变化，请重新生成候选配置"
+				res.DeferredReason = autoPublishDeferredLiveConfigChanged
 				return res, fmt.Errorf("%s", res.Message)
 			}
 			return res, fmt.Errorf("旧配置读取失败")
 		}
 		if sha256Short(postExisting) != baselineSHA {
 			res.Message = "本地配置已变化，请重新生成候选配置"
+			res.DeferredReason = autoPublishDeferredLiveConfigChanged
 			return res, fmt.Errorf("%s", res.Message)
 		}
 	} else {
 		if postErr == nil {
 			res.Message = "本地配置已变化，请重新生成候选配置"
+			res.DeferredReason = autoPublishDeferredLiveConfigChanged
 			return res, fmt.Errorf("%s", res.Message)
 		}
 		if !os.IsNotExist(postErr) {
 			return res, fmt.Errorf("旧配置读取失败")
 		}
 	}
-	// Re-run the commit gate after validate and the read-only target recheck,
-	// immediately before backup/rename. Refusal cleans up the temp file via defer.
-	if deferPreCommit(payload, &res) {
+	// Pure in-memory final gate (fresh clock, blackout/72h, pinned epoch and
+	// revisions; no slow callbacks) immediately before backup/rename.
+	if deferFinalCommit(payload, &res) {
 		return res, nil
 	}
 	existing = postExisting
@@ -567,6 +586,7 @@ func (d *commandDeployer) publishWithManager(ctx context.Context, payload Deploy
 		if curSHA != payload.ExpectedLiveSHA {
 			res.Steps = append(res.Steps, StepResult{Name: "sha_guard", Status: "fail", Detail: "线上配置已被外部修改"})
 			res.Message = "检测到线上 config.dae 指纹已变化，请重新生成候选后再发布"
+			res.DeferredReason = autoPublishDeferredLiveConfigChanged
 			return res, fmt.Errorf("%s", res.Message)
 		}
 		res.Steps = append(res.Steps, StepResult{Name: "sha_guard", Status: "ok", Detail: "指纹一致 " + short12(curSHA)})

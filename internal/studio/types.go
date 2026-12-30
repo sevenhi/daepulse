@@ -56,6 +56,11 @@ type DeployPayload struct {
 	// file, backup, rename or dae reload. A non-empty return defers cleanly
 	// with zero writes and zero reloads.
 	PreCommitCheck func() string `json:"-"`
+	// FinalCommitCheck, when set, runs in the local path after the final target
+	// existence/SHA-256 re-read and immediately before backup/rename. It must be
+	// pure in-memory (no slow callbacks or live-group provider queries). A
+	// non-empty return defers cleanly with zero writes and zero reloads.
+	FinalCommitCheck func() string `json:"-"`
 }
 
 type PublishResult struct {
