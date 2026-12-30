@@ -279,7 +279,7 @@ func (m *machine) persist(s *record, p phase) error {
 	if !s.valid() {
 		return denied
 	}
-	if e := m.v.save(*s); e != nil {
+	if e := m.v.saveWithClock(*s, m.env.now); e != nil {
 		return e
 	}
 	return m.point("after:" + string(p))

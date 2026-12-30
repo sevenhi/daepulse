@@ -167,6 +167,9 @@ func (v *vault) deadline() (deadlineRecord, error) {
 	return d, nil
 }
 func (v *vault) save(s record) error {
+	return v.saveWithClock(s, nil)
+}
+func (v *vault) saveWithClock(s record, now func() time.Time) error {
 	if s.Phase == preparing {
 		d := deadlineRecord{s.Nonce, s.BootUntil}
 		if prev, e := v.deadline(); e != nil || prev.Nonce != s.Nonce {
@@ -221,9 +224,6 @@ func (v *vault) save(s record) error {
 	if e = v.pin.Sync(); e != nil {
 		return e
 	}
-	if v.sealed(s) && s.Phase.open() {
-		return denied
-	}
 	// All data required to authorize access is already durable. Unlink is
 	// the publication point. A lost unlink can only restore the veto, never
 	// turn an unconfirmed write into an authorized one.
@@ -233,6 +233,12 @@ func (v *vault) save(s record) error {
 	}
 	defer f.Close()
 	if got != marker {
+		return denied
+	}
+	// Sync can outlast the job even if the watchdog has not polled.
+	// Check the original deadline last, after all blocking verification.
+	// Initialization and closed recovery states need no admission clock.
+	if s.Phase != idle && s.Phase.open() && (now == nil || v.sealed(s) || !now().Before(s.BootUntil)) {
 		return denied
 	}
 	return syscall.Unlinkat(v.fd(), pending)

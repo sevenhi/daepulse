@@ -773,7 +773,7 @@ func TestMatrix(t *testing.T) {
 			}
 		})
 	}
-	for _, mode := range []string{"syncOnce", "syncAlways", "syncDuringFinish", "singleFinish", "blockedRename", "strangerPID", "strangerTicks", "strangerBoot", "restoreSwap", "restoreDamage", "backupPair"} {
+	for _, mode := range []string{"syncOnce", "syncAlways", "syncDuringFinish", "singleFinish", "blockedRename", "writerFirst", "inTime", "strangerPID", "strangerTicks", "strangerBoot", "restoreSwap", "restoreDamage", "backupPair"} {
 		run("Final-"+mode, func(t *testing.T, m *machine, f *simulation, r request) {
 			a := arm(t, m, r)
 			s := state(t, m, armed)
@@ -841,6 +841,75 @@ func TestMatrix(t *testing.T) {
 					t.Fatal("accepted failed terminal")
 				}
 				state(t, m, manual)
+			case "writerFirst", "inTime":
+				arrived, release := make(chan struct{}), make(chan struct{})
+				v.witnessFault = func(p phase) error {
+					if p == complete {
+						close(arrived)
+						<-release
+					}
+					return nil
+				}
+				result := make(chan error, 1)
+				go func() { result <- m.execute(a) }()
+				select {
+				case <-arrived:
+				case <-time.After(5 * time.Second):
+					t.Fatal("writer did not reach final sync")
+				}
+				if mode == "writerFirst" {
+					f.advance(s.BootUntil.Sub(f.now()) + time.Second)
+				}
+				close(release)
+				err := <-result
+				if mode == "inTime" {
+					if err != nil {
+						t.Fatal(err)
+					}
+					state(t, m, complete)
+					if m.access("GET", target.SHA, "/", true, false) != 0 || m.startup(target, f.now().Add(time.Minute)) != nil {
+						t.Fatal("timely publication blocked")
+					}
+					leave, e := m.enter()
+					if e != nil {
+						t.Fatal(e)
+					}
+					leave()
+					return
+				}
+				if err == nil {
+					t.Fatal("expired writer published")
+				}
+				loc := v.locate(s.Job)
+				check := func() {
+					state(t, m, manual)
+					m.gate.release()
+					if m.access("GET", target.SHA, "/", true, false) != 423 {
+						t.Fatal("access")
+					}
+					if leave, e := m.enter(); e == nil {
+						leave()
+						t.Fatal("enter")
+					}
+					if m.startup(target, f.now().Add(time.Minute)) == nil {
+						t.Fatal("startup")
+					}
+				}
+				restart := func() {
+					m.v.close()
+					fresh, e := reopen(loc)
+					if e != nil {
+						t.Fatal(e)
+					}
+					m = &machine{v: fresh, env: f, arch: "amd64", recoveryKeys: []ed25519.PublicKey{pub}}
+					check()
+				}
+				check()
+				restart()
+				autoSeal(t, m)
+				check()
+				restart()
+				m.v.close()
 			case "blockedRename":
 				observer, e := reopen(v.locate(s.Job))
 				if e != nil {
