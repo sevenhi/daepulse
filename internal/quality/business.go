@@ -50,15 +50,16 @@ var profiles = map[string][]string{
 // Provenance fields are non-sensitive and allow old history to be excluded
 // from readiness after identity, tier, timezone or rule changes.
 type BusinessWindow struct {
-	At               int64  `json:"at"`
-	Status           string `json:"status"`
-	Target           string `json:"target,omitempty"`
-	FirstMS          int    `json:"first_ms,omitempty"`
-	Schema           int    `json:"schema,omitempty"`
-	EvidenceTier     string `json:"evidence_tier,omitempty"`
-	ProbeRules       string `json:"probe_rules,omitempty"`
-	WindowDefinition string `json:"window_definition,omitempty"`
-	BindingTag       string `json:"binding_tag,omitempty"`
+	At                 int64  `json:"at"`
+	Status             string `json:"status"`
+	Target             string `json:"target,omitempty"`
+	FirstMS            int    `json:"first_ms,omitempty"`
+	Schema             int    `json:"schema,omitempty"`
+	EvidenceTier       string `json:"evidence_tier,omitempty"`
+	ProbeRules         string `json:"probe_rules,omitempty"`
+	WindowDefinition   string `json:"window_definition,omitempty"`
+	BindingTag         string `json:"binding_tag,omitempty"`
+	EvidenceGeneration uint64 `json:"evidence_generation,omitempty"`
 }
 type BusinessHistory map[string][]BusinessWindow
 
@@ -262,8 +263,14 @@ func mergeBusinessWithContextAt(prev *NodeScore, obs NodeObservation, ctx busine
 			if w.Schema != BusinessWindowSchema || w.ProbeRules != ctx.ProbeRules || w.ProbeRules == "" || w.EvidenceTier != ctx.EvidenceTier {
 				continue
 			}
+			if w.WindowDefinition != "" {
+				// A non-empty definition that does not match this policy (including
+				// a stale tier generation) is never re-stamped into current history.
+				continue
+			}
 			w.WindowDefinition = ctx.WindowDefinition
 			w.BindingTag = bindingTag(binding)
+			w.EvidenceGeneration = ctx.EvidenceGeneration
 			if !windowProvenanceOK(w, ctx, binding) {
 				continue
 			}
@@ -489,6 +496,12 @@ func (p PreparedEvidencePolicy) RefreshEvidence(n *NodeScore, now time.Time) {
 	n.businessContext = &ctx
 	n.EvidenceTier = ctx.EvidenceTier
 	n.refreshEvidenceWithContext(now)
+}
+
+// WindowProvenanceOK reports whether a stored window matches the captured
+// policy provenance, including the tier-switch evidence generation.
+func (p PreparedEvidencePolicy) WindowProvenanceOK(w BusinessWindow, binding string) bool {
+	return windowProvenanceOK(w, p.ctx, binding)
 }
 
 func noRedirect(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }

@@ -24,6 +24,7 @@ import { StatusBadge } from '../components/StatusBadge';
 
 import { NodeScoresTab } from '../components/studio/NodeScoresTab';
 import { AutoSafeReadinessCard } from '../components/studio/AutoSafeReadinessCard';
+import { loadAutoSafeData } from '../components/studio/autosafeData';
 
 import type {
   AutoSafeReadiness,
@@ -79,6 +80,8 @@ export function StudioPage({
   const [report, setReport] = useState<StudioCandidateReport | null>(null);
   const [qStatus, setQStatus] = useState<QualityStatus | null>(null);
   const [policy, setPolicy] = useState<QualityPolicy | null>(null);
+  const [policyLoaded, setPolicyLoaded] = useState(false);
+  const [policyError, setPolicyError] = useState<string | null>(null);
   const [readiness, setReadiness] = useState<AutoSafeReadiness | null>(null);
   const [core, setCore] = useState<QualityCoreStatus | null>(null);
   const [household, setHousehold] = useState<Record<string, number>>({});
@@ -144,15 +147,23 @@ export function StudioPage({
   }, [groupTab, query, aliveOnly, liveOnly]);
 
   const loadAutoSafe = useCallback(async () => {
-    try {
-      const [pol, ready] = await Promise.all([
-        apiFetch<QualityPolicy>('/api/quality/policy'),
-        apiFetch<AutoSafeReadiness>('/api/studio/auto-safe/readiness'),
-      ]);
-      setPolicy(pol);
-      setReadiness(ready);
-    } catch {
-      // Readiness is a read-only summary; keep prior snapshot on transient errors.
+    const result = await loadAutoSafeData(
+      () => apiFetch<QualityPolicy>('/api/quality/policy'),
+      () => apiFetch<AutoSafeReadiness>('/api/studio/auto-safe/readiness'),
+    );
+    if (result.readinessOk && result.readiness) {
+      setReadiness(result.readiness);
+    }
+    if (result.policyOk && result.policy) {
+      setPolicy(result.policy);
+      setPolicyLoaded(true);
+      setPolicyError(null);
+    } else {
+      // Admin policy failed (for example 403 for a viewer). Disable saving until a
+      // policy is loaded again, but keep the independently fetched readiness summary.
+      setPolicy(null);
+      setPolicyLoaded(false);
+      setPolicyError(result.policyError || 'policy request failed');
     }
   }, []);
 
@@ -232,6 +243,10 @@ export function StudioPage({
     if (!adminUnlocked) {
       notify('bad', '请先解锁管理模式');
       throw new Error('admin required');
+    }
+    if (!policyLoaded || !policy) {
+      notify('bad', '策略尚未加载成功，无法保存');
+      throw new Error('policy not loaded');
     }
     setSavingPolicy(true);
     try {
@@ -574,6 +589,8 @@ export function StudioPage({
       <AutoSafeReadinessCard
         readiness={readiness}
         policy={policy}
+        policyLoaded={policyLoaded}
+        policyError={policyError}
         adminUnlocked={adminUnlocked}
         saving={savingPolicy}
         onSave={handleSaveAutoPolicy}

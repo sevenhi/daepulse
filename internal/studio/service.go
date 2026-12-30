@@ -954,6 +954,9 @@ func (s *Service) autoPublishGate(policy quality.Policy) string {
 // the policy, switches modes, clears AutoPaused or triggers probes.
 type autoPublishPolicyDecision struct {
 	Reason          string
+	Reasons         []string
+	TimezoneReason  string
+	TierReason      string
 	Location        *time.Location
 	Timezone        string
 	Tier            string
@@ -980,14 +983,15 @@ func evaluateAutoPublishPolicy(policy quality.Policy) autoPublishPolicyDecision 
 		TierConfirmed:   policy.EvidenceTierConfirmed,
 		CapabilityNote:  quality.EvidenceCapabilityNote(tier),
 	}
+	// Timezone validity and evidence tier are evaluated independently: an
+	// invalid timezone must never mask an unknown/unconfirmed tier, and vice versa.
 	if !locRes.Valid {
 		d.Location = nil
 		if locRes.Legacy {
-			d.Reason = "timezone_unset_legacy"
+			d.TimezoneReason = "timezone_unset_legacy"
 		} else {
-			d.Reason = "timezone_invalid"
+			d.TimezoneReason = "timezone_invalid"
 		}
-		return d
 	}
 	switch rawTier {
 	case "", quality.EvidenceTierMonitorStreaming:
@@ -998,17 +1002,22 @@ func evaluateAutoPublishPolicy(policy quality.Policy) autoPublishPolicyDecision 
 		d.Tier = quality.EvidenceTierBuiltinReachability
 		d.CapabilityNote = quality.EvidenceCapabilityNote(d.Tier)
 		if !policy.EvidenceTierConfirmed {
-			d.Reason = "evidence_tier_not_publishable"
-			return d
+			d.TierReason = "evidence_tier_not_publishable"
 		}
 	default:
 		// Unknown explicit tiers are never silently downgraded to monitor nor
 		// permitted to auto-publish.
 		d.Tier = rawTier
 		d.TierConfirmed = false
-		d.Reason = "evidence_tier_unknown"
-		return d
+		d.TierReason = "evidence_tier_unknown"
 	}
+	if d.TimezoneReason != "" {
+		d.Reasons = append(d.Reasons, d.TimezoneReason)
+	}
+	if d.TierReason != "" {
+		d.Reasons = append(d.Reasons, d.TierReason)
+	}
+	d.Reason = strings.Join(d.Reasons, ",")
 	return d
 }
 

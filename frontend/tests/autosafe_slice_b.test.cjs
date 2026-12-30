@@ -4,9 +4,11 @@ const { buildSync } = require('esbuild');
 const { createElement } = require('react');
 const { renderToStaticMarkup } = require('react-dom/server');
 
+const fs = require('node:fs');
 function loadComponent(path) {
+  const entry = fs.existsSync('src/' + path + '.tsx') ? 'src/' + path + '.tsx' : 'src/' + path + '.ts';
   const { outputFiles } = buildSync({
-    entryPoints: ['src/' + path + '.tsx'], bundle: true, platform: 'node',
+    entryPoints: [entry], bundle: true, platform: 'node',
     packages: 'external', jsx: 'automatic', write: false,
   });
   const mod = {};
@@ -15,7 +17,9 @@ function loadComponent(path) {
 }
 
 const readinessModule = loadComponent('components/studio/AutoSafeReadinessCard');
-const { AutoSafeReadinessCard, READINESS_STATUS_LABELS, RECOMMENDED_SCHEDULE_LABEL, recommendedSchedulePatch, buildAutoSafePolicyPayload } = readinessModule;
+const { AutoSafeReadinessCard, READINESS_STATUS_LABELS, RECOMMENDED_SCHEDULE_LABEL, recommendedSchedulePatch, buildAutoSafePolicyPayload, isAutoSafeSaveEnabled } = readinessModule;
+const dataModule = loadComponent('components/studio/autosafeData');
+const { loadAutoSafeData } = dataModule;
 
 const readiness = {
   generated_at: '2026-12-30T12:00:00Z',
@@ -130,6 +134,7 @@ test('policy payload only sends explicit builtin confirmation and never switches
   const base = {
     selectedTier: 'builtin_reachability',
     confirmBuiltin: false,
+    includeEvidenceTier: true,
     scheduleMode: 'interval',
     intervalH: 6,
     anchorHHMM: '02:30',
@@ -148,4 +153,110 @@ test('policy payload only sends explicit builtin confirmation and never switches
   assert.equal(monitor.evidence_tier, 'monitor_streaming');
   assert.equal('confirm_builtin_reachability' in monitor, false);
   assert.equal('publish_mode' in monitor, false);
+});
+
+test('schedule-only save omits evidence_tier by default, including unknown raw tiers', () => {
+  const base = {
+    selectedTier: 'future_unknown_tier',
+    confirmBuiltin: true,
+    scheduleMode: 'interval',
+    intervalH: 6,
+    anchorHHMM: '02:30',
+    timezone: 'Asia/Shanghai',
+    weekdays: [6],
+    timeHHMM: '03:00',
+  };
+  const untouched = buildAutoSafePolicyPayload(base);
+  assert.equal('evidence_tier' in untouched, false);
+  assert.equal('confirm_builtin_reachability' in untouched, false);
+  assert.equal('publish_mode' in untouched, false);
+  assert.equal(untouched.schedule_mode, 'interval');
+  assert.equal(untouched.schedule_interval_h, 6);
+  const explicit = buildAutoSafePolicyPayload({ ...base, includeEvidenceTier: true });
+  assert.equal(explicit.evidence_tier, 'future_unknown_tier');
+  assert.equal('confirm_builtin_reachability' in explicit, false);
+});
+
+test('admin policy 403/failure keeps viewer readiness summary and disables save', async () => {
+  const viewerPolicy = { ...policy, evidence_tier: 'future_unknown_tier' };
+  const unknownReadiness = {
+    ...readiness,
+    evidence_tier: 'unknown',
+    raw_evidence_tier: 'unknown',
+    evidence_capability_note: '未知证据等级：禁止自动发布，且不会静默降级',
+    items: readiness.items.map((it) =>
+      it.id === 'evidence_tier'
+        ? { ...it, status: 'block', detail: '未知证据等级：禁止自动发布，且不会静默降级（原始值已隐去）' }
+        : it.id === 'monitor_status'
+        ? { ...it, status: 'unknown', detail: '证据等级未知，无法判断对 daepulse-monitor 的依赖' }
+        : it,
+    ),
+  };
+  let readinessFetched = false;
+  const result = await loadAutoSafeData(
+    () => Promise.reject(new Error('HTTP 403')),
+    async () => {
+      readinessFetched = true;
+      return unknownReadiness;
+    },
+  );
+  assert.equal(readinessFetched, true);
+  assert.equal(result.policyOk, false);
+  assert.equal(result.policy, null);
+  assert.match(result.policyError, /403/);
+  assert.equal(result.readinessOk, true);
+  assert.equal(result.readiness.raw_evidence_tier, 'unknown');
+
+  const html = renderToStaticMarkup(createElement(AutoSafeReadinessCard, {
+    readiness: result.readiness,
+    policy: result.policy,
+    policyLoaded: false,
+    policyError: result.policyError,
+    adminUnlocked: true,
+    saving: false,
+    onSave: () => {},
+  }));
+  assert.equal((html.match(/data-readiness-id=/g) || []).length, 8);
+  assert.match(html, /未知证据等级：禁止自动发布/);
+  assert.match(html, /保存已禁用/);
+  assert.match(html, /<button[^>]*disabled=""[^>]*>保存证据等级与调度策略<\/button>/);
+  assert.equal(isAutoSafeSaveEnabled({
+    adminUnlocked: true, saving: false, policyLoaded: false, policyError: result.policyError, hasPolicy: false,
+  }), false);
+  assert.equal(isAutoSafeSaveEnabled({
+    adminUnlocked: true, saving: false, policyLoaded: true, policyError: null, hasPolicy: true,
+  }), true);
+  void viewerPolicy;
+});
+
+test('policy load failure disables save even when readiness succeeds; ready admin can save', async () => {
+  const result = await loadAutoSafeData(
+    async () => policy,
+    async () => readiness,
+  );
+  assert.equal(result.policyOk, true);
+  assert.equal(result.readinessOk, true);
+  assert.equal(result.policy.evidence_tier, 'builtin_reachability');
+  assert.equal(isAutoSafeSaveEnabled({
+    adminUnlocked: true, saving: false, policyLoaded: result.policyOk, policyError: result.policyError, hasPolicy: Boolean(result.policy),
+  }), true);
+  const html = renderToStaticMarkup(createElement(AutoSafeReadinessCard, {
+    readiness: result.readiness,
+    policy: result.policy,
+    policyLoaded: result.policyOk,
+    policyError: result.policyError,
+    adminUnlocked: true,
+    saving: false,
+    onSave: () => {},
+  }));
+  assert.doesNotMatch(html, /<button[^>]*disabled=""[^>]*>保存证据等级与调度策略<\/button>/);
+  const failed = await loadAutoSafeData(
+    () => Promise.reject(new Error('HTTP 500')),
+    async () => readiness,
+  );
+  assert.equal(failed.policyOk, false);
+  assert.equal(failed.readinessOk, true);
+  assert.equal(isAutoSafeSaveEnabled({
+    adminUnlocked: true, saving: false, policyLoaded: failed.policyOk, policyError: failed.policyError, hasPolicy: Boolean(failed.policy),
+  }), false);
 });

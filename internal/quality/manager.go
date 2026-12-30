@@ -2,8 +2,10 @@ package quality
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
+	"strings"
 	"sync"
 	"time"
 
@@ -372,7 +374,12 @@ func (m *Manager) Status() StatusResponse {
 func (m *Manager) PublicPolicy() PublicPolicy {
 	p := m.store.Policy()
 	subCount := m.subscriptionCount()
-	tier, _ := ResolveEvidenceTier(p)
+	rawTier := strings.TrimSpace(p.EvidenceTier)
+	resolvedTier, _ := ResolveEvidenceTier(p)
+	note := EvidenceCapabilityNote(resolvedTier)
+	if rawTier != "" && rawTier != EvidenceTierMonitorStreaming && rawTier != EvidenceTierBuiltinReachability {
+		note = "未知 evidence_tier：禁止自动发布，且不会静默降级为 monitor_streaming"
+	}
 	return PublicPolicy{
 		Enabled:                p.Enabled,
 		SubStoreConfigured:     p.SubStoreURL != "" || subCount > 0,
@@ -387,9 +394,9 @@ func (m *Manager) PublicPolicy() PublicPolicy {
 		ScheduleIntervalH:      p.ScheduleIntervalH,
 		ScheduleAnchorHHMM:     p.ScheduleAnchorHHMM,
 		Timezone:               p.Timezone,
-		EvidenceTier:           tier,
+		EvidenceTier:           rawTier,
 		EvidenceTierConfirmed:  p.EvidenceTierConfirmed,
-		EvidenceCapabilityNote: EvidenceCapabilityNote(tier),
+		EvidenceCapabilityNote: note,
 		Warnings:               PolicyWarnings(p, time.Now()),
 		BlackoutWindows:        p.BlackoutWindows,
 		PublishMode:            p.PublishMode,
@@ -518,6 +525,10 @@ func (m *Manager) TriggerRun(trigger string) (*QualityRun, error) {
 	m.mu.Unlock()
 	go m.executeRun(ctx, run, pol, cs.CorePath)
 	return &cp, nil
+}
+
+func (m *Manager) saveRoundScores(pol Policy, scores map[string]NodeScore) error {
+	return m.store.SaveScoresIfGeneration(scores, pol.EvidenceGeneration)
 }
 
 func (m *Manager) CancelRun(id string) error {
@@ -719,7 +730,11 @@ func (m *Manager) executeRun(ctx context.Context, run *QualityRun, pol Policy, c
 	for i, n := range allUpdated {
 		allUpdated[i] = scoresMap[n.Name]
 	}
-	if err := m.store.SaveScores(scoresMap); err != nil {
+	if err := m.saveRoundScores(pol, scoresMap); err != nil {
+		if errors.Is(err, ErrEvidenceGenerationChanged) {
+			finish("canceled", "证据等级已切换，旧轮次评测结果已丢弃")
+			return
+		}
 		finish("failed", fmt.Sprintf("保存评分失败: %v", err))
 		return
 	}
@@ -727,18 +742,22 @@ func (m *Manager) executeRun(ctx context.Context, run *QualityRun, pol Policy, c
 	m.mu.Lock()
 	run.Nodes = allUpdated
 	tier, _ := ResolveEvidenceTier(pol)
-	if tier == EvidenceTierBuiltinReachability {
-		log.Printf("quality: evidence_tier=builtin_reachability uses 5-service anonymous reachability only; StreamDone=false (not login, model invocation or streaming)")
-	}
-	run.Summary = map[string]any{
+	summary := map[string]any{
 		"total":                    len(nodes),
 		"scored":                   len(allUpdated),
 		"alive":                    aliveCount,
 		"ai_ready":                 aiCount,
 		"evidence_tier":            tier,
 		"evidence_capability_note": EvidenceCapabilityNote(tier),
-		"stream_done":              false,
 	}
+	if tier == EvidenceTierBuiltinReachability {
+		log.Printf("quality: evidence_tier=builtin_reachability uses 5-service anonymous reachability only; StreamDone=false (not login, model invocation or streaming)")
+		// Explicitly record StreamDone=false only for builtin_reachability; the
+		// monitor tier's own windows carry their actual stream_done outcome and
+		// must not be mislabeled as false here.
+		summary["stream_done"] = false
+	}
+	run.Summary = summary
 	m.mu.Unlock()
 	if !finish("succeeded", "") {
 		return

@@ -1,0 +1,373 @@
+package quality
+
+import (
+	"encoding/json"
+	"errors"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/sevenhi/daepulse/internal/config"
+)
+
+func TestSliceBBuiltinProbeRejectsFalsePositiveCounterexamplesIndividually(t *testing.T) {
+	gem := validateBuiltinHTML([]string{"gemini"})
+	cla := validateBuiltinHTML([]string{"claude", "anthropic"})
+	htmlHeader := http.Header{"Content-Type": []string{"text/html"}}
+	jsonHeader := http.Header{"Content-Type": []string{"application/json"}}
+
+	type counterexample struct {
+		name      string
+		service   string
+		validator func(int, http.Header, []byte, string) (bool, string)
+		code      int
+		header    http.Header
+		mediaType string
+		body      string
+	}
+	cases := []counterexample{
+		{
+			name: "gemini 200 access denied with brand word", service: "Gemini", validator: gem, code: 200, header: htmlHeader, mediaType: "text/html",
+			body: `<!doctype html><html><head><title>Gemini</title></head><body>Access denied - Gemini</body></html>`,
+		},
+		{
+			name: "gemini 200 captcha with brand word", service: "Gemini", validator: gem, code: 200, header: htmlHeader, mediaType: "text/html",
+			body: `<!doctype html><html><head><title>Gemini</title></head><body>Please complete the CAPTCHA to continue to Gemini</body></html>`,
+		},
+		{
+			name: "claude 200 access denied", service: "Claude", validator: cla, code: 200, header: htmlHeader, mediaType: "text/html",
+			body: `<!doctype html><html><head><title>Claude</title></head><body>Access denied. Claude requires JavaScript.</body></html>`,
+		},
+		{
+			name: "claude 200 blocked marker", service: "Claude", validator: cla, code: 200, header: htmlHeader, mediaType: "text/html",
+			body: `<!doctype html><html><head><title>Claude</title></head><body>Request blocked by Claude security</body></html>`,
+		},
+		{
+			name: "gemini 200 region marker", service: "Gemini", validator: gem, code: 200, header: htmlHeader, mediaType: "text/html",
+			body: `<!doctype html><html><head><title>Gemini</title></head><body>Gemini unsupported_country_region_territory</body></html>`,
+		},
+		{
+			name: "gemini 200 brand only in body no title structure", service: "Gemini", validator: gem, code: 200, header: htmlHeader, mediaType: "text/html",
+			body: `<!doctype html><html><head><title>Just a moment...</title></head><body>Gemini</body></html>`,
+		},
+		{
+			name: "openai 401 invalid_request_error with unsupported region code", service: "OpenAI", validator: validateBuiltinOpenAI, code: 401, header: jsonHeader, mediaType: "application/json",
+			body: `{"error":{"message":"Incorrect API key provided","type":"invalid_request_error","code":"unsupported_country_region_territory"}}`,
+		},
+		{
+			name: "openai 401 invalid_request_error with region message", service: "OpenAI", validator: validateBuiltinOpenAI, code: 401, header: jsonHeader, mediaType: "application/json",
+			body: `{"error":{"message":"Unsupported country, region, or territory","type":"invalid_request_error","code":"invalid_api_key"}}`,
+		},
+		{
+			name: "openai 401 access denied alongside auth code", service: "OpenAI", validator: validateBuiltinOpenAI, code: 401, header: jsonHeader, mediaType: "application/json",
+			body: `{"error":{"message":"Access denied","type":"invalid_request_error","code":"api_key_invalid"}}`,
+		},
+		{
+			name: "openai 401 permission denied alongside auth code", service: "OpenAI", validator: validateBuiltinOpenAI, code: 401, header: jsonHeader, mediaType: "application/json",
+			body: `{"error":{"message":"Permission denied","type":"authentication_error","code":"invalid_api_key"}}`,
+		},
+		{
+			name: "openai 401 captcha challenge alongside auth code", service: "OpenAI", validator: validateBuiltinOpenAI, code: 401, header: jsonHeader, mediaType: "application/json",
+			body: `{"error":{"message":"CAPTCHA required","type":"invalid_request_error","code":"invalid_api_key"}}`,
+		},
+		{
+			name: "openai 401 contradictory extra field", service: "OpenAI", validator: validateBuiltinOpenAI, code: 401, header: jsonHeader, mediaType: "application/json",
+			body: `{"error":{"message":"Incorrect API key provided","type":"invalid_request_error","code":"invalid_api_key"},"status":"ok"}`,
+		},
+		{
+			name: "openai 401 non-auth error type", service: "OpenAI", validator: validateBuiltinOpenAI, code: 401, header: jsonHeader, mediaType: "application/json",
+			body: `{"error":{"message":"Incorrect API key provided","type":"server_error","code":"invalid_api_key"}}`,
+		},
+		{
+			name: "openai 200 non-empty error object", service: "OpenAI", validator: validateBuiltinOpenAI, code: 200, header: jsonHeader, mediaType: "application/json",
+			body: `{"object":"list","data":[],"error":{"message":"Access denied"}}`,
+		},
+		{
+			name: "openai 200 extra contradictory field", service: "OpenAI", validator: validateBuiltinOpenAI, code: 200, header: jsonHeader, mediaType: "application/json",
+			body: `{"object":"list","data":[],"message":"captcha"}`,
+		},
+		{
+			name: "cloudcode 200 non-empty error object with ok", service: "Cloud Code", validator: validateBuiltinCloudCode, code: 200, header: jsonHeader, mediaType: "application/json",
+			body: `{"ok":true,"error":{"message":"Access denied"}}`,
+		},
+		{
+			name: "cloudcode 200 non-empty error object without marker", service: "Cloud Code", validator: validateBuiltinCloudCode, code: 200, header: jsonHeader, mediaType: "application/json",
+			body: `{"ok":true,"error":{"message":"something failed"}}`,
+		},
+		{
+			name: "cloudcode 200 non-empty error code with positive status", service: "Cloud Code", validator: validateBuiltinCloudCode, code: 200, header: jsonHeader, mediaType: "application/json",
+			body: `{"status":"ok","error":{"code":403}}`,
+		},
+		{
+			name: "cloudcode 401 permission denied", service: "Cloud Code", validator: validateBuiltinCloudCode, code: 401, header: jsonHeader, mediaType: "application/json",
+			body: `{"error":{"code":401,"message":"denied","status":"PERMISSION_DENIED"}}`,
+		},
+		{
+			name: "cloudcode 401 unauthenticated with forbidden marker", service: "Cloud Code", validator: validateBuiltinCloudCode, code: 401, header: jsonHeader, mediaType: "application/json",
+			body: `{"error":{"code":401,"message":"Request blocked","status":"UNAUTHENTICATED"}}`,
+		},
+		{
+			name: "cloudcode 404 not found with region marker", service: "Cloud Code", validator: validateBuiltinCloudCode, code: 404, header: jsonHeader, mediaType: "application/json",
+			body: `{"error":{"code":404,"message":"unsupported_country_region_territory","status":"NOT_FOUND"}}`,
+		},
+		{
+			name: "cloudcode 200 region status", service: "Cloud Code", validator: validateBuiltinCloudCode, code: 200, header: jsonHeader, mediaType: "application/json",
+			body: `{"status":"region_blocked"}`,
+		},
+		{
+			name: "cloudcode 200 captcha marker alongside healthy", service: "Cloud Code", validator: validateBuiltinCloudCode, code: 200, header: jsonHeader, mediaType: "application/json",
+			body: `{"status":"healthy","message":"captcha required"}`,
+		},
+	}
+
+	pol := sliceAPolicy()
+	pol.EvidenceTier = EvidenceTierBuiltinReachability
+	pol.EvidenceTierConfirmed = true
+	binding := sliceABinding()
+	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ok, reason := tc.validator(tc.code, tc.header, []byte(tc.body), tc.mediaType)
+			if ok || reason == "" {
+				t.Fatalf("counterexample must be rejected: ok=%v reason=%q body=%s", ok, reason, tc.body)
+			}
+			// A rejected service must never produce an ok window or count toward
+			// the three-window readiness requirement.
+			report := sliceBBuiltinReport(now, tc.service, reason)
+			if report.AllReachable {
+				t.Fatalf("report must not be all-reachable with rejected %s", tc.service)
+			}
+			ns := NodeScore{
+				Name: "counterexample", Alive: true, Binding: binding, HistoryBinding: "token-counterexample",
+				LastCheckedAt: now.Format(time.RFC3339), ExitHash: "E1",
+				CountryCF: "US", CountryIPInfo: "US", ASN: "AS1", AIReady: true, AIStreak: 3,
+				Business: summarizeBuiltinBusiness(report, now, pol, binding),
+			}
+			for _, w := range ns.Business["ai_service"] {
+				if w.Status == "ok" {
+					t.Fatalf("rejected service produced an ok business window: %+v", w)
+				}
+			}
+			ns.RefreshEvidenceWithPolicy(now, pol)
+			if ns.Evidence["ai_service"].Windows != 0 {
+				t.Fatalf("rejected service counted toward windows: %+v business=%+v", ns.Evidence["ai_service"], ns.Business["ai_service"])
+			}
+		})
+	}
+
+	// Positive controls ensure strict validation did not break valid responses.
+	if ok, reason := gem(200, htmlHeader, []byte(sliceBHTMLGemini), "text/html"); !ok {
+		t.Fatalf("valid gemini fixture rejected: %s", reason)
+	}
+	if ok, reason := cla(200, htmlHeader, []byte(sliceBHTMLClaude), "text/html"); !ok {
+		t.Fatalf("valid claude fixture rejected: %s", reason)
+	}
+	if ok, reason := validateBuiltinOpenAI(401, jsonHeader, []byte(sliceBOpenAIAuth), "application/json"); !ok {
+		t.Fatalf("valid openai auth rejection rejected: %s", reason)
+	}
+	if ok, reason := validateBuiltinOpenAI(200, jsonHeader, []byte(`{"object":"list","data":[]}`), "application/json"); !ok {
+		t.Fatalf("valid openai 200 rejected: %s", reason)
+	}
+	if ok, reason := validateBuiltinCloudCode(404, jsonHeader, []byte(sliceBCloud404), "application/json"); !ok {
+		t.Fatalf("valid cloud 404 rejected: %s", reason)
+	}
+	if ok, reason := validateBuiltinCloudCode(200, jsonHeader, []byte(`{"status":"healthy"}`), "application/json"); !ok {
+		t.Fatalf("valid cloud 200 rejected: %s", reason)
+	}
+}
+
+func TestSliceBEvidenceGenerationRoundtripPreventsResurrection(t *testing.T) {
+	dir := t.TempDir()
+	st, err := OpenStore(dir, config.QualityConfig{Enabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	polM := st.Policy()
+	polM.Enabled = true
+	polM.Timezone = "Asia/Shanghai"
+	polM.PublishMode = "auto_safe"
+	polM.EvidenceTier = EvidenceTierMonitorStreaming
+	if err := st.SavePolicy(polM); err != nil {
+		t.Fatal(err)
+	}
+	polM = st.Policy()
+	genM := polM.EvidenceGeneration
+	if genM == 0 {
+		t.Fatal("default policy generation must be > 0")
+	}
+	binding := sliceABinding()
+	token := st.HistoryBinding()
+	t1 := time.Date(2026, 12, 25, 19, 0, 0, 0, time.UTC)
+	t2 := t1.Add(time.Hour)
+	t3 := t2.Add(time.Hour)
+	healthy := healthyChecks()
+	var nA NodeScore
+	for i, at := range []time.Time{t1, t2} {
+		obs := sliceAObs(at, healthy, "E1", binding, token, true, true)
+		if i == 0 {
+			nA = ApplyObservation(nil, obs, polM)
+		} else {
+			nA = ApplyObservation(&nA, obs, polM)
+		}
+	}
+	nA.RefreshEvidenceWithPolicy(t2, polM)
+	if nA.Evidence["ai_service"].Windows != 2 || len(nA.Business["ai_service"]) != 2 {
+		t.Fatalf("A(2) fixture wrong: evidence=%+v windows=%d", nA.Evidence["ai_service"], len(nA.Business["ai_service"]))
+	}
+	if err := st.SaveScores(map[string]NodeScore{nA.Name: nA}); err != nil {
+		t.Fatal(err)
+	}
+
+	// A -> B -> A with no evaluation while at B; each tier change bumps the
+	// monotonic generation, so the old A(2) history is unprovable.
+	polB := st.Policy()
+	polB.EvidenceTier = EvidenceTierBuiltinReachability
+	polB.EvidenceTierConfirmed = true
+	if err := st.SavePolicy(polB); err != nil {
+		t.Fatal(err)
+	}
+	genB := st.Policy().EvidenceGeneration
+	if genB != genM+1 {
+		t.Fatalf("tier change A->B generation=%d want %d", genB, genM+1)
+	}
+	polA2 := st.Policy()
+	polA2.EvidenceTier = EvidenceTierMonitorStreaming
+	if err := st.SavePolicy(polA2); err != nil {
+		t.Fatal(err)
+	}
+	polA2 = st.Policy()
+	if polA2.EvidenceGeneration != genM+2 {
+		t.Fatalf("tier change B->A generation=%d want %d", polA2.EvidenceGeneration, genM+2)
+	}
+
+	// Re-evaluating the stored old score under A after the roundtrip must not
+	// resurrect A(2).
+	stale := nA
+	stale.RefreshEvidenceWithPolicy(t3, polA2)
+	if stale.Evidence["ai_service"].Windows != 0 || stale.Evidence["ai_service"].Ready {
+		t.Fatalf("roundtrip resurrected old A(2) windows: %+v", stale.Evidence["ai_service"])
+	}
+
+	// A new single observation after returning to A starts from 1, not 3.
+	obsA := sliceAObs(t3, healthy, "E1", binding, token, true, true)
+	after := ApplyObservation(&nA, obsA, polA2)
+	after.RefreshEvidenceWithPolicy(t3, polA2)
+	if len(after.Business["ai_service"]) != 1 || after.Evidence["ai_service"].Windows != 1 || after.Evidence["ai_service"].Ready {
+		t.Fatalf("roundtrip must restart at 1 window, not ready: windows=%d business=%+v evidence=%+v", len(after.Business["ai_service"]), after.Business["ai_service"], after.Evidence["ai_service"])
+	}
+
+	// Generation is persisted with the policy and reloads identically.
+	stReload, err := OpenStore(dir, config.QualityConfig{Enabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := stReload.Policy().EvidenceGeneration; got != polA2.EvidenceGeneration {
+		t.Fatalf("persisted generation=%d want %d", got, polA2.EvidenceGeneration)
+	}
+}
+
+func TestSliceBInFlightOldRoundDiscardedAfterTierSwitch(t *testing.T) {
+	dir := t.TempDir()
+	m, err := NewManager(dir, config.QualityConfig{Enabled: true}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := m.Store()
+	oldPol := st.Policy()
+	oldPol.Enabled = true
+	oldPol.Timezone = "Asia/Shanghai"
+	oldPol.EvidenceTier = EvidenceTierMonitorStreaming
+	if err := st.SavePolicy(oldPol); err != nil {
+		t.Fatal(err)
+	}
+	oldPol = st.Policy()
+	oldGen := oldPol.EvidenceGeneration
+	marker := NodeScore{Name: "keep-current", Alive: true, AIReady: true}
+	if err := st.SaveScores(map[string]NodeScore{marker.Name: marker}); err != nil {
+		t.Fatal(err)
+	}
+	staleScores := map[string]NodeScore{
+		"stale-old-round": {Name: "stale-old-round", Alive: true, AIReady: true, RunID: "old-round"},
+	}
+	// A tier switch happens while the old round is still in flight.
+	newPol := st.Policy()
+	newPol.EvidenceTier = EvidenceTierBuiltinReachability
+	newPol.EvidenceTierConfirmed = true
+	if err := st.SavePolicy(newPol); err != nil {
+		t.Fatal(err)
+	}
+	if st.Policy().EvidenceGeneration == oldGen {
+		t.Fatal("tier switch did not advance generation")
+	}
+	if err := m.saveRoundScores(oldPol, staleScores); !errors.Is(err, ErrEvidenceGenerationChanged) {
+		t.Fatalf("stale in-flight save err=%v want ErrEvidenceGenerationChanged", err)
+	}
+	if err := st.SaveScoresIfGeneration(staleScores, oldGen); !errors.Is(err, ErrEvidenceGenerationChanged) {
+		t.Fatalf("stale direct save err=%v want ErrEvidenceGenerationChanged", err)
+	}
+	got := st.ScoresMap()
+	if len(got) != 1 {
+		t.Fatalf("stale round wrote scores: %+v", got)
+	}
+	if _, ok := got[marker.Name]; !ok {
+		t.Fatalf("stale round overwrote current scores: %+v", got)
+	}
+	if _, ok := got["stale-old-round"]; ok {
+		t.Fatalf("stale old round must be discarded: %+v", got)
+	}
+
+	// A fresh round captured after the switch is allowed to persist.
+	freshPol := st.Policy()
+	freshScores := map[string]NodeScore{"fresh-new-round": {Name: "fresh-new-round", Alive: true, RunID: "new-round"}}
+	if err := m.saveRoundScores(freshPol, freshScores); err != nil {
+		t.Fatalf("current-generation round rejected: %v", err)
+	}
+	if _, ok := st.ScoresMap()["fresh-new-round"]; !ok {
+		t.Fatalf("current-generation round not saved: %+v", st.ScoresMap())
+	}
+}
+
+func TestSliceBLegacyPolicyWithoutGenerationDiscardsUnprovableWindows(t *testing.T) {
+	dir := t.TempDir()
+	qDir := filepath.Join(dir, "quality")
+	if err := os.MkdirAll(qDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	legacyPolicy := `{"enabled":true,"publish_mode":"auto_safe","timezone":"Asia/Shanghai","evidence_tier":"builtin_reachability","evidence_tier_confirmed":true}`
+	if err := os.WriteFile(filepath.Join(qDir, "policy.json"), []byte(legacyPolicy), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	legacyScores := []storedScore{{
+		NodeScore: NodeScore{Name: "legacy-node"},
+		Key:       strings.Repeat("c", 64),
+		Windows: BusinessHistory{"ai_service": []BusinessWindow{{
+			At: 1, Status: "ok", Target: "ChatGPT", FirstMS: 100,
+			Schema: BusinessWindowSchema, EvidenceTier: EvidenceTierBuiltinReachability,
+			ProbeRules: BuiltinReachabilityProbeRules,
+		}}},
+	}}
+	rawScores, err := json.Marshal(legacyScores)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(qDir, "scores.json"), rawScores, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	st, err := OpenStore(dir, config.QualityConfig{Enabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Policy().EvidenceGeneration != 1 {
+		t.Fatalf("legacy policy generation=%d want 1", st.Policy().EvidenceGeneration)
+	}
+	sc, ok := st.ScoresMap()["legacy-node"]
+	if !ok {
+		t.Fatal("legacy score missing")
+	}
+	if len(sc.Business["ai_service"]) != 0 {
+		t.Fatalf("legacy unprovable windows must be discarded on load: %+v", sc.Business["ai_service"])
+	}
+}

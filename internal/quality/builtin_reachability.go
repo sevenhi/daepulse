@@ -153,23 +153,140 @@ var builtinChallengeMarkers = []string{
 	"just a moment...",
 	"checking your browser",
 	"verify you are human",
+	"verify your identity",
 	"attention required",
 	"challenge-platform",
 	"cf-chl",
 	"cf-challenge",
 	"enable javascript and cookies to continue",
 	"unusual traffic from your computer",
+	"security check",
+	"bot detection",
+	"are you a robot",
+	"captcha",
+	"recaptcha",
+	"hcaptcha",
+	"turnstile",
+}
+
+var builtinForbiddenMarkers = []string{
+	"access denied",
+	"access to this page has been denied",
+	"permission denied",
+	"permission_denied",
+	"access_denied",
+	"forbidden",
+	"blocked",
+	"you have been blocked",
+	"request blocked",
+	"error 1020",
+	"suspicious activity",
+	"rate limit",
+	"too many requests",
 }
 
 var builtinRegionMarkers = []string{
+	"unsupported_country_region_territory",
 	"unsupported country",
+	"unsupported_country",
+	"unsupported region",
+	"unsupported_region",
+	"unsupported territory",
+	"territory not supported",
+	"country, region, or territory not supported",
+	"country, region or territory not supported",
 	"not available in your country",
 	"not available in your region",
 	"region not supported",
 	"country not supported",
 	"unavailable in your country",
 	"service not available in your region",
+	"not supported in your country",
+	"not supported in your region",
 	"access from your region is restricted",
+	"geo-blocked",
+	"geo blocked",
+	"geoblocked",
+	"geo restricted",
+	"regional restrictions",
+}
+
+func builtinTextReject(lower string) (string, bool) {
+	for _, m := range builtinChallengeMarkers {
+		if strings.Contains(lower, m) {
+			return "waf_challenge", true
+		}
+	}
+	for _, m := range builtinRegionMarkers {
+		if strings.Contains(lower, m) {
+			return "region_blocked", true
+		}
+	}
+	for _, m := range builtinForbiddenMarkers {
+		if strings.Contains(lower, m) {
+			return "access_denied", true
+		}
+	}
+	return "", false
+}
+
+func builtinContentReject(body []byte) (string, bool) {
+	return builtinTextReject(strings.ToLower(string(body)))
+}
+
+func builtinJSONValueReject(v any) (string, bool) {
+	switch x := v.(type) {
+	case string:
+		return builtinTextReject(strings.ToLower(x))
+	case map[string]any:
+		for k, item := range x {
+			if reason, bad := builtinTextReject(strings.ToLower(k)); bad {
+				return reason, true
+			}
+			if reason, bad := builtinJSONValueReject(item); bad {
+				return reason, true
+			}
+		}
+	case []any:
+		for _, item := range x {
+			if reason, bad := builtinJSONValueReject(item); bad {
+				return reason, true
+			}
+		}
+	}
+	return "", false
+}
+
+func builtinNonEmptyJSONValue(v any) bool {
+	switch x := v.(type) {
+	case nil:
+		return false
+	case string:
+		return strings.TrimSpace(x) != ""
+	case bool:
+		return x
+	case float64:
+		return x != 0
+	case []any:
+		return len(x) > 0
+	case map[string]any:
+		return len(x) > 0
+	default:
+		return true
+	}
+}
+
+func builtinOnlyKeys(obj map[string]any, allowed ...string) bool {
+	allow := make(map[string]bool, len(allowed))
+	for _, k := range allowed {
+		allow[k] = true
+	}
+	for k := range obj {
+		if !allow[k] {
+			return false
+		}
+	}
+	return true
 }
 
 func builtinHeaderChallenge(header http.Header) bool {
@@ -209,18 +326,57 @@ func builtinRejectResponse(code int, header http.Header, body []byte) string {
 	case code >= 300 && code < 400:
 		return "redirect_rejected"
 	}
-	lower := strings.ToLower(string(body))
-	for _, m := range builtinChallengeMarkers {
-		if strings.Contains(lower, m) {
-			return "waf_challenge"
-		}
-	}
-	for _, m := range builtinRegionMarkers {
-		if strings.Contains(lower, m) {
-			return "region_blocked"
-		}
+	if reason, bad := builtinContentReject(body); bad {
+		return reason
 	}
 	return ""
+}
+
+func builtinHTMLTitle(lower string) string {
+	start := strings.Index(lower, "<title")
+	if start < 0 {
+		return ""
+	}
+	gt := strings.IndexByte(lower[start:], '>')
+	if gt < 0 {
+		return ""
+	}
+	start += gt + 1
+	end := strings.Index(lower[start:], "</title>")
+	if end < 0 {
+		return ""
+	}
+	return strings.TrimSpace(lower[start : start+end])
+}
+
+func builtinHTMLBodyHasText(lower string) bool {
+	start := strings.Index(lower, "<body")
+	if start < 0 {
+		return false
+	}
+	gt := strings.IndexByte(lower[start:], '>')
+	if gt < 0 {
+		return false
+	}
+	body := lower[start+gt+1:]
+	if end := strings.Index(body, "</body>"); end >= 0 {
+		body = body[:end]
+	}
+	var text strings.Builder
+	inTag := false
+	for _, r := range body {
+		switch r {
+		case '<':
+			inTag = true
+		case '>':
+			inTag = false
+		default:
+			if !inTag && r != ' ' && r != '\t' && r != '\r' && r != '\n' {
+				text.WriteRune(r)
+			}
+		}
+	}
+	return text.Len() > 0
 }
 
 func validateBuiltinHTML(markers []string) func(code int, header http.Header, body []byte, mediaType string) (bool, string) {
@@ -230,6 +386,9 @@ func validateBuiltinHTML(markers []string) func(code int, header http.Header, bo
 		}
 		if mediaType != "text/html" && mediaType != "application/xhtml+xml" {
 			return false, "unexpected_content_type"
+		}
+		if reason, bad := builtinContentReject(body); bad {
+			return false, reason
 		}
 		trimmed := strings.TrimSpace(strings.ToLower(string(body)))
 		if trimmed == "" {
@@ -241,11 +400,18 @@ func validateBuiltinHTML(markers []string) func(code int, header http.Header, bo
 		if !strings.Contains(trimmed, "</html>") {
 			return false, "truncated_response"
 		}
-		if !strings.Contains(trimmed, "<head") || !strings.Contains(trimmed, "<body") {
+		if !strings.Contains(trimmed, "<head") || !strings.Contains(trimmed, "<body") || !strings.Contains(trimmed, "</body>") {
 			return false, "unparseable_response"
 		}
+		title := builtinHTMLTitle(trimmed)
+		if title == "" {
+			return false, "unexpected_response"
+		}
+		if !builtinHTMLBodyHasText(trimmed) {
+			return false, "empty_response"
+		}
 		for _, marker := range markers {
-			if strings.Contains(trimmed, strings.ToLower(marker)) {
+			if strings.Contains(title, strings.ToLower(marker)) {
 				return true, ""
 			}
 		}
@@ -269,23 +435,51 @@ func validateBuiltinOpenAI(code int, header http.Header, body []byte, mediaType 
 	if !ok {
 		return false, reason
 	}
+	if reason, bad := builtinContentReject(body); bad {
+		return false, reason
+	}
+	if reason, bad := builtinJSONValueReject(obj); bad {
+		return false, reason
+	}
 	switch code {
 	case http.StatusUnauthorized:
-		errObj, ok := obj["error"].(map[string]any)
-		if !ok {
+		if !builtinOnlyKeys(obj, "error") {
 			return false, "unexpected_response"
 		}
-		typ, _ := errObj["type"].(string)
-		codeVal, _ := errObj["code"].(string)
-		msg, _ := errObj["message"].(string)
-		msgLower := strings.ToLower(msg)
-		if typ == "invalid_request_error" || typ == "authentication_error" ||
-			strings.Contains(strings.ToLower(codeVal), "api_key") ||
-			strings.Contains(msgLower, "api key") || strings.Contains(msgLower, "authentication") || strings.Contains(msgLower, "authorization") {
-			return true, ""
+		errObj, ok := obj["error"].(map[string]any)
+		if !ok || !builtinOnlyKeys(errObj, "message", "type", "param", "code") {
+			return false, "unexpected_response"
 		}
-		return false, "unexpected_response"
+		typ, typOK := errObj["type"].(string)
+		codeVal, _ := errObj["code"].(string)
+		msg, msgOK := errObj["message"].(string)
+		if !typOK || !msgOK || strings.TrimSpace(typ) == "" || strings.TrimSpace(msg) == "" {
+			return false, "unexpected_response"
+		}
+		typ = strings.ToLower(strings.TrimSpace(typ))
+		msgLower := strings.ToLower(msg)
+		codeLower := strings.ToLower(strings.TrimSpace(codeVal))
+		if typ != "invalid_request_error" && typ != "authentication_error" {
+			return false, "unexpected_response"
+		}
+		authSpecific := strings.Contains(codeLower, "api_key") ||
+			strings.Contains(codeLower, "authentication") ||
+			strings.Contains(codeLower, "unauthorized") ||
+			strings.Contains(msgLower, "api key") ||
+			strings.Contains(msgLower, "authentication") ||
+			strings.Contains(msgLower, "authorization") ||
+			strings.Contains(msgLower, "unauthorized")
+		if !authSpecific {
+			return false, "unexpected_response"
+		}
+		return true, ""
 	case http.StatusOK:
+		if !builtinOnlyKeys(obj, "object", "data") {
+			return false, "unexpected_response"
+		}
+		if _, hasErr := obj["error"]; hasErr {
+			return false, "unexpected_response"
+		}
 		if obj["object"] == "list" {
 			if _, ok := obj["data"].([]any); ok {
 				return true, ""
@@ -297,36 +491,81 @@ func validateBuiltinOpenAI(code int, header http.Header, body []byte, mediaType 
 	}
 }
 
+func builtinPositiveStatus(status string) bool {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "ok", "success", "healthy", "ready", "up", "available":
+		return true
+	default:
+		return false
+	}
+}
+
 func validateBuiltinCloudCode(code int, header http.Header, body []byte, mediaType string) (bool, string) {
 	obj, ok, reason := parseBuiltinJSONObject(mediaType, body)
 	if !ok {
 		return false, reason
 	}
+	if reason, bad := builtinContentReject(body); bad {
+		return false, reason
+	}
+	if reason, bad := builtinJSONValueReject(obj); bad {
+		return false, reason
+	}
 	errObj, hasError := obj["error"].(map[string]any)
 	switch code {
 	case http.StatusNotFound:
-		if !hasError {
+		if !builtinOnlyKeys(obj, "error") || !hasError || !builtinOnlyKeys(errObj, "code", "message", "status") {
 			return false, "unexpected_response"
 		}
 		status, _ := errObj["status"].(string)
-		if strings.EqualFold(status, "NOT_FOUND") {
-			return true, ""
+		if !strings.EqualFold(strings.TrimSpace(status), "NOT_FOUND") {
+			return false, "unexpected_response"
 		}
-		return false, "unexpected_response"
+		if _, hasCode := errObj["code"]; hasCode && builtinJSONCode(errObj) != http.StatusNotFound {
+			return false, "unexpected_response"
+		}
+		return true, ""
 	case http.StatusUnauthorized:
-		if !hasError {
+		if !builtinOnlyKeys(obj, "error") || !hasError || !builtinOnlyKeys(errObj, "code", "message", "status") {
 			return false, "unexpected_response"
 		}
 		status, _ := errObj["status"].(string)
-		if strings.EqualFold(status, "UNAUTHENTICATED") || strings.EqualFold(status, "PERMISSION_DENIED") {
-			return true, ""
+		if !strings.EqualFold(strings.TrimSpace(status), "UNAUTHENTICATED") {
+			return false, "unexpected_response"
 		}
-		return false, "unexpected_response"
+		if _, hasCode := errObj["code"]; hasCode && builtinJSONCode(errObj) != http.StatusUnauthorized {
+			return false, "unexpected_response"
+		}
+		return true, ""
 	case http.StatusOK:
 		if len(obj) == 0 {
 			return false, "unexpected_response"
 		}
-		return true, ""
+		if errVal, hasErr := obj["error"]; hasErr && builtinNonEmptyJSONValue(errVal) {
+			return false, "unexpected_response"
+		}
+		if okVal, hasOK := obj["ok"]; hasOK {
+			b, ok := okVal.(bool)
+			if !ok || !b {
+				return false, "unexpected_response"
+			}
+			return true, ""
+		}
+		if status, hasStatus := obj["status"]; hasStatus {
+			s, ok := status.(string)
+			if !ok || !builtinPositiveStatus(s) {
+				return false, "unexpected_response"
+			}
+			return true, ""
+		}
+		if ready, hasReady := obj["ready"]; hasReady {
+			b, ok := ready.(bool)
+			if !ok || !b {
+				return false, "unexpected_response"
+			}
+			return true, ""
+		}
+		return false, "unexpected_response"
 	default:
 		return false, "unexpected_status"
 	}
@@ -599,15 +838,16 @@ func summarizeBuiltinBusiness(report *BuiltinReachabilityReport, at time.Time, p
 	}
 	return BusinessHistory{
 		"ai_service": []BusinessWindow{{
-			At:               at.Unix(),
-			Status:           status,
-			Target:           target,
-			FirstMS:          firstMS,
-			Schema:           BusinessWindowSchema,
-			EvidenceTier:     EvidenceTierBuiltinReachability,
-			ProbeRules:       BuiltinReachabilityProbeRules,
-			WindowDefinition: definition,
-			BindingTag:       tag,
+			At:                 at.Unix(),
+			Status:             status,
+			Target:             target,
+			FirstMS:            firstMS,
+			Schema:             BusinessWindowSchema,
+			EvidenceTier:       EvidenceTierBuiltinReachability,
+			ProbeRules:         BuiltinReachabilityProbeRules,
+			WindowDefinition:   definition,
+			BindingTag:         tag,
+			EvidenceGeneration: evidenceGenerationForPolicy(policy),
 		}},
 	}
 }

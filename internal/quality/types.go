@@ -21,6 +21,7 @@ type Policy struct {
 	Timezone              string   `json:"timezone,omitempty"`                // IANA timezone; default "Asia/Shanghai"; empty = legacy local
 	EvidenceTier          string   `json:"evidence_tier,omitempty"`           // "monitor_streaming" | "builtin_reachability"
 	EvidenceTierConfirmed bool     `json:"evidence_tier_confirmed,omitempty"` // explicit admin confirmation of weaker builtin_reachability disclosure
+	EvidenceGeneration    uint64   `json:"evidence_generation,omitempty"`     // monotonic counter incremented on every evidence_tier change; binds windows and in-flight rounds
 	BlackoutWindows       []string `json:"blackout_windows"`                  // default ["19:30-23:30"]
 	PublishMode           string   `json:"publish_mode"`                      // "auto_safe" | "manual"
 	ExcludedAICountries   []string `json:"excluded_ai_countries"`             // default ["HK","CN","RU","MO"]
@@ -61,6 +62,7 @@ func DefaultPolicy(cfg config.QualityConfig) Policy {
 		ScheduleAnchorHHMM:  "02:30",
 		Timezone:            "Asia/Shanghai",
 		EvidenceTier:        EvidenceTierMonitorStreaming,
+		EvidenceGeneration:  1,
 		BlackoutWindows:     []string{"19:30-23:30"},
 		PublishMode:         "manual",
 		ExcludedAICountries: []string{"HK", "CN", "RU", "MO"},

@@ -102,16 +102,24 @@ func ResolveEvidenceTier(policy Policy) (string, string) {
 }
 
 type businessContext struct {
-	EvidenceTier     string
-	ProbeRules       string
-	Location         *time.Location
-	PeakLocation     *time.Location
-	Timezone         string
-	LocationKey      string
-	WindowDefinition string
-	ValidLocation    bool
-	LegacyLocation   bool
-	LocationWarning  string
+	EvidenceTier       string
+	EvidenceGeneration uint64
+	ProbeRules         string
+	Location           *time.Location
+	PeakLocation       *time.Location
+	Timezone           string
+	LocationKey        string
+	WindowDefinition   string
+	ValidLocation      bool
+	LegacyLocation     bool
+	LocationWarning    string
+}
+
+func evidenceGenerationForPolicy(policy Policy) uint64 {
+	if policy.EvidenceGeneration == 0 {
+		return 1
+	}
+	return policy.EvidenceGeneration
 }
 
 func businessContextForPolicy(policy Policy) businessContext {
@@ -124,19 +132,21 @@ func businessContextForPolicy(policy Policy) businessContext {
 		locKey = "invalid|" + strings.TrimSpace(policy.Timezone)
 	}
 	rules := ProbeRulesForTier(tier)
-	def := fmt.Sprintf("schema=%d;rules=%s;tier=%s;loc=%s;peak=19:30-23:30;spacing=1800;horizon=259200",
-		BusinessWindowSchema, rules, tier, locKey)
+	gen := evidenceGenerationForPolicy(policy)
+	def := fmt.Sprintf("schema=%d;rules=%s;tier=%s;loc=%s;peak=19:30-23:30;spacing=1800;horizon=259200;gen=%d",
+		BusinessWindowSchema, rules, tier, locKey, gen)
 	return businessContext{
-		EvidenceTier:     tier,
-		ProbeRules:       rules,
-		Location:         res.Location,
-		PeakLocation:     res.PeakLocation,
-		Timezone:         res.Timezone,
-		LocationKey:      locKey,
-		WindowDefinition: def,
-		ValidLocation:    res.Valid,
-		LegacyLocation:   res.Legacy,
-		LocationWarning:  res.Warning,
+		EvidenceTier:       tier,
+		EvidenceGeneration: gen,
+		ProbeRules:         rules,
+		Location:           res.Location,
+		PeakLocation:       res.PeakLocation,
+		Timezone:           res.Timezone,
+		LocationKey:        locKey,
+		WindowDefinition:   def,
+		ValidLocation:      res.Valid,
+		LegacyLocation:     res.Legacy,
+		LocationWarning:    res.Warning,
 	}
 }
 
@@ -160,6 +170,9 @@ func windowProvenanceOK(w BusinessWindow, ctx businessContext, binding string) b
 		return false
 	}
 	if w.EvidenceTier != ctx.EvidenceTier || w.WindowDefinition != ctx.WindowDefinition {
+		return false
+	}
+	if w.EvidenceGeneration != 0 && w.EvidenceGeneration != ctx.EvidenceGeneration {
 		return false
 	}
 	tag := bindingTag(binding)

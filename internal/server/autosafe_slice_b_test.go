@@ -82,15 +82,17 @@ func TestSliceBReadinessEndpointAuthRedactionAndZeroSideEffects(t *testing.T) {
 		t.Fatalf("viewer readiness expected 200, got %d (%s)", code, body)
 	}
 
-	pol := sliceBBuiltinPolicySeed()
-	if err := srv.quality.Store().SavePolicy(pol); err != nil {
+	polSeed := sliceBBuiltinPolicySeed()
+	if err := srv.quality.Store().SavePolicy(polSeed); err != nil {
 		t.Fatal(err)
 	}
+	pol := srv.quality.Store().Policy()
 	binding := srv.quality.Store().Binding(quality.FeedNode{SourceID: "src-secret", URI: sliceBSecretURI(), Proto: "anytls", Server: "192.0.2.9", Port: 443, Raw: map[string]any{"type": "anytls", "server": "192.0.2.9", "port": 443}})
 	if binding == "" {
 		t.Fatal("empty test binding")
 	}
 	token := srv.quality.Store().HistoryBinding()
+	run := quality.QualityRun{ID: "sliceb-readiness-run", Status: "succeeded", Trigger: "schedule"}
 	tier, def, tag := quality.BusinessProvenance(pol, binding)
 	now := time.Now()
 	var windows []quality.BusinessWindow
@@ -112,7 +114,7 @@ func TestSliceBReadinessEndpointAuthRedactionAndZeroSideEffects(t *testing.T) {
 		AllReachable: true, StreamDone: false, CheckedAt: now.Format(time.RFC3339), Capability: quality.BuiltinReachabilityCapabilityNote,
 	}
 	sc := quality.NodeScore{
-		Name: "SECRET_NODE_NAME", Proto: "anytls", Binding: binding, HistoryBinding: token,
+		Name: "SECRET_NODE_NAME", RunID: run.ID, Proto: "anytls", Binding: binding, HistoryBinding: token,
 		EvidenceTier: quality.EvidenceTierBuiltinReachability, CurrentBusinessObserved: true,
 		LastCheckedAt: now.Format(time.RFC3339), Alive: true, CountryCF: "US", CountryIPInfo: "US", ASN: "AS1", ExitHash: "SECRET_EXIT_HASH",
 		Identity: "SECRET_IDENTITY", AIReady: true, StreamReady: true, AIStreak: 3, AIRepeat: "passed",
@@ -121,11 +123,10 @@ func TestSliceBReadinessEndpointAuthRedactionAndZeroSideEffects(t *testing.T) {
 		Business:    quality.BusinessHistory{"ai_service": windows},
 	}
 	sc.RefreshEvidenceWithPolicy(now, pol)
-	if err := srv.quality.Store().SaveScores(map[string]quality.NodeScore{sc.Name: sc}); err != nil {
+	if err := srv.quality.Store().SaveRun(run, 5); err != nil {
 		t.Fatal(err)
 	}
-	run := quality.QualityRun{ID: "sliceb-readiness-run", Status: "succeeded", Trigger: "schedule"}
-	if err := srv.quality.Store().SaveRun(run, 5); err != nil {
+	if err := srv.quality.Store().SaveScores(map[string]quality.NodeScore{sc.Name: sc}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -327,5 +328,80 @@ func TestSliceBPolicyPutExplicitBuiltinConfirmationAndNoSilentDowngrade(t *testi
 	}
 	if st := srv.studio.State().Get(); !st.AutoPaused || st.AutoPauseReason != "manual-hold" {
 		t.Fatalf("all policy updates must keep AutoPaused untouched: %+v", st)
+	}
+}
+
+func TestSliceBScheduleOnlyPutPreservesUnknownTierAndStaysBlocked(t *testing.T) {
+	srv, cfg := newSliceBServer(t)
+	h := srv.Handler()
+	admin := cfg.Auth.AdminToken
+
+	pol := srv.quality.Store().Policy()
+	pol.Enabled = true
+	pol.PublishMode = "auto_safe"
+	pol.ScheduleMode = "weekly"
+	pol.Timezone = "Asia/Shanghai"
+	pol.BlackoutWindows = []string{}
+	pol.EvidenceTier = "future_unknown_tier"
+	pol.EvidenceTierConfirmed = false
+	if err := srv.quality.Store().SavePolicy(pol); err != nil {
+		t.Fatal(err)
+	}
+	// Schedule-only save omits evidence_tier (as the UI now does when untouched).
+	code, body := sliceBHTTP(t, h, http.MethodPut, "/api/quality/policy", admin, `{"schedule_mode":"interval","schedule_interval_h":6,"schedule_anchor_hhmm":"02:30","timezone":"Asia/Shanghai"}`)
+	if code != http.StatusOK {
+		t.Fatalf("schedule-only PUT with stored unknown tier expected 200, got %d (%s)", code, body)
+	}
+	stored := srv.quality.Store().Policy()
+	if stored.EvidenceTier != "future_unknown_tier" {
+		t.Fatalf("schedule-only PUT must preserve raw unknown evidence_tier, got %q", stored.EvidenceTier)
+	}
+	if stored.ScheduleMode != "interval" || stored.ScheduleIntervalH != 6 || stored.ScheduleAnchorHHMM != "02:30" {
+		t.Fatalf("schedule-only fields not applied: %+v", stored)
+	}
+	code, body = sliceBHTTP(t, h, http.MethodGet, "/api/quality/policy", admin, "")
+	if code != http.StatusOK {
+		t.Fatalf("policy GET expected 200, got %d (%s)", code, body)
+	}
+	var pub quality.PublicPolicy
+	if err := json.Unmarshal([]byte(body), &pub); err != nil {
+		t.Fatalf("decode public policy: %v (%s)", err, body)
+	}
+	if pub.EvidenceTier != "future_unknown_tier" {
+		t.Fatalf("public policy must preserve raw unknown tier, got %q", pub.EvidenceTier)
+	}
+	if !strings.Contains(pub.EvidenceCapabilityNote, "未知 evidence_tier") || strings.Contains(pub.EvidenceCapabilityNote, "monitor_streaming") && strings.Contains(pub.EvidenceCapabilityNote, "必需") {
+		t.Fatalf("unknown tier capability note must be fail-closed without silent monitor downgrade: %q", pub.EvidenceCapabilityNote)
+	}
+	// Explicit unknown tier selection is still rejected.
+	if code, _ := sliceBHTTP(t, h, http.MethodPut, "/api/quality/policy", admin, `{"evidence_tier":"future_unknown_tier"}`); code != http.StatusBadRequest {
+		t.Fatalf("explicit unknown tier PUT expected 400, got %d", code)
+	}
+	// Readiness reports unknown tier and unknown monitor dependency independently.
+	code, body = sliceBHTTP(t, h, http.MethodGet, "/api/studio/auto-safe/readiness", admin, "")
+	if code != http.StatusOK {
+		t.Fatalf("readiness expected 200, got %d (%s)", code, body)
+	}
+	if strings.Contains(body, "future_unknown_tier") {
+		t.Fatalf("readiness must not echo raw unknown tier: %s", body)
+	}
+	var got studio.AutoSafeReadiness
+	if err := json.Unmarshal([]byte(body), &got); err != nil {
+		t.Fatalf("decode readiness: %v (%s)", err, body)
+	}
+	if got.EvidenceTier != "unknown" || got.RawEvidenceTier != "unknown" || got.EvidenceCapabilityNote == "" {
+		t.Fatalf("readiness unknown tier enums wrong: %+v", got)
+	}
+	var evidenceBlock, monitorUnknown bool
+	for _, it := range got.Items {
+		if it.ID == "evidence_tier" && it.Status == "block" {
+			evidenceBlock = true
+		}
+		if it.ID == "monitor_status" && it.Status == "unknown" {
+			monitorUnknown = true
+		}
+	}
+	if !evidenceBlock || !monitorUnknown {
+		t.Fatalf("unknown tier must keep auto-publish blocked and monitor unknown: %+v", got.Items)
 	}
 }

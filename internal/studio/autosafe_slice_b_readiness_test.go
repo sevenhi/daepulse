@@ -145,7 +145,7 @@ func TestSliceBReadinessEightItemsStatusesSummaryOnlyAndRedaction(t *testing.T) 
 		t.Fatal(err)
 	}
 	r = svc.AutoSafeReadiness()
-	if it := sliceBReadinessItem(t, r, "mode_auto_pause"); it.Status != readinessBlock || !strings.Contains(it.Detail, "manual-hold") {
+	if it := sliceBReadinessItem(t, r, "mode_auto_pause"); it.Status != readinessBlock || !strings.Contains(it.Detail, "manual_hold") || strings.Contains(it.Detail, "manual-hold") {
 		t.Fatalf("paused mode item wrong: %+v", it)
 	}
 	if st := svc.State().Get(); !st.AutoPaused || st.AutoPauseReason != "manual-hold" {
@@ -220,15 +220,21 @@ func TestSliceBReadinessTierUnknownGateParityAndMonitorStatuses(t *testing.T) {
 	}
 
 	token := qm.Store().HistoryBinding()
+	run := quality.QualityRun{ID: "readiness-run-1", Status: "succeeded", Trigger: "schedule"}
+	if err := qm.Store().SaveRun(run, 5); err != nil {
+		t.Fatal(err)
+	}
 	bindingA := strings.Repeat("a", 64)
 	bindingB := strings.Repeat("b", 64)
 	// Candidate A: three consecutive non-peak windows (valid count, missing peak).
 	timesA := []time.Time{now.Add(-2 * time.Hour), now.Add(-time.Hour), now}
 	scoreA := sliceBReadinessScore(mon, "candidate-A-secret", bindingA, token, now, timesA)
+	scoreA.RunID = run.ID
 	// Candidate B: two windows including a previous-day peak, fewer total
 	// windows than A. It must NOT be spliced with A's windows to satisfy peak.
 	prevPeak := now.Add(-15 * time.Hour) // previous day 20:30 Asia/Shanghai
 	scoreB := sliceBReadinessScore(mon, "candidate-B-secret", bindingB, token, now, []time.Time{prevPeak, now})
+	scoreB.RunID = run.ID
 	if err := qm.Store().SaveScores(map[string]quality.NodeScore{"candidate-A-secret": scoreA, "candidate-B-secret": scoreB}); err != nil {
 		t.Fatal(err)
 	}
@@ -260,6 +266,336 @@ func TestSliceBReadinessTierUnknownGateParityAndMonitorStatuses(t *testing.T) {
 	r = svc.AutoSafeReadiness()
 	if it := sliceBReadinessItem(t, r, "monitor_status"); it.Status != readinessWarn || !strings.Contains(it.Detail, "仅有历史") {
 		t.Fatalf("historical-only monitor samples must warn: %+v", it)
+	}
+}
+
+func TestSliceBReadinessRedactionAllowlist(t *testing.T) {
+	dir := t.TempDir()
+	qm, err := quality.NewManager(dir, config.QualityConfig{Enabled: true}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pol := qm.Store().Policy()
+	pol.Enabled = true
+	pol.PublishMode = "auto_safe"
+	pol.ScheduleMode = "interval"
+	pol.ScheduleIntervalH = 6
+	pol.ScheduleAnchorHHMM = "02:30"
+	pol.Timezone = "https://sentinel.invalid/secret?token=CREDENTIAL_SENTINEL"
+	pol.EvidenceTier = "NODE_SENTINEL /etc/secret/path CREDENTIAL_SENTINEL"
+	pol.EvidenceTierConfirmed = false
+	if err := qm.Store().SavePolicy(pol); err != nil {
+		t.Fatal(err)
+	}
+	svc := NewService(config.StudioConfig{DeployMode: "local"}, nil, qm, nil, dir)
+	now := time.Date(2026, 12, 26, 3, 30, 0, 0, time.UTC)
+	svc.now = func() time.Time { return now }
+	svc.autoNow = func() time.Time { return now }
+	if err := svc.State().Update(func(st *StudioState) {
+		st.AutoPaused = true
+		st.AutoPauseReason = "https://sentinel.invalid/deploy?token=CREDENTIAL_SENTINEL NODE_SENTINEL /etc/secret/path"
+	}); err != nil {
+		t.Fatal(err)
+	}
+	svc.mu.Lock()
+	svc.last = &CandidateReport{
+		GeneratedAt: now.Format(time.RFC3339),
+		CertMode:    "CERT_SENTINEL /var/lib/secret/cert",
+		GroupDiffs:  []GroupDiff{{Group: "ai_service", Added: []string{"NODE_SENTINEL"}, Reason: "CREDENTIAL_SENTINEL /etc/secret/path"}},
+	}
+	svc.mu.Unlock()
+	raw, err := json.Marshal(svc.AutoSafeReadiness())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, forbidden := range []string{
+		"sentinel.invalid", "CREDENTIAL_SENTINEL", "NODE_SENTINEL", "/etc/secret/path",
+		"CERT_SENTINEL", "/var/lib/secret", "secret?token",
+	} {
+		if strings.Contains(string(raw), forbidden) {
+			t.Fatalf("readiness leaked raw/sentinel token %q: %s", forbidden, raw)
+		}
+	}
+	var r AutoSafeReadiness
+	if err := json.Unmarshal(raw, &r); err != nil {
+		t.Fatal(err)
+	}
+	if r.AutoPauseReason != "auto_paused" {
+		t.Fatalf("AutoPauseReason must be allowlisted code, got %q", r.AutoPauseReason)
+	}
+	if r.EvidenceTier != "unknown" || r.RawEvidenceTier != "unknown" || r.Timezone != "invalid" {
+		t.Fatalf("top-level safe enums wrong: tier=%q raw=%q tz=%q", r.EvidenceTier, r.RawEvidenceTier, r.Timezone)
+	}
+	if it := sliceBReadinessItem(t, r, "mode_auto_pause"); it.Status != readinessBlock || !strings.Contains(it.Detail, "auto_paused") {
+		t.Fatalf("pause item must expose only safe code: %+v", it)
+	}
+	if it := sliceBReadinessItem(t, r, "evidence_tier"); it.Status != readinessBlock || !strings.Contains(it.Detail, "未知证据等级") {
+		t.Fatalf("unknown tier item wrong: %+v", it)
+	}
+	if it := sliceBReadinessItem(t, r, "schedule_72h"); it.Status != readinessBlock {
+		t.Fatalf("invalid timezone schedule item wrong: %+v", it)
+	}
+	if it := sliceBReadinessItem(t, r, "monitor_status"); it.Status != readinessUnknown {
+		t.Fatalf("unknown tier monitor item must be unknown: %+v", it)
+	}
+	if it := sliceBReadinessItem(t, r, "subscriptions_candidates_l3"); it.Status != readinessUnknown || !strings.Contains(it.Detail, "不可识别") {
+		t.Fatalf("unknown cert mode must not pass and must not echo raw: %+v", it)
+	}
+	for _, old := range []string{"manual-hold", "mystery_tier", "future_unknown_tier"} {
+		if strings.Contains(string(raw), old) {
+			t.Fatalf("readiness must not echo raw value %q: %s", old, raw)
+		}
+	}
+}
+
+func TestSliceBReadinessIndependentTimezoneAndTierErrors(t *testing.T) {
+	dir := t.TempDir()
+	qm, err := quality.NewManager(dir, config.QualityConfig{Enabled: true}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pol := qm.Store().Policy()
+	pol.Enabled = true
+	pol.PublishMode = "auto_safe"
+	pol.ScheduleMode = "interval"
+	pol.ScheduleIntervalH = 6
+	pol.ScheduleAnchorHHMM = "02:30"
+	pol.Timezone = "Invalid/Zone"
+	pol.EvidenceTier = "mystery_tier"
+	if err := qm.Store().SavePolicy(pol); err != nil {
+		t.Fatal(err)
+	}
+	pol = qm.Store().Policy()
+	svc := NewService(config.StudioConfig{DeployMode: "local"}, nil, qm, nil, dir)
+	now := time.Date(2026, 12, 26, 3, 30, 0, 0, time.UTC)
+	svc.now = func() time.Time { return now }
+	svc.autoNow = func() time.Time { return now }
+	r := svc.AutoSafeReadiness()
+	if it := sliceBReadinessItem(t, r, "evidence_tier"); it.Status != readinessBlock || !strings.Contains(it.Detail, "未知证据等级") {
+		t.Fatalf("unknown tier must be reported independently: %+v", it)
+	}
+	if it := sliceBReadinessItem(t, r, "schedule_72h"); it.Status != readinessBlock || !strings.Contains(it.Detail, "时区") {
+		t.Fatalf("invalid timezone must be reported independently: %+v", it)
+	}
+	if it := sliceBReadinessItem(t, r, "monitor_status"); it.Status != readinessUnknown {
+		t.Fatalf("unknown tier must never show monitor passing: %+v", it)
+	}
+	if it := sliceBReadinessItem(t, r, "publish_blackout"); it.Status != readinessBlock {
+		t.Fatalf("invalid timezone must block blackout item: %+v", it)
+	}
+	reason := svc.autoPublishGate(pol)
+	if !strings.Contains(reason, "timezone_invalid") || !strings.Contains(reason, "evidence_tier_unknown") {
+		t.Fatalf("gate must report both independent errors, got %q", reason)
+	}
+}
+
+func TestSliceBReadinessAccurateCandidateAndFreshnessSemantics(t *testing.T) {
+	dir := t.TempDir()
+	qm, err := quality.NewManager(dir, config.QualityConfig{Enabled: true}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pol := sliceASavePolicy(t, qm, func(p *quality.Policy) {
+		p.PublishMode = "auto_safe"
+		p.ScheduleMode = "interval"
+		p.ScheduleIntervalH = 6
+		p.ScheduleAnchorHHMM = "02:30"
+		p.Timezone = "Asia/Shanghai"
+		p.BlackoutWindows = []string{}
+		p.EvidenceTier = quality.EvidenceTierMonitorStreaming
+	})
+	svc := NewService(config.StudioConfig{DeployMode: "local"}, nil, qm, nil, dir)
+	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC) // 20:00 Asia/Shanghai
+	svc.now = func() time.Time { return now }
+	svc.autoNow = func() time.Time { return now }
+	run := quality.QualityRun{ID: "run-ok", Status: "succeeded", Trigger: "schedule"}
+	if err := qm.Store().SaveRun(run, 5); err != nil {
+		t.Fatal(err)
+	}
+	token := qm.Store().HistoryBinding()
+	bindingActive := strings.Repeat("c", 64)
+	bindingDead := strings.Repeat("d", 64)
+	bindingOtherToken := strings.Repeat("e", 64)
+
+	// 1. Active-only: dead candidate has 3 windows, active candidate has 1. The
+	// selection must ignore dead and old-token scores.
+	active1 := sliceBReadinessScore(pol, "active-one", bindingActive, token, now, []time.Time{now})
+	active1.RunID = run.ID
+	dead3 := sliceBReadinessScore(pol, "dead-three", bindingDead, token, now, []time.Time{now.Add(-2 * time.Hour), now.Add(-time.Hour), now})
+	dead3.RunID = run.ID
+	dead3.Alive = false
+	oldToken3 := sliceBReadinessScore(pol, "old-token-three", bindingOtherToken, "old-session-token", now, []time.Time{now.Add(-2 * time.Hour), now.Add(-time.Hour), now})
+	oldToken3.RunID = run.ID
+	if err := qm.Store().SaveScores(map[string]quality.NodeScore{
+		active1.Name: active1, dead3.Name: dead3, oldToken3.Name: oldToken3,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	r := svc.AutoSafeReadiness()
+	it5 := sliceBReadinessItem(t, r, "best_candidate_windows")
+	if it5.Status != readinessPending || it5.CurrentWindows != 1 {
+		t.Fatalf("active-only candidate selection wrong (dead/old must not count): %+v", it5)
+	}
+	if it := sliceBReadinessItem(t, r, "monitor_status"); it.Status != readinessPass {
+		t.Fatalf("active fresh monitor sample should pass: %+v", it)
+	}
+
+	// 2. Scored candidate with no windows -> no_data, never pending.
+	noWindows := sliceBReadinessScore(pol, "active-no-windows", bindingActive, token, now, nil)
+	noWindows.RunID = run.ID
+	noWindows.Business = nil
+	noWindows.RefreshEvidenceWithPolicy(now, pol)
+	if noWindows.Evidence["ai_service"].Windows != 0 {
+		t.Fatalf("no-window fixture wrong: %+v", noWindows.Evidence["ai_service"])
+	}
+	if err := qm.Store().SaveScores(map[string]quality.NodeScore{noWindows.Name: noWindows}); err != nil {
+		t.Fatal(err)
+	}
+	r = svc.AutoSafeReadiness()
+	if it := sliceBReadinessItem(t, r, "best_candidate_windows"); it.Status != readinessNoData || it.CurrentWindows != 0 {
+		t.Fatalf("scored-but-no-windows must be no_data, not pending: %+v", it)
+	}
+	if it := sliceBReadinessItem(t, r, "evening_peak"); it.Status != readinessNoData {
+		t.Fatalf("no-window evening peak must be no_data: %+v", it)
+	}
+	if it := sliceBReadinessItem(t, r, "monitor_status"); it.Status != readinessNoData {
+		t.Fatalf("no-window monitor status must be no_data: %+v", it)
+	}
+
+	// 3. Expired >30m but within 72h: not current, historical warn only.
+	expired30 := sliceBReadinessScore(pol, "active-expired-30m", bindingActive, token, now, []time.Time{now.Add(-3 * time.Hour), now.Add(-2 * time.Hour), now.Add(-45 * time.Minute)})
+	expired30.RunID = run.ID
+	if err := qm.Store().SaveScores(map[string]quality.NodeScore{expired30.Name: expired30}); err != nil {
+		t.Fatal(err)
+	}
+	r = svc.AutoSafeReadiness()
+	if it := sliceBReadinessItem(t, r, "best_candidate_windows"); it.Status != readinessNoData {
+		t.Fatalf("expired >30m must not count as current windows: %+v", it)
+	}
+	if it := sliceBReadinessItem(t, r, "monitor_status"); it.Status != readinessWarn || it.Status == readinessPass {
+		t.Fatalf("expired >30m monitor must be historical warn, not pass: %+v", it)
+	}
+
+	// 4. Expired >72h: no history, no_data and never monitor pass.
+	expired72 := sliceBReadinessScore(pol, "active-expired-72h", bindingActive, token, now, []time.Time{now.Add(-75 * time.Hour), now.Add(-74 * time.Hour), now.Add(-73 * time.Hour)})
+	expired72.RunID = run.ID
+	if err := qm.Store().SaveScores(map[string]quality.NodeScore{expired72.Name: expired72}); err != nil {
+		t.Fatal(err)
+	}
+	r = svc.AutoSafeReadiness()
+	if it := sliceBReadinessItem(t, r, "best_candidate_windows"); it.Status != readinessNoData {
+		t.Fatalf("expired >72h must be no_data: %+v", it)
+	}
+	if it := sliceBReadinessItem(t, r, "monitor_status"); it.Status != readinessNoData || it.Status == readinessPass {
+		t.Fatalf("72h-old history must not show monitor pass: %+v", it)
+	}
+
+	// 5. Fresh 3 peak windows from the current succeeded run: pass items 5/6/8
+	// with the same selected candidate.
+	fresh3 := sliceBReadinessScore(pol, "active-fresh-three", bindingActive, token, now, []time.Time{now.Add(-2 * time.Hour), now.Add(-time.Hour), now})
+	fresh3.RunID = run.ID
+	if !fresh3.Evidence["ai_service"].Ready || !fresh3.Evidence["ai_service"].Peak || fresh3.Evidence["ai_service"].Windows != 3 {
+		t.Fatalf("fresh3 fixture wrong: %+v", fresh3.Evidence["ai_service"])
+	}
+	if err := qm.Store().SaveScores(map[string]quality.NodeScore{fresh3.Name: fresh3}); err != nil {
+		t.Fatal(err)
+	}
+	r = svc.AutoSafeReadiness()
+	if it := sliceBReadinessItem(t, r, "best_candidate_windows"); it.Status != readinessPass || it.CurrentWindows != 3 {
+		t.Fatalf("fresh 3 windows should pass item5: %+v", it)
+	}
+	if it := sliceBReadinessItem(t, r, "evening_peak"); it.Status != readinessPass {
+		t.Fatalf("fresh 3 peak windows should pass item6: %+v", it)
+	}
+	if it := sliceBReadinessItem(t, r, "monitor_status"); it.Status != readinessPass {
+		t.Fatalf("fresh current monitor sample should pass: %+v", it)
+	}
+
+	// 6. Failed latest run invalidates current candidate eligibility and monitor
+	// current status even though old scores remain.
+	failedRun := quality.QualityRun{ID: "run-failed", Status: "failed", Trigger: "schedule"}
+	if err := qm.Store().SaveRun(failedRun, 5); err != nil {
+		t.Fatal(err)
+	}
+	r = svc.AutoSafeReadiness()
+	if it := sliceBReadinessItem(t, r, "best_candidate_windows"); it.Status != readinessNoData || it.CurrentWindows != 0 {
+		t.Fatalf("failed run must yield no_data for candidate windows: %+v", it)
+	}
+	if it := sliceBReadinessItem(t, r, "evening_peak"); it.Status != readinessNoData {
+		t.Fatalf("failed run must yield no_data for evening peak: %+v", it)
+	}
+	if it := sliceBReadinessItem(t, r, "monitor_status"); it.Status == readinessPass || it.Status != readinessWarn {
+		t.Fatalf("failed current run must not show monitor pass: %+v", it)
+	}
+
+	// 7. Missing L3 cert evidence must not pass even with non-empty GroupDiffs.
+	qm.Store().SaveRun(run, 5)
+	if err := qm.Store().SaveScores(map[string]quality.NodeScore{fresh3.Name: fresh3}); err != nil {
+		t.Fatal(err)
+	}
+	svc.mu.Lock()
+	svc.last = &CandidateReport{
+		GeneratedAt: now.Format(time.RFC3339),
+		CertMode:    "",
+		GroupDiffs:  []GroupDiff{{Group: "ai_service", Added: []string{"NODE_SENTINEL"}, Reason: "diff"}},
+	}
+	svc.mu.Unlock()
+	r = svc.AutoSafeReadiness()
+	if it := sliceBReadinessItem(t, r, "subscriptions_candidates_l3"); it.Status == readinessPass || (it.Status != readinessNoData && it.Status != readinessUnknown) {
+		t.Fatalf("missing L3 cert evidence must be no_data/unknown, not pass: %+v", it)
+	}
+}
+
+func TestSliceBReadinessRestartInvalidatesPersistedHistory(t *testing.T) {
+	dir := t.TempDir()
+	qm, err := quality.NewManager(dir, config.QualityConfig{Enabled: true}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pol := sliceASavePolicy(t, qm, func(p *quality.Policy) {
+		p.PublishMode = "auto_safe"
+		p.ScheduleMode = "interval"
+		p.ScheduleIntervalH = 6
+		p.ScheduleAnchorHHMM = "02:30"
+		p.Timezone = "Asia/Shanghai"
+		p.BlackoutWindows = []string{}
+		p.EvidenceTier = quality.EvidenceTierMonitorStreaming
+	})
+	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	run := quality.QualityRun{ID: "run-restart", Status: "succeeded", Trigger: "schedule"}
+	if err := qm.Store().SaveRun(run, 5); err != nil {
+		t.Fatal(err)
+	}
+	binding := strings.Repeat("f", 64)
+	token := qm.Store().HistoryBinding()
+	score := sliceBReadinessScore(pol, "active-before-restart", binding, token, now, []time.Time{now.Add(-2 * time.Hour), now.Add(-time.Hour), now})
+	score.RunID = run.ID
+	if err := qm.Store().SaveScores(map[string]quality.NodeScore{score.Name: score}); err != nil {
+		t.Fatal(err)
+	}
+	svc1 := NewService(config.StudioConfig{DeployMode: "local"}, nil, qm, nil, dir)
+	svc1.now = func() time.Time { return now }
+	svc1.autoNow = func() time.Time { return now }
+	if it := sliceBReadinessItem(t, svc1.AutoSafeReadiness(), "best_candidate_windows"); it.Status != readinessPass {
+		t.Fatalf("pre-restart fixture should pass: %+v", it)
+	}
+
+	qm2, err := quality.NewManager(dir, config.QualityConfig{Enabled: true}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc2 := NewService(config.StudioConfig{DeployMode: "local"}, nil, qm2, nil, dir)
+	svc2.now = func() time.Time { return now }
+	svc2.autoNow = func() time.Time { return now }
+	r := svc2.AutoSafeReadiness()
+	if it := sliceBReadinessItem(t, r, "best_candidate_windows"); it.Status != readinessNoData {
+		t.Fatalf("restart persisted history must not be eligible: %+v", it)
+	}
+	if it := sliceBReadinessItem(t, r, "evening_peak"); it.Status != readinessNoData {
+		t.Fatalf("restart evening peak must be no_data: %+v", it)
+	}
+	if it := sliceBReadinessItem(t, r, "monitor_status"); it.Status == readinessPass || it.Status != readinessNoData {
+		t.Fatalf("restart monitor must not pass from persisted windows: %+v", it)
 	}
 }
 

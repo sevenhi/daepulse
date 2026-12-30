@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/netip"
 	"os"
@@ -16,6 +17,10 @@ import (
 
 	"github.com/sevenhi/daepulse/internal/config"
 )
+
+// ErrEvidenceGenerationChanged is returned when an in-flight evaluation round
+// captured an older evidence_tier generation than the store's current policy.
+var ErrEvidenceGenerationChanged = errors.New("evidence tier generation changed")
 
 // StoreRevision is a monotonic process-local revision for each persisted
 // decision input. Publish gates compare revisions before and after slow work
@@ -43,6 +48,10 @@ type Store struct {
 	policyRev    uint64
 	scoresRev    uint64
 	runsRev      uint64
+	// legacyGenerationReset is set when policy.json had no provable
+	// evidence_generation. Stored business windows are then discarded on load
+	// instead of being reinterpreted under generation 1.
+	legacyGenerationReset bool
 }
 
 func OpenStore(dataDir string, defaults config.QualityConfig) (*Store, error) {
@@ -222,6 +231,10 @@ func (s *Store) loadPolicy() {
 	var p Policy
 	if json.Unmarshal(raw, &p) == nil {
 		p.Normalize()
+		if p.EvidenceGeneration == 0 {
+			p.EvidenceGeneration = 1
+			s.legacyGenerationReset = true
+		}
 		s.policy = p
 	}
 }
@@ -241,6 +254,12 @@ func (s *Store) SavePolicy(p Policy) error {
 	p.Normalize()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	prevGen := evidenceGenerationForPolicy(s.policy)
+	if strings.TrimSpace(p.EvidenceTier) != strings.TrimSpace(s.policy.EvidenceTier) {
+		p.EvidenceGeneration = prevGen + 1
+	} else {
+		p.EvidenceGeneration = prevGen
+	}
 	if err := writeJSONAtomic(s.policyPath, p); err != nil {
 		return err
 	}
@@ -280,6 +299,9 @@ func (s *Store) loadScores() {
 		m := make(map[string]NodeScore, len(list))
 		for _, n := range list {
 			n.Binding = n.Key
+			if s.legacyGenerationReset {
+				n.Windows = nil
+			}
 			n.Business = n.Windows
 			n.HistoryBinding = ""
 			n.CurrentBusinessObserved = false
@@ -316,14 +338,38 @@ func (s *Store) ScoresMap() map[string]NodeScore {
 	return cp
 }
 
-func (s *Store) SaveScores(m map[string]NodeScore) error {
+func storedScoreList(m map[string]NodeScore) []storedScore {
 	list := make([]storedScore, 0, len(m))
 	for _, n := range m {
 		list = append(list, storedScore{n, n.Binding, n.Business})
 	}
 	sort.Slice(list, func(i, j int) bool { return list[i].Name < list[j].Name })
+	return list
+}
+
+func (s *Store) SaveScores(m map[string]NodeScore) error {
+	list := storedScoreList(m)
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := writeJSONAtomic(s.scoresPath, list); err != nil {
+		return err
+	}
+	s.scores = m
+	s.scoresRev++
+	return nil
+}
+
+// SaveScoresIfGeneration atomically persists a completed evaluation round only
+// when the store's current evidence_tier generation still matches the
+// generation captured by the in-flight round. A tier switch makes stale rounds
+// discard without writing old-tier windows back.
+func (s *Store) SaveScoresIfGeneration(m map[string]NodeScore, generation uint64) error {
+	list := storedScoreList(m)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if generation == 0 || evidenceGenerationForPolicy(s.policy) != generation {
+		return ErrEvidenceGenerationChanged
+	}
 	if err := writeJSONAtomic(s.scoresPath, list); err != nil {
 		return err
 	}

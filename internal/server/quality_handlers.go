@@ -161,6 +161,7 @@ func (s *Server) handleQualityPutPolicy(w http.ResponseWriter, r *http.Request) 
 	oldRawTier := strings.TrimSpace(pol.EvidenceTier)
 	oldConfirmed := pol.EvidenceTierConfirmed
 	oldPublishMode := pol.PublishMode
+	tierProvided := req.EvidenceTier != nil
 	if req.Enabled != nil {
 		pol.Enabled = *req.Enabled
 	}
@@ -236,8 +237,14 @@ func (s *Server) handleQualityPutPolicy(w http.ResponseWriter, r *http.Request) 
 	switch newRawTier {
 	case "", quality.EvidenceTierMonitorStreaming, quality.EvidenceTierBuiltinReachability:
 	default:
-		writeJSON(w, http.StatusBadRequest, map[string]any{"detail": "不支持的证据等级（evidence_tier），仅支持 monitor_streaming 或 builtin_reachability"})
-		return
+		if tierProvided {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"detail": "不支持的证据等级（evidence_tier），仅支持 monitor_streaming 或 builtin_reachability"})
+			return
+		}
+		// An already-persisted unknown tier (for example from a newer version)
+		// must be preserved verbatim by unrelated updates such as schedule-only
+		// saves. It remains fail-closed: auto-publish stays blocked until an
+		// admin explicitly selects a supported tier.
 	}
 	confirmBuiltin := req.ConfirmBuiltinReachability != nil && *req.ConfirmBuiltinReachability
 	if req.ConfirmBuiltinReachability != nil && !*req.ConfirmBuiltinReachability && newRawTier == quality.EvidenceTierBuiltinReachability {

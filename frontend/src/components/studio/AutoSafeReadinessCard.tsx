@@ -34,8 +34,9 @@ export function recommendedSchedulePatch(): {
 }
 
 export function buildAutoSafePolicyPayload(args: {
-  selectedTier: EvidenceTierChoice;
+  selectedTier: string;
   confirmBuiltin: boolean;
+  includeEvidenceTier?: boolean;
   scheduleMode: 'manual' | 'interval' | 'weekly';
   intervalH: number;
   anchorHHMM: string;
@@ -50,12 +51,30 @@ export function buildAutoSafePolicyPayload(args: {
     timezone: args.timezone.trim(),
     schedule_weekdays: args.weekdays,
     schedule_time_hhmm: args.timeHHMM,
-    evidence_tier: args.selectedTier,
   };
-  if (args.selectedTier === 'builtin_reachability' && args.confirmBuiltin) {
-    body.confirm_builtin_reachability = true;
+  // Only send evidence_tier (and its confirmation flag) when the administrator
+  // explicitly changed the tier. Schedule-only saves must preserve whatever raw
+  // tier is stored, including unknown tiers that remain fail-closed server-side.
+  if (args.includeEvidenceTier) {
+    body.evidence_tier = args.selectedTier;
+    if (args.selectedTier === 'builtin_reachability' && args.confirmBuiltin) {
+      body.confirm_builtin_reachability = true;
+    }
   }
   return body;
+}
+
+export function isAutoSafeSaveEnabled(args: {
+  adminUnlocked: boolean;
+  saving?: boolean;
+  policyLoaded?: boolean;
+  policyError?: string | null;
+  hasPolicy: boolean;
+}): boolean {
+  if (!args.adminUnlocked || args.saving) return false;
+  if (!args.hasPolicy || args.policyLoaded === false) return false;
+  if (args.policyError) return false;
+  return true;
 }
 
 function statusTone(status: AutoSafeReadinessStatus): 'good' | 'warn' | 'bad' | 'neutral' | 'accent' | 'info' {
@@ -79,6 +98,8 @@ function statusTone(status: AutoSafeReadinessStatus): 'good' | 'warn' | 'bad' | 
 export function AutoSafeReadinessCard({
   readiness,
   policy,
+  policyLoaded = true,
+  policyError = null,
   adminUnlocked,
   saving = false,
   onSave,
@@ -86,12 +107,15 @@ export function AutoSafeReadinessCard({
 }: {
   readiness: AutoSafeReadiness | null;
   policy: QualityPolicy | null;
+  policyLoaded?: boolean;
+  policyError?: string | null;
   adminUnlocked: boolean;
   saving?: boolean;
   onSave: (payload: Record<string, unknown>) => Promise<void> | void;
   onReload?: () => void;
 }) {
-  const [selectedTier, setSelectedTier] = useState<EvidenceTierChoice>('monitor_streaming');
+  const [selectedTier, setSelectedTier] = useState<string>('monitor_streaming');
+  const [tierTouched, setTierTouched] = useState(false);
   const [confirmBuiltin, setConfirmBuiltin] = useState(false);
   const [scheduleMode, setScheduleMode] = useState<'manual' | 'interval' | 'weekly'>('interval');
   const [intervalH, setIntervalH] = useState(6);
@@ -103,7 +127,8 @@ export function AutoSafeReadinessCard({
 
   useEffect(() => {
     if (!policy) return;
-    setSelectedTier(policy.evidence_tier === 'builtin_reachability' ? 'builtin_reachability' : 'monitor_streaming');
+    setSelectedTier(typeof policy.evidence_tier === 'string' ? policy.evidence_tier : 'monitor_streaming');
+    setTierTouched(false);
     setConfirmBuiltin(false);
     setScheduleMode(
       policy.schedule_mode === 'manual' || policy.schedule_mode === 'weekly' ? policy.schedule_mode : 'interval',
@@ -115,18 +140,37 @@ export function AutoSafeReadinessCard({
     setTimeHHMM(policy.schedule_time_hhmm || '03:00');
   }, [policy]);
 
-  const storedTier = readiness?.evidence_tier || policy?.evidence_tier || 'monitor_streaming';
+  const storedTier = readiness?.raw_evidence_tier ?? policy?.evidence_tier ?? '';
+  const storedTierDisplay =
+    storedTier === ''
+      ? 'monitor_streaming（未显式配置，保持旧策略）'
+      : storedTier === 'monitor_streaming' || storedTier === 'builtin_reachability'
+      ? storedTier
+      : 'unknown（原始值已保留，自动发布保持阻塞）';
   const storedConfirmed = Boolean(readiness?.evidence_tier_confirmed || policy?.evidence_tier_confirmed);
   const capabilityNote =
     readiness?.evidence_capability_note ||
     policy?.evidence_capability_note ||
     (selectedTier === 'builtin_reachability' ? BUILTIN_DISCLOSURE : '');
   const items = readiness?.items || [];
+  const saveEnabled = isAutoSafeSaveEnabled({
+    adminUnlocked,
+    saving,
+    policyLoaded,
+    policyError,
+    hasPolicy: Boolean(policy),
+  });
+  const selectedTierKnown = selectedTier === 'monitor_streaming' || selectedTier === 'builtin_reachability';
 
   const handleSave = () => {
+    if (!saveEnabled) {
+      setFormNotice('策略尚未加载成功或当前无保存权限，保存已禁用；只读就绪清单仍可查看。');
+      return;
+    }
     const payload = buildAutoSafePolicyPayload({
       selectedTier,
       confirmBuiltin,
+      includeEvidenceTier: tierTouched,
       scheduleMode,
       intervalH,
       anchorHHMM,
@@ -226,7 +270,7 @@ export function AutoSafeReadinessCard({
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="font-semibold">证据等级与调度设置</div>
           <div className="flex flex-wrap items-center gap-1.5 muted-text">
-            <span>当前策略证据等级：{storedTier || 'monitor_streaming'}</span>
+            <span>当前策略证据等级：{storedTierDisplay}</span>
             <StatusBadge tone={storedConfirmed ? 'good' : 'warn'}>
               {storedConfirmed ? '已显式确认' : '未确认'}
             </StatusBadge>
@@ -244,6 +288,7 @@ export function AutoSafeReadinessCard({
               onChange={(e) => {
                 const v = e.target.value === 'builtin_reachability' ? 'builtin_reachability' : 'monitor_streaming';
                 setSelectedTier(v);
+                setTierTouched(true);
                 setConfirmBuiltin(false);
                 setFormNotice(
                   v === 'builtin_reachability'
@@ -255,6 +300,13 @@ export function AutoSafeReadinessCard({
             >
               <option value="monitor_streaming">monitor_streaming（流式监测，需要 daepulse-monitor）</option>
               <option value="builtin_reachability">builtin_reachability（内置 5 项匿名可达性，较弱证据）</option>
+              {!selectedTierKnown && (
+                <option value={selectedTier}>
+                  {selectedTier === ''
+                    ? '未显式配置（保持旧策略，仅在有显式改动时发送 evidence_tier）'
+                    : '未知 evidence_tier（保持原值；不会静默降级，自动发布保持阻塞）'}
+                </option>
+              )}
             </select>
           </div>
           <div>
@@ -374,11 +426,15 @@ export function AutoSafeReadinessCard({
 
         <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
           <span className="text-[11px] muted-text">
-            保存只更新本表单中的策略字段，不会自动切换发布模式，也不会清除自动暂停状态。
+            {policyError
+              ? '策略加载失败（可能无管理员权限或请求失败）；保存已禁用，只读就绪清单仍独立展示。'
+              : !policyLoaded || !policy
+              ? '策略尚未加载成功，保存已禁用；只读就绪清单仍可查看。'
+              : '保存只更新本表单中的策略字段，不会自动切换发布模式，也不会清除自动暂停状态；未修改证据等级时不会发送 evidence_tier。'}
           </span>
           <button
             type="button"
-            disabled={saving || !adminUnlocked}
+            disabled={!saveEnabled}
             onClick={handleSave}
             className="rounded-xl bg-teal-700 hover:bg-teal-800 disabled:opacity-50 text-white px-4 py-2 text-xs font-semibold cursor-pointer"
           >

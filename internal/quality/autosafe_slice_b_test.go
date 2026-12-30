@@ -83,8 +83,8 @@ func sliceBStartTLSServer(t *testing.T, handler http.Handler, dnsNames []string,
 
 const (
 	sliceBHTMLChatGPT = "<!doctype html><html><head><title>ChatGPT</title></head><body><div>OpenAI ChatGPT</div></body></html>"
-	sliceBHTMLGemini  = "<!doctype html><html><head></head><body><div>Gemini</div></body></html>"
-	sliceBHTMLClaude  = "<!doctype html><html><head></head><body><div>Claude by Anthropic</div></body></html>"
+	sliceBHTMLGemini  = "<!doctype html><html><head><title>Gemini</title></head><body><div>Gemini</div></body></html>"
+	sliceBHTMLClaude  = "<!doctype html><html><head><title>Claude</title></head><body><div>Claude by Anthropic</div></body></html>"
 	sliceBOpenAIAuth  = `{"error":{"message":"Incorrect API key provided","type":"invalid_request_error","code":"invalid_api_key"}}`
 	sliceBCloud404    = `{"error":{"code":404,"message":"Requested entity was not found.","status":"NOT_FOUND"}}`
 )
@@ -382,17 +382,17 @@ func TestSliceBBuiltinReachabilityPerServiceAllowlistsNotStatusOnly(t *testing.T
 	}
 	// Direct HTML validator checks for the other services.
 	gValidator := validateBuiltinHTML([]string{"gemini"})
-	if ok, reason := gValidator(200, http.Header{"Content-Type": []string{"text/html"}}, []byte("<!doctype html><html><head></head><body>Gemini</body></html>"), "text/html"); !ok {
+	if ok, reason := gValidator(200, http.Header{"Content-Type": []string{"text/html"}}, []byte("<!doctype html><html><head><title>Gemini</title></head><body>Gemini</body></html>"), "text/html"); !ok {
 		t.Fatalf("gemini allowlist failed: %s", reason)
 	}
-	if ok, reason := gValidator(200, http.Header{"Content-Type": []string{"text/html"}}, []byte("<!doctype html><html><head></head><body>Other</body></html>"), "text/html"); ok || reason != "unexpected_response" {
+	if ok, reason := gValidator(200, http.Header{"Content-Type": []string{"text/html"}}, []byte("<!doctype html><html><head><title>Other</title></head><body>Other</body></html>"), "text/html"); ok || reason != "unexpected_response" {
 		t.Fatalf("gemini unknown HTML page must fail: ok=%v reason=%q", ok, reason)
 	}
 	cValidator := validateBuiltinHTML([]string{"claude", "anthropic"})
-	if ok, reason := cValidator(200, http.Header{"Content-Type": []string{"text/html"}}, []byte("<!doctype html><html><head></head><body>Anthropic Claude</body></html>"), "text/html"); !ok {
+	if ok, reason := cValidator(200, http.Header{"Content-Type": []string{"text/html"}}, []byte("<!doctype html><html><head><title>Claude</title></head><body>Anthropic Claude</body></html>"), "text/html"); !ok {
 		t.Fatalf("claude allowlist failed: %s", reason)
 	}
-	if ok, reason := cValidator(200, http.Header{"Content-Type": []string{"text/html"}}, []byte("<!doctype html><html><head></head><body>Claude truncated"), "text/html"); ok || reason != "truncated_response" {
+	if ok, reason := cValidator(200, http.Header{"Content-Type": []string{"text/html"}}, []byte("<!doctype html><html><head><title>Claude</title></head><body>Claude truncated"), "text/html"); ok || reason != "truncated_response" {
 		t.Fatalf("claude truncated HTML must fail: ok=%v reason=%q", ok, reason)
 	}
 }
