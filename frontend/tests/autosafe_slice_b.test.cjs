@@ -351,3 +351,46 @@ test('newer policy GET supersedes an outstanding PUT', async () => {
   await delayed;
   assert.equal(displayed, 'monitor_streaming');
 });
+
+test('slow candidate build completes before readiness is fetched', async () => {
+  const calls = [];
+  let finish;
+  const refresh = dataModule.refreshAfterCandidate(
+    () => new Promise(resolve => { finish = () => { calls.push('built'); resolve(); }; }),
+    async () => { calls.push('readiness'); },
+  );
+  await Promise.resolve();
+  assert.deepEqual(calls, []);
+  finish();
+  await refresh;
+  assert.deepEqual(calls, ['built', 'readiness']);
+});
+
+for (const timing of ['before commit', 'after commit']) {
+  test(`policy GET requested ${timing} sees committed revocation`, async () => {
+    const requests = dataModule.policyRequestSequence();
+    let serverConfirmed = true;
+    let displayed = true;
+    const oldRead = await requests.read();
+    const stale = serverConfirmed;
+    const put = requests.write();
+    let reads = 0;
+    const refresh = async () => {
+      const current = await requests.read();
+      if (!current()) return;
+      reads++;
+      displayed = serverConfirmed;
+    };
+    if (timing === 'after commit') serverConfirmed = false;
+    const reading = refresh();
+    await Promise.resolve();
+    assert.equal(reads, 0);
+    serverConfirmed = false;
+    put.finish();
+    await reading;
+    if (oldRead()) displayed = stale;
+    assert.equal(reads, 1);
+    assert.equal(displayed, false);
+    assert.equal(put.current(), false);
+  });
+}

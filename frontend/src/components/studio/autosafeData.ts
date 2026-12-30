@@ -39,8 +39,30 @@ export async function loadAutoSafeData(
 // GET and PUT share one ordering domain, including mode switches.
 export function policyRequestSequence() {
   let latest = 0;
-  return () => {
+  const pending = new Set<Promise<void>>();
+  const begin = () => {
     const id = ++latest;
     return () => id === latest;
   };
+  // Invalidate pre-write reads immediately. A read requested while a write
+  // is outstanding must wait until the server has answered that write.
+  const write = () => {
+    const current = begin();
+    let release!: () => void;
+    const barrier = new Promise<void>(resolve => { release = resolve; });
+    pending.add(barrier);
+    return { current, finish: () => { pending.delete(barrier); release(); } };
+  };
+  const read = async () => {
+    while (pending.size) await Promise.all(pending);
+    return begin();
+  };
+  return Object.assign(begin, { read, write });
+}
+
+export async function refreshAfterCandidate(
+  candidate: () => Promise<void>, refresh: () => Promise<void>,
+) {
+  await candidate();
+  await refresh();
 }

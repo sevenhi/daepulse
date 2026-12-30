@@ -198,6 +198,12 @@ func TestSliceBFormalBuiltinSamplingAndRecheckRejectStructuredContradictions(t *
 		body       string
 	}
 	cases := []formalCase{
+		{"gemini_location", "gemini.google.com", "Gemini", 200, "text/html", `<html><head><title>Gemini</title></head><body>Gemini is not available in your location</body></html>`},
+		{"claude_gateway", "claude.ai", "Claude", 200, "text/html", `<html><head><title>Claude</title></head><body>Claude 502 Bad Gateway</body></html>`},
+		{"cloud_quota", "daily-cloudcode-pa.googleapis.com", "Cloud Code", 401, "application/json", `{"error":{"status":"UNAUTHENTICATED","code":401,"message":"Quota exceeded"}}`},
+		{"cloud_duplicate", "daily-cloudcode-pa.googleapis.com", "Cloud Code", 200, "application/json", `{"ok":false,"ok":true}`},
+		{"nested_duplicate", "daily-cloudcode-pa.googleapis.com", "Cloud Code", 401, "application/json", `{"error":{"status":"DOWN","status":"UNAUTHENTICATED","code":401}}`},
+		{"array_duplicate", "api.openai.com", "OpenAI", 200, "application/json", `{"object":"list","data":[{"id":null,"id":"model"}]}`},
 		{"brand_internal_server_error", "gemini.google.com", "Gemini", 200, "text/html", `<html><head><title>Gemini</title></head><body>Internal Server Error</body></html>`},
 		{"auth_server_error", "api.openai.com", "OpenAI", 401, "application/json", `{"error":{"message":"Missing API key","type":"invalid_request_error","code":"server_error"}}`},
 		{"cloud_negative_success", "daily-cloudcode-pa.googleapis.com", "Cloud Code", 200, "application/json", `{"ok":true,"success":false,"code":503}`},

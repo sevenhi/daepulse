@@ -831,10 +831,10 @@ func TestSliceBReadinessSameNameChangedCredentialAndDeletedSourceExcluded(t *tes
 	newURI := "anytls://rotated@192.0.2.20:443#same-name"
 	fx.replaceNodeURI(t, "same-name", newURI)
 	r := svc.AutoSafeReadiness()
-	if it := sliceBReadinessItem(t, r, "best_candidate_windows"); it.Status != readinessNoData || it.CurrentWindows != 0 {
+	if it := sliceBReadinessItem(t, r, "best_candidate_windows"); it.Status != readinessUnknown || it.CurrentWindows != 0 {
 		t.Fatalf("same-name changed credential must not reuse old candidate score: %+v", it)
 	}
-	if it := sliceBReadinessItem(t, r, "evening_peak"); it.Status != readinessNoData {
+	if it := sliceBReadinessItem(t, r, "evening_peak"); it.Status != readinessUnknown {
 		t.Fatalf("same-name changed credential must not reuse peak evidence: %+v", it)
 	}
 
@@ -843,10 +843,10 @@ func TestSliceBReadinessSameNameChangedCredentialAndDeletedSourceExcluded(t *tes
 		t.Fatal(err)
 	}
 	r = svc.AutoSafeReadiness()
-	if it := sliceBReadinessItem(t, r, "best_candidate_windows"); it.Status != readinessNoData || it.CurrentWindows != 0 {
+	if it := sliceBReadinessItem(t, r, "best_candidate_windows"); it.Status != readinessUnknown || it.CurrentWindows != 0 {
 		t.Fatalf("deleted source must not keep old candidate eligible: %+v", it)
 	}
-	if it := sliceBReadinessItem(t, r, "evening_peak"); it.Status != readinessNoData {
+	if it := sliceBReadinessItem(t, r, "evening_peak"); it.Status != readinessUnknown {
 		t.Fatalf("deleted source must not keep peak evidence: %+v", it)
 	}
 }
@@ -989,7 +989,7 @@ func TestReadinessViewerSnapshotIsolationAndEligibility(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := time.Date(2026, 12, 26, 15, 35, 0, 0, time.UTC)
-	fx := newSliceBReadinessFixture(t, dir, qm, []string{"active", "bad", "good"}, []string{"active"}, func(p *quality.Policy) { sliceBReadinessMonitorPolicy(p); p.ExcludedAICountries = []string{"ZZ"} })
+	fx := newSliceBReadinessFixture(t, dir, qm, []string{"active", "bad", "good", "retained"}, []string{"active", "retained"}, func(p *quality.Policy) { sliceBReadinessMonitorPolicy(p); p.ExcludedAICountries = []string{"ZZ"} })
 	svc := fx.service(t, qm, dir, now)
 	qm.SetLiveGroupProvider(nil)
 	run := quality.QualityRun{ID: "viewer", Status: "succeeded"}
@@ -1003,8 +1003,11 @@ func TestReadinessViewerSnapshotIsolationAndEligibility(t *testing.T) {
 		return sc
 	}
 	active := score("active", now.Add(-2*time.Hour), now.Add(-time.Hour), now)
+	retained := score("retained", now.Add(-2*time.Hour), now.Add(-time.Hour), now)
+	retained.ASN = "AS2"
+	retained.GroupScores["ai_service"] = 99
 	good := score("good", now)
-	for _, reason := range []string{"exit", "country", "score", "repeat"} {
+	for _, reason := range []string{"exit", "country", "score", "failed", "unconfirmed", "asn"} {
 		t.Run(reason, func(t *testing.T) {
 			bad := score("bad", now.Add(-2*time.Hour), now.Add(-time.Hour), now)
 			switch reason {
@@ -1015,13 +1018,24 @@ func TestReadinessViewerSnapshotIsolationAndEligibility(t *testing.T) {
 				bad.CountryIPInfo = "ZZ"
 			case "score":
 				bad.GroupScores["ai_service"] = 0
-			case "repeat":
-				bad.AIRepeat = "failed"
+			case "asn":
+				bad.ASN = retained.ASN
+			case "failed", "unconfirmed":
+				if reason == "failed" {
+					bad.ApplyAIRecheck(&quality.NodeObservation{Name: bad.Name})
+				} else {
+					bad.ApplyAIRecheck(nil)
+				}
+				bad.RefreshEvidenceWithPolicy(now, fx.pol)
+				a := bad.Evidence["ai_service"]
+				if bad.AIRepeat != reason || bad.AIStreak != 0 || a.Ready || !a.Peak || a.Windows != 3 {
+					t.Fatal("invalid recheck fixture", a)
+				}
 			}
-			if !bad.Evidence["ai_service"].Ready {
+			if bad.AIRepeat == "passed" && !bad.Evidence["ai_service"].Ready {
 				t.Fatal("fixture must be ready")
 			}
-			if err := qm.Store().SaveScores(map[string]quality.NodeScore{"active": active, "bad": bad, "good": good}); err != nil {
+			if err := qm.Store().SaveScores(map[string]quality.NodeScore{"active": active, "retained": retained, "bad": bad, "good": good}); err != nil {
 				t.Fatal(err)
 			}
 			r := svc.AutoSafeReadiness()
@@ -1058,7 +1072,44 @@ func TestReadinessViewerSnapshotIsolationAndEligibility(t *testing.T) {
 		t.Fatal("mixed snapshots")
 	}
 	svc.autoNow = func() time.Time { return now }
-	if it := sliceBReadinessItem(t, svc.AutoSafeReadiness(), "best_candidate_windows"); it.Status != readinessNoData {
+	if it := sliceBReadinessItem(t, svc.AutoSafeReadiness(), "best_candidate_windows"); it.Status != readinessUnknown {
+		t.Fatal(it)
+	}
+}
+
+func TestReadinessSnapshotExpiryAndRecovery(t *testing.T) {
+	dir := t.TempDir()
+	qm, err := quality.NewManager(dir, config.QualityConfig{Enabled: true}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	fx := newSliceBReadinessFixture(t, dir, qm, []string{"one"}, nil, sliceBReadinessMonitorPolicy)
+	svc := fx.service(t, qm, dir, now)
+	run := quality.QualityRun{ID: "fresh", Status: "succeeded"}
+	if err := qm.Store().SaveRun(run, 5); err != nil {
+		t.Fatal(err)
+	}
+	sc := sliceBReadinessScore(fx.pol, "one", fx.bindings["one"], qm.Store().HistoryBinding(), now, []time.Time{now})
+	sc.RunID = run.ID
+	if err := qm.Store().SaveScores(map[string]quality.NodeScore{"one": sc}); err != nil {
+		t.Fatal(err)
+	}
+	check := func(reason string) {
+		t.Helper()
+		r := svc.AutoSafeReadiness()
+		for _, id := range []string{"subscriptions_candidates_l3", "best_candidate_windows", "evening_peak", "monitor_status"} {
+			if it := sliceBReadinessItem(t, r, id); it.Status != readinessUnknown || !strings.Contains(it.Detail, reason) {
+				t.Fatal(it)
+			}
+		}
+	}
+	svc.autoNow = func() time.Time { return now.Add(61 * time.Second) }
+	check("过期")
+	svc.InvalidateCache()
+	check("尚无")
+	svc.rememberReadiness(fx.dep.live, qm.LiveGroupMembers(), svc.trojanCertState(fx.dep.live), svc.autoNow())
+	if it := sliceBReadinessItem(t, svc.AutoSafeReadiness(), "best_candidate_windows"); it.CurrentWindows != 1 || it.Status != readinessPending {
 		t.Fatal(it)
 	}
 }

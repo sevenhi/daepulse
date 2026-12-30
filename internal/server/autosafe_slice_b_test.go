@@ -556,3 +556,34 @@ func TestStandaloneConfirmationPreconditions(t *testing.T) {
 		})
 	}
 }
+
+func TestLegacyExplicitTierAndModeWithoutGeneration(t *testing.T) {
+	srv, cfg := newSliceBServer(t)
+	h := srv.Handler()
+	store := srv.quality.Store()
+	seed := sliceBBuiltinPolicySeed()
+	seed.EvidenceTier = quality.EvidenceTierMonitorStreaming
+	seed.EvidenceTierConfirmed = false
+	seed.PublishMode = "manual"
+	if err := store.SavePolicy(seed); err != nil {
+		t.Fatal(err)
+	}
+	put := func(body string, want int) {
+		t.Helper()
+		if code, _ := sliceBHTTP(t, h, http.MethodPut, "/api/quality/policy", cfg.Auth.AdminToken, body); code != want {
+			t.Fatalf("status %d want %d", code, want)
+		}
+	}
+	put(`{"evidence_tier":"builtin_reachability","publish_mode":"auto_safe"}`, 400)
+	put(`{"evidence_tier":"builtin_reachability","confirm_builtin_reachability":true,"expected_evidence_tier":"monitor_streaming"}`, 409)
+	put(`{"confirm_builtin_reachability":true}`, 409)
+	if p := store.Policy(); p.EvidenceTier != seed.EvidenceTier || p.PublishMode != "manual" || p.EvidenceTierConfirmed {
+		t.Fatal("silent downgrade")
+	}
+	put(`{"evidence_tier":"builtin_reachability","confirm_builtin_reachability":true}`, 200)
+	put(`{"publish_mode":"auto_safe"}`, 400)
+	put(`{"publish_mode":"auto_safe","confirm_builtin_reachability":true}`, 200)
+	if p := store.Policy(); p.EvidenceTier != quality.EvidenceTierBuiltinReachability || p.PublishMode != "auto_safe" || !p.EvidenceTierConfirmed {
+		t.Fatal("explicit legacy action lost")
+	}
+}

@@ -81,30 +81,37 @@ func (m *Manager) repeatAI(ctx context.Context, core string, pol Policy, scores 
 		}
 		for _, f := range batch {
 			n := scores[f.Name]
-			n.AIRepeat = "unconfirmed"
-			n.BuiltinRepeatChecks = nil
+			var repeat *NodeObservation
 			if err == nil && len(results) == len(batch) {
-				for _, o := range results {
-					if o.Name == f.Name {
-						n.AIRepeat = repeatStatus(n, o)
-						n.RepeatP95 = o.P95MS
-						if n.AIRepeat == "passed" && n.EvidenceTier == EvidenceTierBuiltinReachability {
-							checks := make(map[string]bool, len(o.Checks))
-							for k, v := range o.Checks {
-								checks[k] = v
-							}
-							n.BuiltinRepeatChecks = checks
-						}
+				for i := range results {
+					if results[i].Name == f.Name {
+						repeat = &results[i]
 						break
 					}
 				}
 			}
-			if n.AIRepeat != "passed" {
-				n.AIStreak = 0
-				n.AIWindow = ""
-				n.BuiltinRepeatChecks = nil
-			}
+			n.ApplyAIRecheck(repeat)
 			scores[f.Name] = n
 		}
+	}
+}
+
+// ApplyAIRecheck updates same-round verification without adding or removing windows.
+func (n *NodeScore) ApplyAIRecheck(o *NodeObservation) {
+	n.AIRepeat = "unconfirmed"
+	n.BuiltinRepeatChecks = nil
+	if o != nil {
+		n.AIRepeat = repeatStatus(*n, *o)
+		n.RepeatP95 = o.P95MS
+		if n.AIRepeat == "passed" && n.EvidenceTier == EvidenceTierBuiltinReachability {
+			n.BuiltinRepeatChecks = make(map[string]bool, len(o.Checks))
+			for k, v := range o.Checks {
+				n.BuiltinRepeatChecks[k] = v
+			}
+		}
+	}
+	if n.AIRepeat != "passed" {
+		n.AIStreak = 0
+		n.AIWindow = ""
 	}
 }

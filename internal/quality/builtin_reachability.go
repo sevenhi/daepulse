@@ -1,6 +1,7 @@
 package quality
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -174,7 +175,7 @@ var builtinUnavailableMarkers = []string{
 	"internal server error", "server_error", "service unavailable",
 	"service_unavailable",
 	"service is unavailable",
-	"temporarily unavailable",
+	"temporarily unavailable", "bad gateway", "gateway timeout", "gateway time-out", "proxy error", "application error", "server error", "error 500", "error 502", "error 503", "error 504", "service outage", "something went wrong", "temporarily down", "not available right now", "currently unavailable",
 }
 
 var builtinForbiddenMarkers = []string{
@@ -203,7 +204,7 @@ var builtinRegionMarkers = []string{
 	"territory not supported",
 	"country, region, or territory not supported",
 	"country, region or territory not supported",
-	"not available in your country",
+	"not available in your location", "unavailable in your location", "not supported in your location", "not available in this location", "not available in this region", "unavailable in your region", "location not supported", "not available in your country",
 	"not available in your region",
 	"region not supported",
 	"country not supported",
@@ -410,21 +411,7 @@ func builtinHTMLBodyText(lower string) string {
 	if end := strings.Index(body, "</body>"); end >= 0 {
 		body = body[:end]
 	}
-	var text strings.Builder
-	inTag := false
-	for _, r := range body {
-		switch r {
-		case '<':
-			inTag = true
-		case '>':
-			inTag = false
-		default:
-			if !inTag && r != ' ' && r != '\t' && r != '\r' && r != '\n' {
-				text.WriteRune(r)
-			}
-		}
-	}
-	return text.String()
+	return builtinVisibleText(body)
 }
 
 func validateBuiltinHTML(markers []string) func(code int, header http.Header, body []byte, mediaType string) (bool, string) {
@@ -468,12 +455,44 @@ func validateBuiltinHTML(markers []string) func(code int, header http.Header, bo
 	}
 }
 
+// Check the original token stream before decoding into maps, where a later
+// field would silently replace an earlier contradictory one.
+func uniqueJSONValue(d *json.Decoder, depth int) bool {
+	if depth > 64 {
+		return false
+	}
+	token, err := d.Token()
+	if err != nil {
+		return false
+	}
+	delim, container := token.(json.Delim)
+	if !container {
+		return true
+	}
+	seen := map[string]bool{}
+	for d.More() {
+		if delim == '{' {
+			key, err := d.Token()
+			name, ok := key.(string)
+			if err != nil || !ok || seen[name] {
+				return false
+			}
+			seen[name] = true
+		}
+		if !uniqueJSONValue(d, depth+1) {
+			return false
+		}
+	}
+	_, err = d.Token()
+	return err == nil
+}
+
 func parseBuiltinJSONObject(mediaType string, body []byte) (map[string]any, bool, string) {
 	if mediaType != "application/json" && mediaType != "application/problem+json" {
 		return nil, false, "unexpected_content_type"
 	}
 	var obj map[string]any
-	if err := json.Unmarshal(body, &obj); err != nil || obj == nil {
+	if !uniqueJSONValue(json.NewDecoder(bytes.NewReader(body)), 0) || json.Unmarshal(body, &obj) != nil || obj == nil {
 		return nil, false, "unparseable_response"
 	}
 	return obj, true, ""
@@ -608,6 +627,17 @@ func validateBuiltinCloudCode(code int, header http.Header, body []byte, mediaTy
 		}
 		if _, hasCode := errObj["code"]; hasCode && builtinJSONCode(errObj) != http.StatusUnauthorized {
 			return false, "unexpected_response"
+		}
+		if msg, present := errObj["message"]; present {
+			text, ok := msg.(string)
+			if !ok {
+				return false, "unexpected_response"
+			}
+			switch strings.TrimSuffix(strings.ToLower(strings.TrimSpace(text)), ".") {
+			case "unauthenticated", "authentication required", "request is missing required authentication credential", "request had invalid authentication credentials", "invalid authentication credentials":
+			default:
+				return false, "unexpected_response"
+			}
 		}
 		return true, ""
 	case http.StatusOK:

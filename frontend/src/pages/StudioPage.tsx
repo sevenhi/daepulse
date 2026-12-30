@@ -24,7 +24,7 @@ import { StatusBadge } from '../components/StatusBadge';
 
 import { NodeScoresTab } from '../components/studio/NodeScoresTab';
 import { AutoSafeReadinessCard } from '../components/studio/AutoSafeReadinessCard';
-import { loadAutoSafeData, policyRequestSequence } from '../components/studio/autosafeData';
+import { loadAutoSafeData, policyRequestSequence, refreshAfterCandidate } from '../components/studio/autosafeData';
 
 import type {
   AutoSafeReadiness,
@@ -149,7 +149,8 @@ export function StudioPage({
 
   const beginPolicyRequest = useRef(policyRequestSequence());
   const loadAutoSafe = useCallback(async (keepPolicyOnError = false) => {
-    const current = beginPolicyRequest.current();
+    const current = await beginPolicyRequest.current.read();
+    if (!current()) return;
     const result = await loadAutoSafeData(
       () => apiFetch<QualityPolicy>('/api/quality/policy'),
       () => apiFetch<AutoSafeReadiness>('/api/studio/auto-safe/readiness'),
@@ -180,10 +181,14 @@ export function StudioPage({
     }
   }, []);
 
+  const loadCandidateAndReadiness = useCallback((keepPolicy = false) =>
+    refreshAfterCandidate(loadCandidate, () => loadAutoSafe(keepPolicy)),
+    [loadCandidate, loadAutoSafe]);
+
   const loadAll = useCallback(async () => {
-    await Promise.all([loadCandidate(), loadQualityAndScores(), loadAutoSafe()]);
+    await Promise.all([loadCandidateAndReadiness(), loadQualityAndScores()]);
     setLoading(false);
-  }, [loadCandidate, loadQualityAndScores, loadAutoSafe]);
+  }, [loadCandidateAndReadiness, loadQualityAndScores]);
 
   useEffect(() => {
     loadAll();
@@ -200,12 +205,11 @@ export function StudioPage({
   useEffect(() => {
     const runningNow = Boolean(qStatus?.running);
     if (prevRunningRef.current && !runningNow) {
-      loadCandidate();
+      void loadCandidateAndReadiness();
       loadQualityAndScores();
-      loadAutoSafe();
     }
     prevRunningRef.current = runningNow;
-  }, [qStatus?.running, loadCandidate, loadQualityAndScores, loadAutoSafe]);
+  }, [qStatus?.running, loadCandidateAndReadiness, loadQualityAndScores]);
 
   const currentMode: 'manual' | 'auto_safe' =
     report?.publish_mode === 'auto_safe' ? 'auto_safe' : 'manual';
@@ -225,7 +229,7 @@ export function StudioPage({
       return;
     }
     setSwitchingMode(true);
-    const current = beginPolicyRequest.current();
+    const { current, finish } = beginPolicyRequest.current.write();
     try {
       const body: Record<string, unknown> = { publish_mode: mode };
       const storedTier = policy?.evidence_tier || qStatus?.evidence_tier || '';
@@ -235,6 +239,7 @@ export function StudioPage({
             '当前证据等级为 builtin_reachability：仅证明 5 项服务匿名可达，不代表登录、模型调用或流式响应，StreamDone 恒为 false。确认使用该较弱证据等级启用自动托管？',
           )
         ) {
+          finish();
           setSwitchingMode(false);
           return;
         }
@@ -246,6 +251,7 @@ export function StudioPage({
         method: 'PUT',
         body: JSON.stringify(body),
       });
+      finish();
       if (!current()) return;
       if (saved && typeof saved === 'object' && ('evidence_tier' in saved || 'publish_mode' in saved)) {
         setPolicy(saved);
@@ -253,8 +259,9 @@ export function StudioPage({
         setPolicyError(null);
       }
       notify('good', mode === 'auto_safe' ? '已切换为「自动托管」模式' : '已切换为「手动管理」模式');
-      await Promise.all([loadCandidate(), loadQualityAndScores(), loadAutoSafe(true)]);
+      await Promise.all([loadCandidateAndReadiness(true), loadQualityAndScores()]);
     } catch (err) {
+      finish();
       if (current() && (err as { status?: number })?.status === 409) await loadAutoSafe();
       notify('bad', err instanceof Error ? err.message : '切换模式失败');
     } finally {
@@ -272,12 +279,13 @@ export function StudioPage({
       throw new Error('policy not loaded');
     }
     setSavingPolicy(true);
-    const current = beginPolicyRequest.current();
+    const { current, finish } = beginPolicyRequest.current.write();
     try {
       const saved = await apiFetch<QualityPolicy>('/api/quality/policy', {
         method: 'PUT',
         body: JSON.stringify(payload),
       });
+      finish();
       if (!current()) return;
       const savedPolicy =
         saved && typeof saved === 'object' && ('evidence_tier' in saved || 'schedule_mode' in saved)
@@ -291,10 +299,11 @@ export function StudioPage({
         setPolicyError(null);
       }
       notify('good', '证据等级与调度策略已保存');
-      void Promise.all([loadCandidate(), loadQualityAndScores(), loadAutoSafe(true)])
+      void Promise.all([loadCandidateAndReadiness(true), loadQualityAndScores()])
         .catch(() => notify('bad', '策略已保存，刷新失败'));
       return savedPolicy ?? undefined;
     } catch (err) {
+      finish();
       if (current() && (err as { status?: number })?.status === 409) await loadAutoSafe();
       notify('bad', err instanceof Error ? err.message : '保存失败');
       throw err;
@@ -376,7 +385,7 @@ export function StudioPage({
     try {
       await apiFetch('/api/studio/auto/resume', { method: 'POST' });
       notify('good', '已恢复自动托管');
-      await loadCandidate();
+      await loadCandidateAndReadiness();
     } catch (err) {
       notify('bad', err instanceof Error ? err.message : '恢复失败');
     }
@@ -396,10 +405,10 @@ export function StudioPage({
     try {
       const res = await apiFetch<StudioPublishResult>('/api/studio/publish', { method: 'POST',body:JSON.stringify({revision:report?.revision}) });
       notify('good', res.message || '更新成功');
-      await loadCandidate();
+      await loadCandidateAndReadiness();
     } catch (err) {
       notify('bad', err instanceof Error ? err.message : '更新已拦截或自动回滚');
-      await loadCandidate();
+      await loadCandidateAndReadiness();
     } finally {
       setBusy(false);
     }
@@ -415,10 +424,10 @@ export function StudioPage({
     try {
       const res = await apiFetch<StudioPublishResult>('/api/studio/rollback', { method: 'POST' });
       notify('good', res.message || '回滚完成');
-      await loadCandidate();
+      await loadCandidateAndReadiness();
     } catch (err) {
       notify('bad', err instanceof Error ? err.message : '回滚已拦截');
-      await loadCandidate();
+      await loadCandidateAndReadiness();
     } finally {
       setBusy(false);
     }

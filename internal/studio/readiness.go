@@ -324,8 +324,10 @@ func (s *Service) collectReadinessEvidence(in *readinessInputs, scores map[strin
 		ev.candidateReason = "runtime_membership_unavailable"
 		return ev
 	}
+	var members []string
 	active, exits := map[string]bool{}, map[string]bool{}
 	for _, member := range in.members {
+		members = append(members, member.Name)
 		active[member.Name] = true
 		if sc, ok := mappedByAlias[member.Name]; ok {
 			exits[sc.ExitHash] = true
@@ -334,7 +336,11 @@ func (s *Service) collectReadinessEvidence(in *readinessInputs, scores map[strin
 			return ev
 		}
 	}
+	retained := quality.RetainedAIASNs(members, mappedByAlias, pol)
 	for name, sc := range ev.mapped {
+		if retained[sc.ASN] > 0 || sc.AIRepeat == "failed" || sc.AIRepeat == "unconfirmed" {
+			continue
+		}
 		if active[name] || exits[sc.ExitHash] || sc.ExitHash == "" || !sc.AIReady || sc.CountryCF == "" || sc.CountryCF != sc.CountryIPInfo || sc.ASN == "" || slices.Contains(pol.ExcludedAICountries, sc.CountryCF) || sc.GroupScores["ai_service"] <= 0 || (sc.Evidence["ai_service"].Ready && !sc.BusinessReady) {
 			continue
 		}
@@ -400,10 +406,12 @@ func (s *Service) AutoSafeReadiness() AutoSafeReadiness {
 	out.EvidenceCapabilityNote = readinessCapabilityNote(decision, qualityAvailable)
 	out.Timezone = safeReadinessTimezone(decision)
 
+	snapshotIssue := ""
 	subTotal, subEnabled, subNodes := 0, 0, 0
 	if s.subs != nil {
 		sum, generation := s.subs.SummaryWithGeneration()
 		if in != nil && in.source.Generation != generation {
+			snapshotIssue = "订阅来源已变更，等待重新构建候选快照"
 			in = nil
 		}
 		subTotal = sum.TotalSources
@@ -412,6 +420,16 @@ func (s *Service) AutoSafeReadiness() AutoSafeReadiness {
 	}
 
 	now := s.autoCheckTime()
+	if qualityAvailable && snapshotIssue == "" {
+		switch {
+		case in == nil:
+			snapshotIssue = "尚无候选构建快照，等待候选构建完成"
+		case in.at.After(now):
+			snapshotIssue = "候选构建快照时间异常，等待重新构建"
+		case now.Sub(in.at) > time.Minute:
+			snapshotIssue = "候选构建快照已过期（超过 1 分钟），等待重新构建"
+		}
+	}
 	out.GeneratedAt = now.Format(time.RFC3339)
 	at, err := time.Parse(time.RFC3339, strings.TrimSpace(generated))
 	reportExpired := hasReport && (err != nil || at.After(now) || now.Sub(at) > time.Minute)
@@ -478,6 +496,12 @@ func (s *Service) AutoSafeReadiness() AutoSafeReadiness {
 	// CandidateReport CertMode summary (especially an expired one) is never
 	// sufficient proof by itself. Missing/unverifiable proof is no_data/unknown.
 	switch {
+	case snapshotIssue != "":
+		detail := snapshotIssue
+		if hasReport && reportCertMode == "unknown" {
+			detail += "；缓存证书模式不可识别"
+		}
+		add(ReadinessItem{ID: "subscriptions_candidates_l3", Title: "订阅与候选/L3 摘要", Status: readinessUnknown, Detail: detail})
 	case !qualityAvailable && s.subs == nil && !hasReport:
 		add(ReadinessItem{ID: "subscriptions_candidates_l3", Title: "订阅与候选/L3 摘要", Status: readinessNoData, Detail: "暂无订阅与候选快照"})
 	case s.subs == nil && !hasReport:
@@ -549,6 +573,8 @@ func (s *Service) AutoSafeReadiness() AutoSafeReadiness {
 		add(ReadinessItem{ID: "best_candidate_windows", Title: "最佳候选业务窗口", Status: readinessNoData, Detail: "质量评测模块不可用", RequiredWindows: 3})
 	case unknownTier:
 		add(ReadinessItem{ID: "best_candidate_windows", Title: "最佳候选业务窗口", Status: readinessNoData, Detail: "证据等级未知：不计算候选业务窗口进度，且不会静默降级为 monitor_streaming", RequiredWindows: 3})
+	case snapshotIssue != "":
+		add(ReadinessItem{ID: "best_candidate_windows", Title: "最佳候选业务窗口", Status: readinessUnknown, Detail: snapshotIssue, RequiredWindows: 3})
 	case !hasBest:
 		detail := "无可用候选评分快照"
 		switch {
@@ -589,6 +615,8 @@ func (s *Service) AutoSafeReadiness() AutoSafeReadiness {
 
 	// 6. Evening peak status for the same best candidate as item 5.
 	switch {
+	case snapshotIssue != "":
+		add(ReadinessItem{ID: "evening_peak", Title: "晚高峰窗口状态", Status: readinessUnknown, Detail: snapshotIssue})
 	case !qualityAvailable || !hasBest:
 		detail := "无可用候选评分快照"
 		if qualityAvailable && unknownTier {
@@ -631,6 +659,8 @@ func (s *Service) AutoSafeReadiness() AutoSafeReadiness {
 		add(ReadinessItem{ID: "monitor_status", Title: "daepulse-monitor 状态", Status: readinessUnknown, Detail: "证据等级未知，无法判断对 daepulse-monitor 的依赖"})
 	case safeReadinessResolvedTier(decision) == quality.EvidenceTierBuiltinReachability:
 		add(ReadinessItem{ID: "monitor_status", Title: "daepulse-monitor 状态", Status: readinessNotApplicable, Detail: "builtin_reachability 仅使用内置 5 项匿名可达性探测；daepulse-monitor 为可选组件"})
+	case snapshotIssue != "":
+		add(ReadinessItem{ID: "monitor_status", Title: "daepulse-monitor 状态", Status: readinessUnknown, Detail: snapshotIssue})
 	case safeReadinessResolvedTier(decision) == quality.EvidenceTierMonitorStreaming:
 		current, history := readinessMonitorSamples(ev.mapped, prepared, now, historyBinding, currentRunID, runSucceeded)
 		switch {

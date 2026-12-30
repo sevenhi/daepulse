@@ -261,44 +261,11 @@ func ComputeRecommendations(scores []NodeScore, liveGroups map[string][]string, 
 	var out []GroupRecommendation
 	for _, group := range []string{"ai_service", "proxy", "streaming", "download"} {
 		cur := liveGroups[group]
-		usedASN := map[string]int{}
-		usedExit := map[string]bool{}
-		var worst NodeScore
-		failed := false
-		complete := true
-		for _, name := range cur {
-			s, ok := byName[name]
-			if s.ExitHash != "" {
-				usedExit[s.ExitHash] = true
-			}
-			if s.ASN != "" {
-				usedASN[s.ASN]++
-			}
-			if group == "ai_service" && slices.Contains(policy.PinnedAINodes, name) {
-				continue
-			}
-			if !ok {
-				complete = false
-				break
-			}
-			failures := s.ConsecFails
-			if s.Alive {
-				failures = s.Evidence[group].Failures
-			}
-			failing := failures >= max(2, policy.ReplaceAfterFails)
-			if !failing && (!s.Alive || !s.Evidence[group].Ready || s.GroupScores[group] <= 0) {
-				continue
-			}
-			if worst.Name == "" || failing && !failed || failing == failed && s.GroupScores[group] < worst.GroupScores[group] {
-				worst = s
-				worst.ConsecFails = failures
-				failed = failing
-			}
-		}
+		worst, failed, complete, usedASN, usedExit := replacementContext(group, cur, byName, policy)
 		if !complete || worst.Name == "" {
 			continue
 		}
-		usedASN[worst.ASN]--
+
 		var best NodeScore
 		for _, s := range scores {
 			if !s.Alive || !s.Evidence[group].Ready || usedExit[s.ExitHash] || s.GroupScores[group] <= 0 || slices.Contains(cur, s.Name) {
@@ -336,4 +303,52 @@ func ComputeRecommendations(scores []NodeScore, liveGroups map[string][]string, 
 		out = append(out, GroupRecommendation{Group: group, Current: cur, Proposed: proposed, Added: []string{best.Name}, Removed: []string{worst.Name}, Reason: reason})
 	}
 	return out
+}
+
+// RetainedAIASNs counts active ASNs after removing only the scorer's replacement target.
+func RetainedAIASNs(cur []string, byName map[string]NodeScore, policy Policy) map[string]int {
+	_, _, _, used, _ := replacementContext("ai_service", cur, byName, policy)
+	return used
+}
+
+func replacementContext(group string, cur []string, byName map[string]NodeScore, policy Policy) (worst NodeScore, failed, complete bool, usedASN map[string]int, usedExit map[string]bool) {
+	usedASN = map[string]int{}
+	usedExit = map[string]bool{}
+
+	failed = false
+	complete = true
+	for _, name := range cur {
+		s, ok := byName[name]
+		if s.ExitHash != "" {
+			usedExit[s.ExitHash] = true
+		}
+		if s.ASN != "" {
+			usedASN[s.ASN]++
+		}
+		if group == "ai_service" && slices.Contains(policy.PinnedAINodes, name) {
+			continue
+		}
+		if !ok {
+			complete = false
+			break
+		}
+		failures := s.ConsecFails
+		if s.Alive {
+			failures = s.Evidence[group].Failures
+		}
+		failing := failures >= max(2, policy.ReplaceAfterFails)
+		if !failing && (!s.Alive || !s.Evidence[group].Ready || s.GroupScores[group] <= 0) {
+			continue
+		}
+		if worst.Name == "" || failing && !failed || failing == failed && s.GroupScores[group] < worst.GroupScores[group] {
+			worst = s
+			worst.ConsecFails = failures
+			failed = failing
+		}
+	}
+
+	if complete && worst.Name != "" && worst.ASN != "" {
+		usedASN[worst.ASN]--
+	}
+	return
 }
