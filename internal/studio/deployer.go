@@ -37,15 +37,16 @@ type ReloaderFunc func(ctx context.Context, daeBin string) error
 type SecretSyncFunc func(secret string) error
 
 type commandDeployer struct {
-	mu            sync.Mutex
-	cfg           config.StudioConfig
-	dataDir       string
-	dae           *dae.Client
-	verifier      VerifierFunc
-	reloader      ReloaderFunc
-	secretSync    SecretSyncFunc
-	stageNextPath string
-	stageSHAPath  string
+	mu                   sync.Mutex
+	cfg                  config.StudioConfig
+	dataDir              string
+	dae                  *dae.Client
+	verifier             VerifierFunc
+	reloader             ReloaderFunc
+	secretSync           SecretSyncFunc
+	stageNextPath        string
+	stageSHAPath         string
+	afterFinalTargetRead func()
 }
 
 func NewDeployer(cfg config.StudioConfig, opts ...func(*commandDeployer)) Deployer {
@@ -436,8 +437,14 @@ func (d *commandDeployer) publishLocalManaged(ctx context.Context, payload Deplo
 			return res, fmt.Errorf("旧配置读取失败")
 		}
 	}
-	// Pure in-memory final gate (fresh clock, blackout/72h, pinned epoch and
-	// revisions; no slow callbacks) immediately before backup/rename.
+	// Test seam at the exact boundary between the final target read and the
+	// final commit gate. Production leaves this nil.
+	if d.afterFinalTargetRead != nil {
+		d.afterFinalTargetRead()
+	}
+	// Strictly non-blocking final gate (fresh clock, blackout/72h, pinned epoch,
+	// captured revisions/generation; no slow callbacks or blocking locks)
+	// immediately before backup/rename.
 	if deferFinalCommit(payload, &res) {
 		return res, nil
 	}

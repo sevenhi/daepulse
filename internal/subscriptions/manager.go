@@ -506,6 +506,17 @@ func (m *Manager) Generation() uint64 {
 	return m.generation
 }
 
+// TryGeneration returns the current source generation without waiting for a
+// concurrent mutation. ok is false while a subscription mutation holds the
+// manager lock, allowing final commit checks to defer immediately.
+func (m *Manager) TryGeneration() (uint64, bool) {
+	if !m.mu.TryLock() {
+		return 0, false
+	}
+	defer m.mu.Unlock()
+	return m.generation, true
+}
+
 // Snapshot returns enabled merged nodes plus raw enabled-source nodes and
 // memory-only Trojan completeness metadata. A source is incomplete when it has
 // not been parsed in this process, dropped a malformed trojan URI, came from

@@ -87,12 +87,27 @@ func (s *Store) HistoryBinding() string {
 	return s.historyToken
 }
 
+func (s *Store) currentRevisionLocked() StoreRevision {
+	return StoreRevision{Policy: s.policyRev, Scores: s.scoresRev, Runs: s.runsRev}
+}
+
 // Revision returns the current monotonic revision for policy, score/evidence
 // and run-index state.
 func (s *Store) Revision() StoreRevision {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return StoreRevision{Policy: s.policyRev, Scores: s.scoresRev, Runs: s.runsRev}
+	return s.currentRevisionLocked()
+}
+
+// TryRevision returns the current revision without waiting for any writer.
+// ok is false while a policy/evidence/run mutation holds the store lock, so
+// final commit checks can defer immediately instead of blocking.
+func (s *Store) TryRevision() (StoreRevision, bool) {
+	if !s.mu.TryRLock() {
+		return StoreRevision{}, false
+	}
+	defer s.mu.RUnlock()
+	return s.currentRevisionLocked(), true
 }
 
 // PolicyRuns returns a consistent copy of the policy, run index and revision
@@ -107,7 +122,7 @@ func (s *Store) PolicyRuns() (Policy, []QualityRun, StoreRevision) {
 	cp.PinnedAINodes = append([]string(nil), s.policy.PinnedAINodes...)
 	runs := make([]QualityRun, len(s.runIndex))
 	copy(runs, s.runIndex)
-	return cp, runs, StoreRevision{Policy: s.policyRev, Scores: s.scoresRev, Runs: s.runsRev}
+	return cp, runs, s.currentRevisionLocked()
 }
 
 // InvalidateBusinessHistory drops in-memory business evidence for one node

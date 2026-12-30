@@ -730,6 +730,13 @@ func (s *Service) sourceGeneration() uint64 {
 	return s.subs.Generation()
 }
 
+func (s *Service) trySourceGeneration() (uint64, bool) {
+	if s.subs == nil {
+		return 0, true
+	}
+	return s.subs.TryGeneration()
+}
+
 func (s *Service) recordPublishDeferred(reason string) {
 	if s.state == nil {
 		return
@@ -821,10 +828,11 @@ func (s *Service) autoPublishCommitGate(ctx context.Context, dep Deployer, expec
 		return "evidence_changed", 0, nil
 	}
 
-	// All slow queries and recomputation are complete. Re-verify using a fresh
-	// review clock and fresh synchronized revisions immediately before return.
+	// All slow queries and recomputation are complete. Capture every blocking
+	// snapshot now, before the deployer's final target existence/SHA-256 read.
+	// After this point FinalCommitCheck performs only non-blocking checks.
 	nowAfter := s.autoCheckTime()
-	stAfter := s.state.Get()
+	stAfter, stateVersion := s.state.Snapshot()
 	if stAfter.AutoPaused {
 		return "auto_paused", 0, nil
 	}
@@ -855,7 +863,8 @@ func (s *Service) autoPublishCommitGate(ctx context.Context, dep Deployer, expec
 		revAfter.Scores != expected.ExpectedScoresRev || revAfter.Runs != expected.ExpectedRunsRev {
 		return "evidence_changed", 0, nil
 	}
-	if s.sourceGeneration() != sourceGen || sourceGen != expected.ExpectedSourceGeneration {
+	srcAfter := s.sourceGeneration()
+	if srcAfter != sourceGen || srcAfter != expected.ExpectedSourceGeneration {
 		return "source_snapshot_changed", 0, nil
 	}
 
@@ -867,31 +876,44 @@ func (s *Service) autoPublishCommitGate(ctx context.Context, dep Deployer, expec
 	for _, sc := range scores {
 		byName[sc.Name] = sc
 	}
+	stateFinal := stAfter
+	revFinal := revAfter
+	srcFinal := srcAfter
 
-	// finalCheck captures fresh synchronized snapshots first, then reads the
-	// final review clock. Everything below evaluates the already-captured
-	// in-memory score snapshot with no slow callbacks or blocking external work.
+	// finalCheck is strictly non-blocking. It evaluates the synchronized
+	// snapshots captured above against a fresh review clock, and uses only
+	// non-blocking Try* contention checks (no state.Get, store.Revision,
+	// sourceGeneration, blocking mutex or I/O). A held writer lock immediately
+	// defers instead of waiting and risking a stale backup/overwrite.
 	finalCheck := func(safeEpoch uint64) string {
-		stFinal := s.state.Get()
-		revFinal := store.Revision()
-		srcFinal := s.sourceGeneration()
+		if ver, ok := s.state.TryVersion(); !ok || ver != stateVersion {
+			return "auto_state_changed"
+		}
+		revNow, ok := store.TryRevision()
+		if !ok {
+			return "evidence_changed"
+		}
+		srcNow, ok := s.trySourceGeneration()
+		if !ok {
+			return "source_snapshot_changed"
+		}
 		nowFinal := s.autoCheckTime()
-		if stFinal.AutoPaused {
+		if stateFinal.AutoPaused {
 			return "auto_paused"
 		}
-		if stFinal.AutoPauseEpoch != safeEpoch {
+		if stateFinal.AutoPauseEpoch != safeEpoch {
 			return "auto_state_changed"
 		}
 		if policyFinalReason != "" {
 			return policyFinalReason
 		}
-		if revFinal != revAfter {
-			if revFinal.Policy != revAfter.Policy {
+		if revNow != revFinal {
+			if revNow.Policy != revFinal.Policy {
 				return "policy_version_changed"
 			}
 			return "evidence_changed"
 		}
-		if srcFinal != sourceGen || srcFinal != expected.ExpectedSourceGeneration {
+		if srcNow != srcFinal || srcFinal != expected.ExpectedSourceGeneration {
 			return "source_snapshot_changed"
 		}
 		if quality.InBlackoutWindow(nowFinal.In(finalLoc), polAfter.BlackoutWindows) {
