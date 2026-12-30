@@ -1,0 +1,450 @@
+package quality
+
+import (
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/sevenhi/daepulse/internal/config"
+)
+
+func sliceAPolicy() Policy {
+	p := DefaultPolicy(config.QualityConfig{Enabled: true})
+	p.Timezone = "Asia/Shanghai"
+	p.EvidenceTier = EvidenceTierMonitorStreaming
+	return p
+}
+
+func sliceABinding() string { return strings.Repeat("a", 64) }
+
+func sliceAObs(at time.Time, checks map[string]checkResult, exit, binding, token string, observed, alive bool) NodeObservation {
+	obs := NodeObservation{
+		Name: "candidate", Alive: alive, LatencyMS: 180, P95MS: 400,
+		AIReady: true, StreamReady: true, ExitHash: exit,
+		CountryCF: "US", CountryIPInfo: "US", ASN: "AS1",
+		CheckedAt: at.Format(time.RFC3339), Binding: binding, HistoryBinding: token,
+		BusinessObserved: observed,
+	}
+	if alive && observed {
+		obs.Business = summarizeBusiness(checks, at)
+	}
+	return obs
+}
+
+func sliceAApply(prev *NodeScore, at time.Time, checks map[string]checkResult, exit, binding, token string, policy Policy) NodeScore {
+	obs := sliceAObs(at, checks, exit, binding, token, true, true)
+	n := ApplyObservation(prev, obs, policy)
+	n.RefreshEvidenceWithPolicy(at, policy)
+	return n
+}
+
+func sliceAWindowsFor(policy Policy, binding string, times []time.Time) []BusinessWindow {
+	tier, definition, tag := BusinessProvenance(policy, binding)
+	var out []BusinessWindow
+	for _, t := range times {
+		out = append(out, BusinessWindow{
+			At: t.Unix(), Status: "ok", Target: "OpenAI", FirstMS: 900,
+			Schema: BusinessWindowSchema, EvidenceTier: tier, ProbeRules: BusinessProbeRules,
+			WindowDefinition: definition, BindingTag: tag,
+		})
+	}
+	return out
+}
+
+func sliceAScoreAt(policy Policy, binding, token string, windows []BusinessWindow, now time.Time) NodeScore {
+	tier, _, _ := BusinessProvenance(policy, binding)
+	n := NodeScore{
+		Name: "candidate", Alive: true, CountryCF: "US", CountryIPInfo: "US", ASN: "AS1", ExitHash: "A",
+		AIReady: true, StreamReady: true, AIStreak: 3, AIRepeat: "passed",
+		Binding: binding, HistoryBinding: token, EvidenceTier: tier, CurrentBusinessObserved: true,
+		LastCheckedAt: now.Format(time.RFC3339),
+		Business:      BusinessHistory{"ai_service": windows},
+		GroupScores:   map[string]float64{},
+	}
+	n.RefreshEvidenceWithPolicy(now, policy)
+	return n
+}
+
+func TestSliceANoMonitorRetainsValidHistoryButBlocksCurrentEvidence(t *testing.T) {
+	pol := sliceAPolicy()
+	binding := sliceABinding()
+	token := "session-nomon"
+	at := time.Date(2026, 12, 26, 14, 0, 0, 0, time.UTC) // 22:00 Asia/Shanghai
+	checks := healthyChecks()
+	n := sliceAApply(nil, at, checks, "A", binding, token, pol)
+	n = sliceAApply(&n, at.Add(time.Hour), checks, "A", binding, token, pol)
+	n = sliceAApply(&n, at.Add(2*time.Hour), checks, "A", binding, token, pol)
+	if !n.BusinessReady || len(n.Business["ai_service"]) != 3 {
+		t.Fatalf("setup should be ready with 3 windows: ready=%v windows=%d evidence=%+v", n.BusinessReady, len(n.Business["ai_service"]), n.Evidence["ai_service"])
+	}
+
+	now := at.Add(2*time.Hour + 10*time.Minute)
+	obs := sliceAObs(now, nil, "A", binding, token, false, true)
+	missing := ApplyObservation(&n, obs, pol)
+	missing.RefreshEvidenceWithPolicy(now, pol)
+	if len(missing.Business["ai_service"]) != 3 {
+		t.Fatalf("monitor-absent round wiped still-valid <=72h history: %d", len(missing.Business["ai_service"]))
+	}
+	if missing.BusinessReady || len(missing.Evidence) == 0 {
+		t.Fatalf("monitor-absent round must not be ready: ready=%v evidence=%+v", missing.BusinessReady, missing.Evidence)
+	}
+	for group, a := range missing.Evidence {
+		if a.Ready {
+			t.Fatalf("group %s must be blocked when current-round monitor evidence is missing", group)
+		}
+	}
+}
+
+func TestSliceAExpiryBoundaryAndEviction(t *testing.T) {
+	pol := sliceAPolicy()
+	binding := sliceABinding()
+	token := "session-exp"
+	now := time.Date(2026, 12, 26, 14, 0, 0, 0, time.UTC) // 22:00 Asia/Shanghai
+
+	exact := sliceAScoreAt(pol, binding, token, sliceAWindowsFor(pol, binding, []time.Time{
+		now.Add(-72 * time.Hour), now.Add(-time.Hour), now,
+	}), now)
+	if !exact.Evidence["ai_service"].Ready {
+		t.Fatalf("window exactly 72h old must remain valid: %+v", exact.Evidence["ai_service"])
+	}
+	expired := sliceAScoreAt(pol, binding, token, sliceAWindowsFor(pol, binding, []time.Time{
+		now.Add(-72*time.Hour - time.Second), now.Add(-time.Hour), now,
+	}), now)
+	if expired.Evidence["ai_service"].Ready || expired.Evidence["ai_service"].Windows != 2 {
+		t.Fatalf("window older than 72h must be evicted: %+v", expired.Evidence["ai_service"])
+	}
+
+	checks := healthyChecks()
+	n := sliceAApply(nil, now.Add(-73*time.Hour), checks, "A", binding, token, pol)
+	n = sliceAApply(&n, now.Add(-2*time.Hour), checks, "A", binding, token, pol)
+	n = sliceAApply(&n, now.Add(-time.Hour), checks, "A", binding, token, pol)
+	if !n.BusinessReady || len(n.Business["ai_service"]) != 3 {
+		t.Fatalf("before eviction should have 3 valid windows: ready=%v n=%d", n.BusinessReady, len(n.Business["ai_service"]))
+	}
+	n = sliceAApply(&n, now, checks, "A", binding, token, pol)
+	if len(n.Business["ai_service"]) != 3 {
+		t.Fatalf("expected expired >72h window evicted, got %d windows", len(n.Business["ai_service"]))
+	}
+	if n.Business["ai_service"][0].At != now.Add(-2*time.Hour).Unix() {
+		t.Fatalf("oldest remaining window = %d, want %d", n.Business["ai_service"][0].At, now.Add(-2*time.Hour).Unix())
+	}
+	if !n.BusinessReady {
+		t.Fatalf("three contiguous fresh windows should be ready after eviction: %+v", n.Evidence["ai_service"])
+	}
+}
+
+func TestSliceAOldSuccessNeverOverwritesNewFailure(t *testing.T) {
+	pol := sliceAPolicy()
+	binding := sliceABinding()
+	token := "session-fail"
+	at := time.Date(2026, 12, 26, 14, 0, 0, 0, time.UTC)
+	healthy := healthyChecks()
+	n := sliceAApply(nil, at, healthy, "A", binding, token, pol)
+	n = sliceAApply(&n, at.Add(time.Hour), healthy, "A", binding, token, pol)
+	n = sliceAApply(&n, at.Add(2*time.Hour), healthy, "A", binding, token, pol)
+	if !n.BusinessReady {
+		t.Fatalf("setup not ready: %+v", n.Evidence["ai_service"])
+	}
+	bad := healthyChecks()
+	bad["ChatGPT"] = checkResult{Outcome: "timeout"}
+	failed := sliceAApply(&n, at.Add(3*time.Hour), bad, "A", binding, token, pol)
+	if failed.BusinessReady || failed.Evidence["ai_service"].Ready {
+		t.Fatalf("new failure must not be overridden by old success: %+v", failed.Evidence["ai_service"])
+	}
+	last := failed.Business["ai_service"][len(failed.Business["ai_service"])-1]
+	if last.Status != "timeout" {
+		t.Fatalf("expected trailing timeout failure, got %+v", last)
+	}
+
+	// Within the same 30m coalescing window, a later success must not erase the failure.
+	rapid := sliceAApply(nil, at, healthy, "A", binding, token, pol)
+	rapid = sliceAApply(&rapid, at.Add(10*time.Minute), bad, "A", binding, token, pol)
+	rapid = sliceAApply(&rapid, at.Add(11*time.Minute), healthy, "A", binding, token, pol)
+	if len(rapid.Business["ai_service"]) != 1 || rapid.Business["ai_service"][0].Status != "timeout" {
+		t.Fatalf("failure must win coalescing: %+v", rapid.Business["ai_service"])
+	}
+	if rapid.BusinessReady {
+		t.Fatal("rapid failure must not become ready")
+	}
+
+	// Explicit node failure clears prior business successes.
+	dead := sliceAObs(at.Add(4*time.Hour), nil, "A", binding, token, false, false)
+	deadNode := ApplyObservation(&n, dead, pol)
+	deadNode.RefreshEvidenceWithPolicy(at.Add(4*time.Hour), pol)
+	if len(deadNode.Business["ai_service"]) != 0 || deadNode.BusinessReady {
+		t.Fatalf("node failure must invalidate prior history: len=%d ready=%v", len(deadNode.Business["ai_service"]), deadNode.BusinessReady)
+	}
+}
+
+func TestSliceAIdentityCertTierChangesInvalidateHistory(t *testing.T) {
+	pol := sliceAPolicy()
+	binding := sliceABinding()
+	token := "session-id"
+	at := time.Date(2026, 12, 26, 14, 0, 0, 0, time.UTC)
+	healthy := healthyChecks()
+	n := sliceAApply(nil, at, healthy, "A", binding, token, pol)
+	n = sliceAApply(&n, at.Add(time.Hour), healthy, "A", binding, token, pol)
+	n = sliceAApply(&n, at.Add(2*time.Hour), healthy, "A", binding, token, pol)
+	if !n.BusinessReady {
+		t.Fatalf("setup not ready: %+v", n.Evidence["ai_service"])
+	}
+
+	otherBinding := strings.Repeat("b", 64)
+	identity := sliceAApply(&n, at.Add(3*time.Hour), healthy, "A", otherBinding, token, pol)
+	if len(identity.Business["ai_service"]) != 1 || identity.BusinessReady {
+		t.Fatalf("identity change must invalidate history: %+v", identity.Business["ai_service"])
+	}
+
+	badTierPol := pol
+	badTierPol.EvidenceTier = EvidenceTierBuiltinReachability
+	tierChanged := sliceAApply(&n, at.Add(3*time.Hour), healthy, "A", binding, token, badTierPol)
+	if len(tierChanged.Business["ai_service"]) != 0 || tierChanged.BusinessReady {
+		t.Fatalf("tier change must exclude prior history: %+v", tierChanged.Business)
+	}
+	oldRes := n
+	oldRes.RefreshEvidenceWithPolicy(at.Add(3*time.Hour), badTierPol)
+	if oldRes.Evidence["ai_service"].Ready {
+		t.Fatal("old monitor windows must not be ready under builtin_reachability tier")
+	}
+
+	certPrev := n
+	certPrev.CertMode = "strict"
+	certObs := sliceAObs(at.Add(3*time.Hour), healthy, "A", binding, token, true, true)
+	certObs.CertMode = "insecure"
+	certChanged := ApplyObservation(&certPrev, certObs, pol)
+	certChanged.RefreshEvidenceWithPolicy(at.Add(3*time.Hour), pol)
+	if certChanged.CertMode != "insecure" || len(certChanged.Business["ai_service"]) != 1 || certChanged.BusinessReady {
+		t.Fatalf("cert mode change must invalidate history: mode=%q windows=%d ready=%v", certChanged.CertMode, len(certChanged.Business["ai_service"]), certChanged.BusinessReady)
+	}
+	raw, err := json.Marshal(certChanged)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "insecure") || strings.Contains(string(raw), "cert_mode") {
+		t.Fatalf("certificate fields must not serialize into public JSON: %s", raw)
+	}
+}
+
+func TestSliceARestartLosesInMemoryBindingAndCertFieldsNotPersisted(t *testing.T) {
+	dir := t.TempDir()
+	st, err := OpenStore(dir, config.QualityConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pol := st.Policy()
+	binding := strings.Repeat("c", 64)
+	now := time.Date(2026, 12, 26, 14, 0, 0, 0, time.UTC)
+	score := sliceAScoreAt(pol, binding, "old-session", sliceAWindowsFor(pol, binding, []time.Time{
+		now.Add(-2 * time.Hour), now.Add(-time.Hour), now,
+	}), now)
+	score.CertMode = "insecure"
+	score.InsecureTLS = true
+	score.RunID = "run-1"
+	if err := st.SaveScores(map[string]NodeScore{"candidate": score}); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(filepath.Join(st.Dir(), "scores.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "insecure") || strings.Contains(string(raw), "cert_mode") {
+		t.Fatalf("sensitive certificate fields persisted: %s", raw)
+	}
+
+	restarted, err := OpenStore(dir, config.QualityConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if restarted.HistoryBinding() == st.HistoryBinding() {
+		t.Fatal("restart must generate a new process-local history binding")
+	}
+	loaded := restarted.ScoresMap()["candidate"]
+	if loaded.HistoryBinding != "" || len(loaded.Business["ai_service"]) != 3 {
+		t.Fatalf("restart should lose in-memory binding while keeping history for audit: token=%q windows=%d", loaded.HistoryBinding, len(loaded.Business["ai_service"]))
+	}
+	loaded.RefreshEvidenceWithPolicy(now, restarted.Policy())
+	if loaded.BusinessReady || loaded.Evidence["ai_service"].Ready {
+		t.Fatalf("restarted history without in-memory binding must not be ready: %+v", loaded.Evidence["ai_service"])
+	}
+}
+
+func TestSliceAPeakAndBlackoutBoundaries(t *testing.T) {
+	pol := sliceAPolicy()
+	res := ResolvePolicyLocation(pol)
+	if !res.Valid || res.Location == nil {
+		t.Fatalf("expected valid timezone: %+v", res)
+	}
+	loc := res.Location
+	peakIn := time.Date(2026, 12, 26, 19, 30, 0, 0, loc)
+	peakOut := time.Date(2026, 12, 26, 23, 30, 0, 0, loc)
+	if !isPeakTime(peakIn, loc) || isPeakTime(peakOut, loc) || !isPeakTime(peakOut.Add(-time.Minute), loc) || isPeakTime(peakIn.Add(-time.Minute), loc) {
+		t.Fatal("peak window boundary must be 19:30 inclusive, 23:30 exclusive")
+	}
+	if !InBlackoutWindow(peakIn, pol.BlackoutWindows) || InBlackoutWindow(peakOut, pol.BlackoutWindows) {
+		t.Fatal("blackout boundary must be 19:30 inclusive, 23:30 exclusive")
+	}
+	if InBlackoutWindow(peakIn.Add(-time.Minute), pol.BlackoutWindows) || !InBlackoutWindow(peakOut.Add(-time.Minute), pol.BlackoutWindows) {
+		t.Fatal("adjacent blackout boundary minutes wrong")
+	}
+	// 11:30 UTC is 19:30 in Asia/Shanghai: resolver converts before checking.
+	if !InBlackoutWindow(time.Date(2026, 12, 26, 11, 30, 0, 0, time.UTC).In(loc), pol.BlackoutWindows) {
+		t.Fatal("UTC time corresponding to 19:30 Asia/Shanghai must be in blackout")
+	}
+
+	binding := sliceABinding()
+	ready := sliceAScoreAt(pol, binding, "tok", sliceAWindowsFor(pol, binding, []time.Time{
+		peakIn.Add(-2 * time.Hour), peakIn.Add(-time.Hour), peakIn,
+	}), peakIn)
+	if !ready.Evidence["ai_service"].Ready || !ready.Evidence["ai_service"].Peak {
+		t.Fatalf("19:30 peak sample must be accepted: %+v", ready.Evidence["ai_service"])
+	}
+	exclusive := sliceAScoreAt(pol, binding, "tok", sliceAWindowsFor(pol, binding, []time.Time{
+		peakOut.Add(-23*time.Hour - 30*time.Minute), peakOut.Add(-22*time.Hour - 30*time.Minute), peakOut,
+	}), peakOut)
+	if exclusive.Evidence["ai_service"].Peak || exclusive.Evidence["ai_service"].Ready {
+		t.Fatalf("23:30 sample must be outside peak and not ready: %+v", exclusive.Evidence["ai_service"])
+	}
+}
+
+func TestSliceAScheduleReachabilityAndDefaultPhase(t *testing.T) {
+	now := time.Date(2026, 12, 23, 16, 0, 0, 0, time.UTC) // 00:00 Asia/Shanghai Dec 24
+	def := DefaultPolicy(config.QualityConfig{Enabled: true})
+	if def.Timezone != "Asia/Shanghai" || def.EvidenceTier != EvidenceTierMonitorStreaming || def.ScheduleMode != "interval" || def.ScheduleIntervalH != 6 || def.ScheduleAnchorHHMM != "02:30" {
+		t.Fatalf("unexpected new default policy: %+v", def)
+	}
+	if w := PolicyWarnings(def, now); len(w) != 0 {
+		t.Fatalf("default peak-covering schedule should be reachable without warnings: %v", w)
+	}
+	res := ResolvePolicyLocation(def)
+	first, ok := NextScheduledRun(def, now)
+	if !ok || first.In(res.Location).Format("15:04") != "02:30" {
+		t.Fatalf("expected next anchored run at 02:30, got %v ok=%v", first, ok)
+	}
+	second, _ := NextScheduledRun(def, first)
+	third, _ := NextScheduledRun(def, second)
+	fourth, _ := NextScheduledRun(def, third)
+	got := []string{first.In(res.Location).Format("15:04"), second.In(res.Location).Format("15:04"), third.In(res.Location).Format("15:04"), fourth.In(res.Location).Format("15:04")}
+	if strings.Join(got, ",") != "02:30,08:30,14:30,20:30" {
+		t.Fatalf("anchored phase mismatch: %v", got)
+	}
+
+	bad := def
+	bad.ScheduleAnchorHHMM = "00:00"
+	badWarn := PolicyWarnings(bad, now)
+	if len(badWarn) == 0 || !strings.Contains(strings.Join(badWarn, " "), "peak") {
+		t.Fatalf("00/06/12/18 phase must warn about missing peak: %v", badWarn)
+	}
+	weekly := def
+	weekly.ScheduleMode = "weekly"
+	weekly.ScheduleWeekdays = []int{6}
+	weekly.ScheduleTimeHHMM = "03:00"
+	weekly.ScheduleAnchorHHMM = ""
+	weekWarn := PolicyWarnings(weekly, now)
+	if len(weekWarn) == 0 || !strings.Contains(strings.Join(weekWarn, " "), "72h") {
+		t.Fatalf("weekly schedule must warn about 72h reachability: %v", weekWarn)
+	}
+	slow := def
+	slow.ScheduleIntervalH = 48
+	if w := PolicyWarnings(slow, now); len(w) == 0 {
+		t.Fatal("48h interval must warn about 72h reachability")
+	}
+	ok24 := def
+	ok24.ScheduleIntervalH = 24
+	ok24.ScheduleAnchorHHMM = "20:30"
+	if w := PolicyWarnings(ok24, now); len(w) != 0 {
+		t.Fatalf("24h peak-anchored schedule should reach 3 windows within 72h: %v", w)
+	}
+	relative := def
+	relative.ScheduleAnchorHHMM = ""
+	next, ok := NextScheduledRun(relative, now)
+	if !ok || !next.Equal(now.Add(6*time.Hour)) {
+		t.Fatalf("legacy relative interval phase must be preserved: %v ok=%v", next, ok)
+	}
+	disabled := def
+	disabled.Enabled = false
+	if _, ok := NextScheduledRun(disabled, now); ok {
+		t.Fatal("disabled policy must not schedule runs")
+	}
+}
+
+func TestSliceATimezoneInvalidMissingTZDataAndLegacyFailClosed(t *testing.T) {
+	pol := sliceAPolicy()
+	pol.Timezone = "Invalid/Zone"
+	res := ResolvePolicyLocation(pol)
+	if res.Valid || !res.AutoPublishBlocked || res.Warning == "" || res.Location != nil || res.PeakLocation != nil {
+		t.Fatalf("invalid timezone must fail closed without local fallback: %+v", res)
+	}
+	if w := PolicyWarnings(pol, time.Now()); len(w) == 0 || !strings.Contains(strings.Join(w, " "), "Invalid/Zone") {
+		t.Fatalf("invalid timezone warning not visible: %v", w)
+	}
+	if _, ok := NextScheduledRun(pol, time.Now()); ok {
+		t.Fatal("invalid timezone must not schedule collection")
+	}
+	now := time.Date(2026, 12, 26, 14, 0, 0, 0, time.UTC)
+	badScore := sliceAScoreAt(pol, sliceABinding(), "tok", nil, now)
+	if badScore.Evidence["ai_service"].Ready {
+		t.Fatal("invalid timezone must block readiness")
+	}
+
+	oldLoader := loadPolicyLocation
+	loadPolicyLocation = func(string) (*time.Location, error) { return nil, errors.New("tzdata unavailable") }
+	defer func() { loadPolicyLocation = oldLoader }()
+	slimPol := sliceAPolicy()
+	res = ResolvePolicyLocation(slimPol)
+	if res.Valid || !res.AutoPublishBlocked || !strings.Contains(res.Warning, "tzdata") {
+		t.Fatalf("missing tzdata must fail closed with warning: %+v", res)
+	}
+	if w := PolicyWarnings(slimPol, now); len(w) == 0 || !strings.Contains(strings.Join(w, " "), "tzdata") {
+		t.Fatalf("missing tzdata warning not visible: %v", w)
+	}
+	if _, ok := NextScheduledRun(slimPol, now); ok {
+		t.Fatal("missing tzdata must block scheduling")
+	}
+	loadPolicyLocation = oldLoader
+
+	legacy := Policy{Enabled: true, ScheduleMode: "weekly", ScheduleWeekdays: []int{6}, ScheduleTimeHHMM: "03:00", BlackoutWindows: []string{"19:30-23:30"}}
+	lres := ResolvePolicyLocation(legacy)
+	if !lres.Legacy || lres.Valid || !lres.AutoPublishBlocked || lres.Location == nil || lres.PeakLocation == nil || lres.Warning == "" {
+		t.Fatalf("legacy missing timezone must preserve old semantics but block auto-publish: %+v", lres)
+	}
+	if tier, warn := ResolveEvidenceTier(legacy); tier != EvidenceTierMonitorStreaming || warn == "" {
+		t.Fatalf("legacy missing evidence_tier must fail closed to strict monitor_streaming: tier=%q warn=%q", tier, warn)
+	}
+	if gotTier, w := ResolveEvidenceTier(Policy{EvidenceTier: "weird"}); gotTier != EvidenceTierMonitorStreaming || w == "" {
+		t.Fatalf("unknown evidence_tier must fail closed to monitor_streaming: tier=%q warn=%q", gotTier, w)
+	}
+	if gotTier, w := ResolveEvidenceTier(Policy{EvidenceTier: EvidenceTierBuiltinReachability}); gotTier != EvidenceTierBuiltinReachability || w == "" {
+		t.Fatal("builtin_reachability should be recognized with a visible warning")
+	}
+	if w := PolicyWarnings(legacy, now); len(w) < 2 || !strings.Contains(strings.Join(w, " "), "timezone") || !strings.Contains(strings.Join(w, " "), "evidence_tier") {
+		t.Fatalf("legacy policy warnings not visible: %v", w)
+	}
+	legacyNow := time.Date(2026, 12, 24, 10, 0, 0, 0, time.Local)
+	next, ok := NextScheduledRun(legacy, legacyNow)
+	if !ok || next.Weekday() != time.Saturday || next.Hour() != 3 || next.Minute() != 0 {
+		t.Fatalf("legacy weekly schedule must keep local semantics: %v ok=%v", next, ok)
+	}
+
+	// Legacy windows without provenance are invalid, and must not mix with new-format windows.
+	legacyWindows := []BusinessWindow{
+		{At: now.Add(-2 * time.Hour).Unix(), Status: "ok", Target: "OpenAI", FirstMS: 900},
+		{At: now.Add(-time.Hour).Unix(), Status: "ok", Target: "OpenAI", FirstMS: 900},
+		{At: now.Unix(), Status: "ok", Target: "OpenAI", FirstMS: 900},
+	}
+	explicit := sliceAPolicy()
+	binding := sliceABinding()
+	old := sliceAScoreAt(explicit, binding, "tok", legacyWindows, now)
+	if old.Evidence["ai_service"].Ready {
+		t.Fatalf("legacy windows must be excluded from readiness: %+v", old.Evidence["ai_service"])
+	}
+	obs := sliceAObs(now.Add(time.Hour), healthyChecks(), "A", binding, "tok", true, true)
+	migrated := ApplyObservation(&old, obs, explicit)
+	migrated.RefreshEvidenceWithPolicy(now.Add(time.Hour), explicit)
+	if len(migrated.Business["ai_service"]) != 1 || migrated.BusinessReady {
+		t.Fatalf("legacy windows must not be mixed with new windows: %+v", migrated.Business["ai_service"])
+	}
+}

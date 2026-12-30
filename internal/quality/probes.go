@@ -27,23 +27,27 @@ type ProbeDetail struct {
 }
 
 type NodeObservation struct {
-	Details       map[string]ProbeDetail
-	Business      BusinessHistory
-	Checks        map[string]bool
-	Name          string
-	Provider      string
-	Proto         string
-	Alive         bool
-	LatencyMS     int
-	P95MS         int
-	CountryCF     string
-	CountryIPInfo string
-	ASN           string
-	ExitHash      string
-	AIReady       bool
-	StreamReady   bool
-	ErrorKind     string
-	CheckedAt     string
+	Details          map[string]ProbeDetail
+	Business         BusinessHistory
+	BusinessObserved bool
+	Binding          string
+	HistoryBinding   string
+	CertMode         string
+	Checks           map[string]bool
+	Name             string
+	Provider         string
+	Proto            string
+	Alive            bool
+	LatencyMS        int
+	P95MS            int
+	CountryCF        string
+	CountryIPInfo    string
+	ASN              string
+	ExitHash         string
+	AIReady          bool
+	StreamReady      bool
+	ErrorKind        string
+	CheckedAt        string
 }
 
 // Keep all ports bound until every proxy listener and relay in the batch
@@ -248,6 +252,10 @@ func probeSingleNode(ctx context.Context, node FeedNode, port int, store *Store,
 		Proto:     node.Proto,
 		CheckedAt: checkedAt,
 	}
+	if store != nil {
+		obs.Binding = store.Binding(node)
+		obs.HistoryBinding = store.HistoryBinding()
+	}
 
 	// Stage 1: fast alive & latency check
 	c1 := makeProxyClient(port, 6*time.Second)
@@ -330,7 +338,10 @@ func probeSingleNode(ctx context.Context, node FeedNode, port int, store *Store,
 
 	obs.LatencyMS, obs.P95MS = calcStats(samples)
 	if store != nil && obs.CountryCF != "" && obs.CountryCF == obs.CountryIPInfo && obs.ASN != "" {
-		obs.Business = store.observeBusiness(ctx, node, port, obs.ExitHash)
+		if h, ok := store.observeBusinessSample(ctx, node, port, obs.ExitHash); ok {
+			obs.Business = h
+			obs.BusinessObserved = true
+		}
 	}
 	return obs
 }

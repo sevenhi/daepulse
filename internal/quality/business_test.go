@@ -25,7 +25,7 @@ func healthyChecks() map[string]checkResult {
 }
 
 func businessSample(previous *NodeScore, at time.Time, checks map[string]checkResult, exit string) NodeScore {
-	obs := NodeObservation{Name: "candidate", Alive: true, LatencyMS: 180, P95MS: 400, AIReady: true, StreamReady: true, ExitHash: exit, CountryCF: "US", CountryIPInfo: "US", ASN: "AS1", CheckedAt: at.Format(time.RFC3339), Business: summarizeBusiness(checks, at)}
+	obs := NodeObservation{Name: "candidate", Alive: true, LatencyMS: 180, P95MS: 400, AIReady: true, StreamReady: true, ExitHash: exit, CountryCF: "US", CountryIPInfo: "US", ASN: "AS1", CheckedAt: at.Format(time.RFC3339), Business: summarizeBusiness(checks, at), BusinessObserved: true, Binding: strings.Repeat("a", 64), HistoryBinding: "test-session"}
 	n := ApplyObservation(previous, obs, Policy{})
 	n.RefreshEvidence(at)
 	return n

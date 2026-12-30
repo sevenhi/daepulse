@@ -135,6 +135,9 @@ type updateQualityPolicyReq struct {
 	ScheduleWeekdays    *[]int    `json:"schedule_weekdays"`
 	ScheduleTimeHHMM    *string   `json:"schedule_time_hhmm"`
 	ScheduleIntervalH   *int      `json:"schedule_interval_h"`
+	ScheduleAnchorHHMM  *string   `json:"schedule_anchor_hhmm"`
+	Timezone            *string   `json:"timezone"`
+	EvidenceTier        *string   `json:"evidence_tier"`
 	BlackoutWindows     *[]string `json:"blackout_windows"`
 	PublishMode         *string   `json:"publish_mode"`
 	ExcludedAICountries *[]string `json:"excluded_ai_countries"`
@@ -188,6 +191,15 @@ func (s *Server) handleQualityPutPolicy(w http.ResponseWriter, r *http.Request) 
 	}
 	if req.ScheduleIntervalH != nil {
 		pol.ScheduleIntervalH = *req.ScheduleIntervalH
+	}
+	if req.ScheduleAnchorHHMM != nil {
+		pol.ScheduleAnchorHHMM = strings.TrimSpace(*req.ScheduleAnchorHHMM)
+	}
+	if req.Timezone != nil {
+		pol.Timezone = strings.TrimSpace(*req.Timezone)
+	}
+	if req.EvidenceTier != nil {
+		pol.EvidenceTier = strings.TrimSpace(*req.EvidenceTier)
 	}
 	if req.BlackoutWindows != nil {
 		pol.BlackoutWindows = *req.BlackoutWindows

@@ -19,17 +19,18 @@ import (
 
 // Store handles 0600 atomic JSON persistence under <dataDir>/quality/.
 type Store struct {
-	mu          sync.RWMutex
-	dir         string
-	runsDir     string
-	policyPath  string
-	scoresPath  string
-	indexPath   string
-	exitKeyPath string
-	exitKey     []byte
-	policy      Policy
-	scores      map[string]NodeScore
-	runIndex    []QualityRun
+	mu           sync.RWMutex
+	dir          string
+	runsDir      string
+	policyPath   string
+	scoresPath   string
+	indexPath    string
+	exitKeyPath  string
+	exitKey      []byte
+	historyToken string
+	policy       Policy
+	scores       map[string]NodeScore
+	runIndex     []QualityRun
 }
 
 func OpenStore(dataDir string, defaults config.QualityConfig) (*Store, error) {
@@ -38,16 +39,21 @@ func OpenStore(dataDir string, defaults config.QualityConfig) (*Store, error) {
 	if err := os.MkdirAll(runsDir, 0o700); err != nil {
 		return nil, fmt.Errorf("create quality dirs: %w", err)
 	}
+	var hb [16]byte
+	if _, err := rand.Read(hb[:]); err != nil {
+		return nil, fmt.Errorf("create history binding: %w", err)
+	}
 	s := &Store{
-		dir:         qDir,
-		runsDir:     runsDir,
-		policyPath:  filepath.Join(qDir, "policy.json"),
-		scoresPath:  filepath.Join(qDir, "scores.json"),
-		indexPath:   filepath.Join(runsDir, "index.json"),
-		exitKeyPath: filepath.Join(qDir, "exit.key"),
-		policy:      DefaultPolicy(defaults),
-		scores:      map[string]NodeScore{},
-		runIndex:    []QualityRun{},
+		dir:          qDir,
+		runsDir:      runsDir,
+		policyPath:   filepath.Join(qDir, "policy.json"),
+		scoresPath:   filepath.Join(qDir, "scores.json"),
+		indexPath:    filepath.Join(runsDir, "index.json"),
+		exitKeyPath:  filepath.Join(qDir, "exit.key"),
+		historyToken: hex.EncodeToString(hb[:]),
+		policy:       DefaultPolicy(defaults),
+		scores:       map[string]NodeScore{},
+		runIndex:     []QualityRun{},
 	}
 	if err := s.loadExitKey(); err != nil {
 		return nil, err
@@ -59,6 +65,34 @@ func OpenStore(dataDir string, defaults config.QualityConfig) (*Store, error) {
 }
 
 func (s *Store) Dir() string { return s.dir }
+
+// HistoryBinding returns the process-local, non-persisted binding token. After
+// a restart a new token is generated, so persisted business history cannot be
+// treated as current/ready until fresh samples are collected in memory.
+func (s *Store) HistoryBinding() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.historyToken
+}
+
+// InvalidateBusinessHistory drops in-memory business evidence for one node
+// identity (for example after an in-memory certificate mode change).
+func (s *Store) InvalidateBusinessHistory(binding string) {
+	if binding == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for name, n := range s.scores {
+		if n.Binding == binding {
+			n.Business = nil
+			n.Evidence = nil
+			n.BusinessReady = false
+			n.CurrentBusinessObserved = false
+			s.scores[name] = n
+		}
+	}
+}
 
 func (s *Store) loadExitKey() error {
 	raw, err := os.ReadFile(s.exitKeyPath)
@@ -189,6 +223,9 @@ func (s *Store) loadScores() {
 		for _, n := range list {
 			n.Binding = n.Key
 			n.Business = n.Windows
+			n.HistoryBinding = ""
+			n.CurrentBusinessObserved = false
+			n.businessContext = nil
 			m[n.Name] = n.NodeScore
 		}
 		s.scores = m

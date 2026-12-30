@@ -19,18 +19,23 @@ import (
 const defaultCooldownHours = 6
 
 type Service struct {
-	household Household
-	autoMu    sync.Mutex
-	mu        sync.RWMutex
-	cfg       config.StudioConfig
-	subs      *subscriptions.Manager
-	quality   *quality.Manager
-	dae       *dae.Client
-	deployer  Deployer
-	state     *StateStore
-	rules     *RulesStore
-	geo       *GeoDataManager
-	last      *CandidateReport
+	household  Household
+	autoMu     sync.Mutex
+	commitMu   sync.Mutex
+	histCertMu sync.Mutex
+	histCert   map[string]string
+	now        func() time.Time
+	autoNow    func() time.Time
+	mu         sync.RWMutex
+	cfg        config.StudioConfig
+	subs       *subscriptions.Manager
+	quality    *quality.Manager
+	dae        *dae.Client
+	deployer   Deployer
+	state      *StateStore
+	rules      *RulesStore
+	geo        *GeoDataManager
+	last       *CandidateReport
 	// Memory-only Trojan invalidation diagnostics (never persisted).
 	lastTrojanStale     []TrojanStaleBinding
 	trojanInvalidations int
@@ -248,14 +253,16 @@ func (s *Service) build(ctx context.Context) (CandidateReport, DeployPayload) {
 			livePatchedBase = liveText
 			fullConfig = liveText
 			if s.quality != nil {
+				now := s.currentTime()
 				certState := s.trojanCertState(liveText)
-				scores := verifiedScores(s.quality.Store(), liveText, nodes, time.Now())
+				scores := verifiedScores(s.quality.Store(), liveText, nodes, now)
 				enrichScoresCert(scores, certState)
+				s.bindHistoryCert(scores, certState)
 				review = &AIReview{}
 				fullConfig, groupDiffs, recs = s.managedCandidate(liveText, scores, review)
 				// Older results may only populate the historical retest list.
 				if len(scores) == 0 {
-					history := mappedScores(s.quality.Store(), liveText, nodes, time.Now(), 8*24*time.Hour, true)
+					history := mappedScores(s.quality.Store(), liveText, nodes, now, 8*24*time.Hour, true)
 					if len(history) > 0 {
 						past := reviewAI(history, s.quality.LiveGroupMembers()["ai_service"], s.quality.Store().Policy(), s.household)
 						past.Historical = true
@@ -433,17 +440,39 @@ func (s *Service) publish(ctx context.Context, trigger, revision string, reviewe
 	s.mu.RLock()
 	dep := s.deployer
 	s.mu.RUnlock()
+	s.commitMu.Lock()
+	if trigger == "auto_safe" && s.quality != nil {
+		if reason := s.autoPublishGate(s.quality.Store().Policy()); reason != "" {
+			s.commitMu.Unlock()
+			s.recordPublishDeferred(reason)
+			log.Printf("studio auto_safe: publish deferred right before commit (%s)", reason)
+			return PublishResult{
+				Mode:           s.cfg.DeployMode,
+				ConfigMode:     rep.ConfigMode,
+				Trigger:        trigger,
+				Message:        reason,
+				DeferredReason: reason,
+				At:             s.currentTime().Format(time.RFC3339),
+			}, nil
+		}
+	}
 	payload.Trigger = trigger
 	res, err := dep.Publish(ctx, payload)
+	s.commitMu.Unlock()
 
+	if res.DeferredReason != "" {
+		s.recordPublishDeferred(res.DeferredReason)
+		return res, nil
+	}
 	_ = s.state.Update(func(st *StudioState) {
 		cp := res
 		st.LastDeploy = &cp
 		if trigger == "auto_safe" {
 			if err == nil && res.OK {
-				st.LastAutoPublishAt = time.Now().Format(time.RFC3339)
+				st.LastAutoPublishAt = s.currentTime().Format(time.RFC3339)
 				st.AutoPaused = false
 				st.AutoPauseReason = ""
+				st.PublishDeferredReason = ""
 			} else {
 				st.AutoPaused = true
 				st.AutoPauseReason = res.Message
@@ -558,7 +587,7 @@ func (s *Service) MaybeAutoPublish(ctx context.Context, run quality.QualityRun) 
 	if s.quality == nil {
 		return false, "quality manager unavailable"
 	}
-	pol := s.quality.PublicPolicy()
+	pol := s.quality.Store().Policy()
 	if !pol.Enabled || pol.PublishMode != "auto_safe" {
 		return false, "publish_mode!=" + "auto_safe"
 	}
@@ -566,12 +595,16 @@ func (s *Service) MaybeAutoPublish(ctx context.Context, run quality.QualityRun) 
 	if st.AutoPaused {
 		return false, "auto_paused: " + st.AutoPauseReason
 	}
-	if quality.InBlackoutWindow(time.Now(), pol.BlackoutWindows) {
-		return false, "in blackout window"
+	if reason := s.autoPublishGate(pol); reason != "" {
+		s.recordPublishDeferred(reason)
+		if reason == autoPublishDeferredBlackout {
+			log.Printf("studio auto_safe: publish deferred at entry (%s)", reason)
+		}
+		return false, reason
 	}
 	if st.LastAutoPublishAt != "" {
 		if t, err := time.Parse(time.RFC3339, st.LastAutoPublishAt); err == nil {
-			if time.Since(t) < defaultCooldownHours*time.Hour {
+			if s.currentTime().Sub(t) < defaultCooldownHours*time.Hour {
 				return false, "cooldown active"
 			}
 		}
@@ -602,11 +635,65 @@ func (s *Service) MaybeAutoPublish(ctx context.Context, run quality.QualityRun) 
 	}
 	log.Printf("studio auto_safe: triggering guarded publish (%s)", rep.ConfigMode)
 	res, err := s.publish(ctx, "auto_safe", rep.Revision, true)
+	if res.DeferredReason != "" {
+		return false, res.DeferredReason
+	}
 	if err != nil {
 		log.Printf("studio auto_safe publish failed (rolled_back=%v): %v", res.RolledBack, err)
 		return false, err.Error()
 	}
 	return true, res.Message
+}
+
+const autoPublishDeferredBlackout = "in_blackout_window"
+
+func (s *Service) currentTime() time.Time {
+	if s.now != nil {
+		return s.now()
+	}
+	return time.Now()
+}
+
+func (s *Service) autoCheckTime() time.Time {
+	if s.autoNow != nil {
+		return s.autoNow()
+	}
+	return s.currentTime()
+}
+
+func (s *Service) recordPublishDeferred(reason string) {
+	if s.state == nil {
+		return
+	}
+	_ = s.state.Update(func(st *StudioState) {
+		st.PublishDeferredReason = reason
+	})
+}
+
+// autoPublishGate enforces timezone validity, fail-closed evidence tier and the
+// blackout window at both MaybeAutoPublish entry and the pre-commit check.
+func (s *Service) autoPublishGate(policy quality.Policy) string {
+	res := quality.ResolvePolicyLocation(policy)
+	if !res.Valid {
+		if res.Warning != "" {
+			log.Printf("studio auto_safe: %s", res.Warning)
+		}
+		if res.Legacy {
+			return "timezone_unset_legacy"
+		}
+		return "timezone_invalid"
+	}
+	tier, tierWarn := quality.ResolveEvidenceTier(policy)
+	if tierWarn != "" {
+		log.Printf("studio auto_safe: %s", tierWarn)
+	}
+	if tier != quality.EvidenceTierMonitorStreaming {
+		return "evidence_tier_not_publishable"
+	}
+	if quality.InBlackoutWindow(s.autoCheckTime().In(res.Location), policy.BlackoutWindows) {
+		return autoPublishDeferredBlackout
+	}
+	return ""
 }
 
 func (s *Service) hasLiveGroups(ctx context.Context) bool {

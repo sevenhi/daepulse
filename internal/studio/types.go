@@ -48,23 +48,25 @@ type DeployPayload struct {
 }
 
 type PublishResult struct {
-	OK         bool         `json:"ok"`
-	Mode       string       `json:"mode"`
-	ConfigMode string       `json:"config_mode,omitempty"`
-	Trigger    string       `json:"trigger,omitempty"`
-	RolledBack bool         `json:"rolled_back,omitempty"`
-	NewLiveSHA string       `json:"new_live_sha,omitempty"`
-	PrevSHA    string       `json:"prev_sha,omitempty"`
-	Message    string       `json:"message"`
-	Steps      []StepResult `json:"steps,omitempty"`
-	At         string       `json:"at"`
+	OK             bool         `json:"ok"`
+	Mode           string       `json:"mode"`
+	ConfigMode     string       `json:"config_mode,omitempty"`
+	Trigger        string       `json:"trigger,omitempty"`
+	RolledBack     bool         `json:"rolled_back,omitempty"`
+	NewLiveSHA     string       `json:"new_live_sha,omitempty"`
+	PrevSHA        string       `json:"prev_sha,omitempty"`
+	Message        string       `json:"message"`
+	DeferredReason string       `json:"deferred_reason,omitempty"`
+	Steps          []StepResult `json:"steps,omitempty"`
+	At             string       `json:"at"`
 }
 
 type StudioState struct {
-	LastAutoPublishAt string         `json:"last_auto_publish_at,omitempty"`
-	AutoPaused        bool           `json:"auto_paused"`
-	AutoPauseReason   string         `json:"auto_pause_reason,omitempty"`
-	LastDeploy        *PublishResult `json:"last_deploy,omitempty"`
+	LastAutoPublishAt     string         `json:"last_auto_publish_at,omitempty"`
+	AutoPaused            bool           `json:"auto_paused"`
+	AutoPauseReason       string         `json:"auto_pause_reason,omitempty"`
+	PublishDeferredReason string         `json:"publish_deferred_reason,omitempty"`
+	LastDeploy            *PublishResult `json:"last_deploy,omitempty"`
 }
 
 type CandidateReport struct {

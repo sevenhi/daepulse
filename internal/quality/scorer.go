@@ -33,15 +33,44 @@ func isExcludedCountry(cc string, excluded map[string]bool) bool {
 
 // ApplyObservation updates a NodeScore using EWMA smoothing so single blips don't churn rankings.
 func ApplyObservation(prev *NodeScore, obs NodeObservation, policy Policy) NodeScore {
+	ctx := businessContextForPolicy(policy)
+	binding := obs.Binding
+	if binding == "" && prev != nil {
+		binding = prev.Binding
+	}
+	token := obs.HistoryBinding
+	if token == "" && prev != nil {
+		token = prev.HistoryBinding
+	}
+	observed := obs.BusinessObserved || len(obs.Business) > 0
+	if !obs.Alive {
+		observed = false
+	}
+	certMode := obs.CertMode
+	if certMode == "" && prev != nil {
+		certMode = prev.CertMode
+	}
+	mergePrev := prev
+	if prev != nil && prev.CertMode != "" && certMode != "" && prev.CertMode != certMode {
+		cp := *prev
+		cp.Business = nil
+		mergePrev = &cp
+	}
 	ns := NodeScore{
-		Name:          obs.Name,
-		Provider:      obs.Provider,
-		Proto:         obs.Proto,
-		LastCheckedAt: obs.CheckedAt,
-		GroupScores:   map[string]float64{},
+		Name:                    obs.Name,
+		Provider:                obs.Provider,
+		Proto:                   obs.Proto,
+		LastCheckedAt:           obs.CheckedAt,
+		GroupScores:             map[string]float64{},
+		Binding:                 binding,
+		HistoryBinding:          token,
+		EvidenceTier:            ctx.EvidenceTier,
+		CurrentBusinessObserved: observed,
+		CertMode:                certMode,
+		businessContext:         &ctx,
 	}
 	hasPrev := prev != nil && prev.LastCheckedAt != ""
-	ns.Business = mergeBusiness(prev, obs)
+	ns.Business = mergeBusinessWithContextAt(mergePrev, obs, ctx, binding, token, observed, parseObservationTime(obs))
 	if hasPrev {
 		ns.InLiveGroups = append([]string(nil), prev.InLiveGroups...)
 		ns.SpeedMbps = prev.SpeedMbps

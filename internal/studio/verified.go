@@ -41,7 +41,7 @@ func (s *Service) LabelScores(ctx context.Context, scores []quality.NodeScore) {
 	if err != nil {
 		return
 	}
-	now := time.Now()
+	now := s.currentTime()
 	observed := map[string]string{}
 	for _, v := range mappedScores(s.quality.Store(), live, nodes, now, 24*time.Hour, false) {
 		observed[v.Binding] = v.Name
@@ -49,6 +49,7 @@ func (s *Service) LabelScores(ctx context.Context, scores []quality.NodeScore) {
 	verified := verifiedScores(s.quality.Store(), live, nodes, now)
 	certState := s.trojanCertState(live)
 	enrichScoresCert(verified, certState)
+	s.bindHistoryCert(verified, certState)
 	current, _, _ := quality.MatchLiveGroups(verified, s.quality.LiveGroupMembers())
 	byKey := map[string]quality.NodeScore{}
 	for _, v := range verified {
@@ -141,7 +142,7 @@ func mappedScores(store *quality.Store, live string, nodes []subscriptions.Parse
 			score.Identity = "tcp"
 		}
 		score.Name = a[0]
-		score.RefreshEvidence(now)
+		score.RefreshEvidenceWithPolicy(now, store.Policy())
 		score.BusinessReady = score.BusinessReady && score.AIRepeat == "passed"
 		result = append(result, score)
 	}
@@ -237,7 +238,15 @@ func (s *Service) managedCandidate(live string, scores []quality.NodeScore, outp
 			}
 		}
 		if r.Group == "ai_service" {
-			detail += fmt.Sprintf(" · %d 个初筛窗口 · 5 项业务验证通过", n.AIStreak)
+			if fiveServiceStreamDone(n) {
+				detail += fmt.Sprintf(" · %d 个初筛窗口 · 5 项 StreamDone 业务验证通过（evidence_tier=%s）", n.AIStreak, quality.EvidenceTierMonitorStreaming)
+			} else {
+				tier := n.EvidenceTier
+				if tier == "" {
+					tier = "unverified"
+				}
+				detail += fmt.Sprintf(" · %d 个初筛窗口 · 业务验证未通过（evidence_tier=%s；需 5 项 StreamDone）", n.AIStreak, tier)
+			}
 		}
 		patched, ds, err := PatchManagedGroups(next, []quality.GroupRecommendation{r}, pol.PinnedAINodes)
 		if err != nil || len(ds) != 1 || len(ds[0].Skipped) > 0 || !slices.Equal(ds[0].Added, r.Added) || !slices.Equal(ds[0].Removed, r.Removed) || !sameMembers(r.Current, ds[0]) {
@@ -271,4 +280,15 @@ func sameMembers(current []string, d GroupDiff) bool {
 	slices.Sort(a)
 	slices.Sort(names)
 	return slices.Equal(a, names)
+}
+
+func fiveServiceStreamDone(n quality.NodeScore) bool {
+	if n.EvidenceTier != quality.EvidenceTierMonitorStreaming {
+		return false
+	}
+	if !n.CurrentBusinessObserved || !n.BusinessReady || !n.AIReady || n.AIStreak < 3 || n.AIRepeat != "passed" {
+		return false
+	}
+	a, ok := n.Evidence["ai_service"]
+	return ok && a.Ready && a.Windows >= 3 && a.Peak
 }
