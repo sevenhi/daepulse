@@ -84,6 +84,7 @@ type businessContext struct {
 	EvidenceTier     string
 	Location         *time.Location
 	PeakLocation     *time.Location
+	Timezone         string
 	LocationKey      string
 	WindowDefinition string
 	ValidLocation    bool
@@ -106,6 +107,7 @@ func businessContextForPolicy(policy Policy) businessContext {
 		EvidenceTier:     tier,
 		Location:         res.Location,
 		PeakLocation:     res.PeakLocation,
+		Timezone:         res.Timezone,
 		LocationKey:      locKey,
 		WindowDefinition: def,
 		ValidLocation:    res.Valid,

@@ -48,8 +48,8 @@ func (s *Service) LabelScores(ctx context.Context, scores []quality.NodeScore) {
 	}
 	verified := verifiedScores(s.quality.Store(), live, nodes, now)
 	certState := s.trojanCertState(live)
-	enrichScoresCert(verified, certState)
 	s.bindHistoryCert(verified, certState)
+	enrichScoresCert(verified, certState)
 	current, _, _ := quality.MatchLiveGroups(verified, s.quality.LiveGroupMembers())
 	byKey := map[string]quality.NodeScore{}
 	for _, v := range verified {

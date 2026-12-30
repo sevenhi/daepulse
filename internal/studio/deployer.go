@@ -298,6 +298,16 @@ func (d *commandDeployer) Publish(ctx context.Context, payload DeployPayload) (P
 		Trigger:    payload.Trigger,
 		At:         now,
 	}
+	// The final auto-publish gate runs here, inside the real deployer lock and
+	// before the first config/directory write or dae reload. Refusal is a clean
+	// deferral, never an error and never an AutoPaused side effect.
+	if payload.PreCommitCheck != nil {
+		if reason := payload.PreCommitCheck(); reason != "" {
+			res.Message = reason
+			res.DeferredReason = reason
+			return res, nil
+		}
+	}
 	if !d.hasTarget() {
 		res.Message = "未配置路由器写入目标（deploy_mode: readonly），仅支持只读预览"
 		return res, fmt.Errorf("%s", res.Message)

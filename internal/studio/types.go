@@ -39,12 +39,19 @@ type RollbackInfo struct {
 }
 
 type DeployPayload struct {
-	ConfigMode      string
-	Trigger         string // "manual" | "auto_safe"
-	FullConfig      string
-	RedactedPreview string
-	PinnedAINodes   []string
-	ExpectedLiveSHA string
+	ConfigMode         string
+	Trigger            string // "manual" | "auto_safe"
+	FullConfig         string
+	RedactedPreview    string
+	PinnedAINodes      []string
+	ExpectedLiveSHA    string
+	ExpectedPolicyJSON string `json:"-"`
+	ExpectedRunID      string `json:"-"`
+	// PreCommitCheck, when set, runs inside the real deployer lock after all
+	// earlier work in Publish has acquired the lock and before any config temp
+	// file, backup, rename or dae reload. A non-empty return defers cleanly
+	// with zero writes and zero reloads.
+	PreCommitCheck func() string `json:"-"`
 }
 
 type PublishResult struct {

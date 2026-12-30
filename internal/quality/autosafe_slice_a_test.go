@@ -448,3 +448,105 @@ func TestSliceATimezoneInvalidMissingTZDataAndLegacyFailClosed(t *testing.T) {
 		t.Fatalf("legacy windows must not be mixed with new windows: %+v", migrated.Business["ai_service"])
 	}
 }
+
+func TestSliceACrossExitMonitorAbsentRejectsHistoryInheritance(t *testing.T) {
+	pol := sliceAPolicy()
+	binding := sliceABinding()
+	token := "session-cross-exit"
+	at := time.Date(2026, 12, 26, 14, 0, 0, 0, time.UTC) // 22:00 Asia/Shanghai
+	checks := healthyChecks()
+
+	n := sliceAApply(nil, at, checks, "A", binding, token, pol)
+	n = sliceAApply(&n, at.Add(time.Hour), checks, "A", binding, token, pol)
+	if len(n.Business["ai_service"]) != 2 {
+		t.Fatalf("setup expected 2 A windows, got %d", len(n.Business["ai_service"]))
+	}
+
+	// A monitor-absent round switching to a new exit while carrying the old
+	// score identity must not inherit A's history.
+	obs := sliceAObs(at.Add(2*time.Hour), nil, "B", binding, token, false, true)
+	absent := ApplyObservation(&n, obs, pol)
+	absent.RefreshEvidenceWithPolicy(at.Add(2*time.Hour), pol)
+	if len(absent.Business["ai_service"]) != 0 {
+		t.Fatalf("monitor-absent exit switch must clear inherited windows, got %d", len(absent.Business["ai_service"]))
+	}
+
+	// Completing one fresh B pass must not reach 3 windows from A history.
+	bPass := sliceAApply(&absent, at.Add(3*time.Hour), checks, "B", binding, token, pol)
+	if bPass.BusinessReady || len(bPass.Business["ai_service"]) != 1 || bPass.Evidence["ai_service"].Windows == 3 {
+		t.Fatalf("cross-exit history leaked into B readiness: ready=%v windows=%d evidence=%+v", bPass.BusinessReady, len(bPass.Business["ai_service"]), bPass.Evidence["ai_service"])
+	}
+
+	// Any missing/empty exit identity is also unprovable and must fail closed.
+	for name, mutate := range map[string]func(*NodeObservation){
+		"exit_changed": func(o *NodeObservation) { o.ExitHash = "B" },
+		"country":      func(o *NodeObservation) { o.CountryCF = "DE" },
+		"asn":          func(o *NodeObservation) { o.ASN = "AS2" },
+		"empty_exit":   func(o *NodeObservation) { o.ExitHash = "" },
+		"empty_cc":     func(o *NodeObservation) { o.CountryCF = "" },
+		"empty_asn":    func(o *NodeObservation) { o.ASN = "" },
+	} {
+		o := sliceAObs(at.Add(2*time.Hour), nil, "A", binding, token, false, true)
+		mutate(&o)
+		got := ApplyObservation(&n, o, pol)
+		if len(got.Business["ai_service"]) != 0 {
+			t.Fatalf("%s: monitor-absent round retained prior history: %d", name, len(got.Business["ai_service"]))
+		}
+	}
+
+	// Control: same exit identity across the monitor-absent round preserves
+	// still-valid A history and reaches 3 windows when A passes again.
+	control := ApplyObservation(&n, sliceAObs(at.Add(2*time.Hour), nil, "A", binding, token, false, true), pol)
+	control.RefreshEvidenceWithPolicy(at.Add(2*time.Hour), pol)
+	if len(control.Business["ai_service"]) != 2 || control.BusinessReady {
+		t.Fatalf("same-exit monitor-absent round should preserve history without becoming ready: len=%d ready=%v", len(control.Business["ai_service"]), control.BusinessReady)
+	}
+	third := sliceAApply(&control, at.Add(3*time.Hour), checks, "A", binding, token, pol)
+	if !third.BusinessReady || third.Evidence["ai_service"].Windows != 3 {
+		t.Fatalf("same-exit control should reach 3 valid windows: ready=%v evidence=%+v", third.BusinessReady, third.Evidence["ai_service"])
+	}
+}
+
+func TestSliceA72hValidityAnchoredToReviewClock(t *testing.T) {
+	pol := sliceAPolicy()
+	binding := sliceABinding()
+	now := time.Date(2026, 12, 26, 14, 0, 0, 0, time.UTC)
+	score := sliceAScoreAt(pol, binding, "session-review-clock", sliceAWindowsFor(pol, binding, []time.Time{
+		now.Add(-72 * time.Hour), now.Add(-time.Hour), now,
+	}), now)
+	if a := score.Assess("ai_service", now); !a.Ready || a.Windows != 3 {
+		t.Fatalf("exact 72h boundary at review clock must be valid: %+v", a)
+	}
+	if a := score.Assess("ai_service", now.Add(time.Minute)); a.Ready || a.Windows != 2 {
+		t.Fatalf("review one minute after 72h boundary must evict expired window: %+v", a)
+	}
+}
+
+func TestSliceAPeakReasonUsesResolvedTimezone(t *testing.T) {
+	binding := sliceABinding()
+	for _, tc := range []struct {
+		tz      string
+		wantSub string
+	}{
+		{"Asia/Shanghai", "Asia/Shanghai"},
+		{"America/Los_Angeles", "America/Los_Angeles"},
+		{"Europe/Berlin", "Europe/Berlin"},
+	} {
+		pol := sliceAPolicy()
+		pol.Timezone = tc.tz
+		res := ResolvePolicyLocation(pol)
+		if !res.Valid {
+			t.Fatalf("timezone %s unresolved: %s", tc.tz, res.Warning)
+		}
+		// Pick a local 10:00 review clock and morning windows: non-peak in
+		// every test timezone regardless of UTC offset.
+		localNow := time.Date(2026, 12, 26, 10, 0, 0, 0, res.Location)
+		now := localNow.UTC()
+		nonPeak := []time.Time{localNow.Add(-2 * time.Hour), localNow.Add(-time.Hour), localNow}
+		score := sliceAScoreAt(pol, binding, "session-tz-reason", sliceAWindowsFor(pol, binding, nonPeak), now)
+		a := score.Assess("ai_service", now)
+		if a.Ready || !strings.Contains(a.Reason, tc.wantSub) || strings.Contains(a.Reason, "北京时间") {
+			t.Fatalf("timezone %s: expected dynamic peak reason containing %q, got %+v", tc.tz, tc.wantSub, a)
+		}
+	}
+}

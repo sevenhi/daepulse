@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -190,8 +191,18 @@ func coalesceAppend(history []BusinessWindow, w BusinessWindow) []BusinessWindow
 	return append(history, w)
 }
 
-func preservePriorBusiness(prev *NodeScore, group, binding, token string, ctx businessContext, now time.Time) []BusinessWindow {
+func sameBusinessExit(prev *NodeScore, exitHash, countryCF, asn string) bool {
+	if prev == nil || exitHash == "" || countryCF == "" || asn == "" {
+		return false
+	}
+	return prev.ExitHash == exitHash && prev.CountryCF == countryCF && prev.ASN == asn
+}
+
+func preservePriorBusiness(prev *NodeScore, group, binding, token string, ctx businessContext, now time.Time, exitHash, countryCF, asn string) []BusinessWindow {
 	if prev == nil || binding == "" || token == "" || prev.Binding != binding || prev.HistoryBinding != token {
+		return nil
+	}
+	if !sameBusinessExit(prev, exitHash, countryCF, asn) {
 		return nil
 	}
 	if prev.EvidenceTier != "" && prev.EvidenceTier != ctx.EvidenceTier {
@@ -232,7 +243,7 @@ func mergeBusinessWithContextAt(prev *NodeScore, obs NodeObservation, ctx busine
 		// diagnosis, but the caller marks current-round evidence missing so
 		// readiness/publication stays blocked.
 		for group := range profiles {
-			if h := preservePriorBusiness(prev, group, binding, token, ctx, now); len(h) > 0 {
+			if h := preservePriorBusiness(prev, group, binding, token, ctx, now, obs.ExitHash, obs.CountryCF, obs.ASN); len(h) > 0 {
 				out[group] = h
 			}
 		}
@@ -258,7 +269,7 @@ func mergeBusinessWithContextAt(prev *NodeScore, obs NodeObservation, ctx busine
 			}
 		}
 		var history []BusinessWindow
-		if prev != nil && binding != "" && token != "" && prev.Binding == binding && prev.HistoryBinding == token && prev.ExitHash == obs.ExitHash && obs.ExitHash != "" && prev.CountryCF == obs.CountryCF && prev.ASN == obs.ASN {
+		if prev != nil && binding != "" && token != "" && prev.Binding == binding && prev.HistoryBinding == token && sameBusinessExit(prev, obs.ExitHash, obs.CountryCF, obs.ASN) {
 			priorAnomaly := false
 			for _, prior := range prev.Business[group] {
 				if !windowProvenanceOK(prior, ctx, binding) {
@@ -268,7 +279,7 @@ func mergeBusinessWithContextAt(prev *NodeScore, obs NodeObservation, ctx busine
 					priorAnomaly = true
 					break
 				}
-				if w.At-prior.At <= horizon {
+				if now.Unix()-prior.At <= horizon {
 					history = append(history, prior)
 				}
 			}
@@ -355,7 +366,7 @@ func (n NodeScore) Assess(group string, now time.Time) Assessment {
 			return a
 		}
 		lastAt = w.At
-		if latest-w.At > horizon {
+		if now.Unix()-w.At > horizon {
 			continue
 		}
 		if !windowProvenanceOK(w, ctx, n.Binding) {
@@ -415,7 +426,14 @@ func (n NodeScore) Assess(group string, now time.Time) Assessment {
 	case a.Windows < 3:
 		a.Reason = "连续成功不足 3 个窗口"
 	case !a.Peak:
-		a.Reason = "缺少北京时间晚高峰样本"
+		tz := strings.TrimSpace(ctx.Timezone)
+		if tz == "" {
+			tz = strings.TrimSpace(ctx.LocationKey)
+		}
+		if tz == "" {
+			tz = "policy"
+		}
+		a.Reason = fmt.Sprintf("缺少策略时区（%s）晚高峰样本", tz)
 	case a.P95 > 4500:
 		a.Reason = "首响应 P95 超过 4500 ms"
 	case !n.Alive || n.ExitHash == "" || n.CountryCF == "" || n.CountryCF != n.CountryIPInfo || n.ASN == "":

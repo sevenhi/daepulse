@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -256,8 +257,10 @@ func (s *Service) build(ctx context.Context) (CandidateReport, DeployPayload) {
 				now := s.currentTime()
 				certState := s.trojanCertState(liveText)
 				scores := verifiedScores(s.quality.Store(), liveText, nodes, now)
-				enrichScoresCert(scores, certState)
+				// Compare prior in-memory cert provenance before attaching the
+				// current proof mode; enrich would otherwise hide a cert change.
 				s.bindHistoryCert(scores, certState)
+				enrichScoresCert(scores, certState)
 				review = &AIReview{}
 				fullConfig, groupDiffs, recs = s.managedCandidate(liveText, scores, review)
 				// Older results may only populate the historical retest list.
@@ -382,6 +385,7 @@ func (s *Service) build(ctx context.Context) (CandidateReport, DeployPayload) {
 			runID = runs[0].ID
 		}
 	}
+	policyJSON, _ := json.Marshal(policy)
 
 	digest, _ := json.Marshal([]any{expectedSHA, reviewed, policy, runID, configMode, rb.LiveSHA})
 	report.Revision = sha256Short(digest)
@@ -389,7 +393,15 @@ func (s *Service) build(ctx context.Context) (CandidateReport, DeployPayload) {
 	cp := report
 	s.last = &cp
 	s.mu.Unlock()
-	return report, DeployPayload{ConfigMode: report.ConfigMode, FullConfig: fullConfig, RedactedPreview: report.StarterPreview, PinnedAINodes: report.PinnedAINodes, ExpectedLiveSHA: expectedSHA}
+	return report, DeployPayload{
+		ConfigMode:         report.ConfigMode,
+		FullConfig:         fullConfig,
+		RedactedPreview:    report.StarterPreview,
+		PinnedAINodes:      report.PinnedAINodes,
+		ExpectedLiveSHA:    expectedSHA,
+		ExpectedPolicyJSON: string(policyJSON),
+		ExpectedRunID:      runID,
+	}
 }
 
 func (s *Service) Publish(ctx context.Context) (PublishResult, error) {
@@ -457,6 +469,13 @@ func (s *Service) publish(ctx context.Context, trigger, revision string, reviewe
 		}
 	}
 	payload.Trigger = trigger
+	if trigger == "auto_safe" && s.quality != nil {
+		expected := payload
+		expectedRecs := rep.Recommendations
+		payload.PreCommitCheck = func() string {
+			return s.autoPublishCommitGate(ctx, dep, expected, expectedRecs)
+		}
+	}
 	res, err := dep.Publish(ctx, payload)
 	s.commitMu.Unlock()
 
@@ -670,9 +689,95 @@ func (s *Service) recordPublishDeferred(reason string) {
 	})
 }
 
+func sameRecommendations(a, b []quality.GroupRecommendation) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].Group != b[i].Group || !slices.Equal(a[i].Added, b[i].Added) || !slices.Equal(a[i].Removed, b[i].Removed) || !slices.Equal(a[i].Current, b[i].Current) || !slices.Equal(a[i].Proposed, b[i].Proposed) {
+			return false
+		}
+	}
+	return true
+}
+
+// autoPublishCommitGate is the complete final auto-publish gate. It is invoked
+// by the real deployer through DeployPayload.PreCommitCheck while the deployer
+// lock is held and before any config temp write, backup, rename or dae reload.
+// Every refusal returns a deferred reason and never trips AutoPaused.
+func (s *Service) autoPublishCommitGate(ctx context.Context, dep Deployer, expected DeployPayload, expectedRecs []quality.GroupRecommendation) string {
+	if s.quality == nil {
+		return "quality_unavailable"
+	}
+	st := s.state.Get()
+	if st.AutoPaused {
+		return "auto_paused"
+	}
+	pol := s.quality.Store().Policy()
+	if !pol.Enabled {
+		return "policy_disabled"
+	}
+	if pol.PublishMode != "auto_safe" {
+		return "publish_mode_not_auto_safe"
+	}
+	now := s.autoCheckTime()
+	if reason := s.autoPublishGateAt(pol, now); reason != "" {
+		return reason
+	}
+	policyJSON, _ := json.Marshal(pol)
+	if string(policyJSON) != expected.ExpectedPolicyJSON {
+		return "policy_version_changed"
+	}
+	runs := s.quality.Store().RunIndex()
+	if len(runs) == 0 || runs[0].ID != expected.ExpectedRunID || runs[0].Status != "succeeded" {
+		return "evidence_run_changed"
+	}
+	liveText, liveSHA, err := dep.ReadLiveConfig(ctx)
+	if err != nil || strings.TrimSpace(liveText) == "" {
+		return autoSafeLiveReadReason
+	}
+	if expected.ExpectedLiveSHA != "" && liveSHA != expected.ExpectedLiveSHA {
+		return "live_config_changed"
+	}
+	var nodes []subscriptions.ParsedNode
+	if s.subs != nil {
+		if mn, err := s.subs.CachedNodes(); err == nil {
+			nodes = mn
+		}
+	}
+	certState := s.trojanCertState(liveText)
+	scores := verifiedScores(s.quality.Store(), liveText, nodes, now)
+	s.bindHistoryCert(scores, certState)
+	enrichScoresCert(scores, certState)
+	freshConfig, freshDiffs, freshRecs := s.managedCandidate(liveText, scores)
+	if reason := autoSafeDiffGuardReason(freshDiffs); reason != "" && len(freshRecs) == 0 {
+		return reason
+	}
+	if len(freshRecs) == 0 || !sameRecommendations(freshRecs, expectedRecs) || freshConfig != expected.FullConfig {
+		return "evidence_changed"
+	}
+	// Re-read policy and run identity after recomputation so a concurrent
+	// change cannot slip between the checks and the write.
+	polAfter := s.quality.Store().Policy()
+	policyAfterJSON, _ := json.Marshal(polAfter)
+	if string(policyAfterJSON) != expected.ExpectedPolicyJSON {
+		return "policy_version_changed"
+	}
+	runsAfter := s.quality.Store().RunIndex()
+	if len(runsAfter) == 0 || runsAfter[0].ID != expected.ExpectedRunID || runsAfter[0].Status != "succeeded" {
+		return "evidence_run_changed"
+	}
+	return ""
+}
+
 // autoPublishGate enforces timezone validity, fail-closed evidence tier and the
-// blackout window at both MaybeAutoPublish entry and the pre-commit check.
+// blackout window at MaybeAutoPublish entry and as a fast pre-lock check; the
+// complete final gate is autoPublishCommitGate inside the deployer lock.
 func (s *Service) autoPublishGate(policy quality.Policy) string {
+	return s.autoPublishGateAt(policy, s.autoCheckTime())
+}
+
+func (s *Service) autoPublishGateAt(policy quality.Policy, now time.Time) string {
 	res := quality.ResolvePolicyLocation(policy)
 	if !res.Valid {
 		if res.Warning != "" {
@@ -690,7 +795,7 @@ func (s *Service) autoPublishGate(policy quality.Policy) string {
 	if tier != quality.EvidenceTierMonitorStreaming {
 		return "evidence_tier_not_publishable"
 	}
-	if quality.InBlackoutWindow(s.autoCheckTime().In(res.Location), policy.BlackoutWindows) {
+	if quality.InBlackoutWindow(now.In(res.Location), policy.BlackoutWindows) {
 		return autoPublishDeferredBlackout
 	}
 	return ""

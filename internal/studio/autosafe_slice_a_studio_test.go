@@ -52,6 +52,11 @@ func (d *sliceADeployer) VerifyConnectivity(context.Context) ([]StepResult, bool
 }
 
 func (d *sliceADeployer) Publish(_ context.Context, payload DeployPayload) (PublishResult, error) {
+	if payload.PreCommitCheck != nil {
+		if reason := payload.PreCommitCheck(); reason != "" {
+			return PublishResult{Mode: "local", ConfigMode: payload.ConfigMode, Trigger: payload.Trigger, Message: reason, DeferredReason: reason, At: time.Now().Format(time.RFC3339)}, nil
+		}
+	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.publishes++
@@ -103,7 +108,7 @@ func sliceAWindows(pol quality.Policy, binding string, at time.Time) []quality.B
 
 func sliceAScore(pol quality.Policy, name, binding, token string, at time.Time, score float64) quality.NodeScore {
 	return quality.NodeScore{
-		Name: name, Binding: binding, HistoryBinding: token, EvidenceTier: quality.EvidenceTierMonitorStreaming,
+		Name: name, Proto: "anytls", Binding: binding, HistoryBinding: token, EvidenceTier: quality.EvidenceTierMonitorStreaming,
 		CurrentBusinessObserved: true, LastCheckedAt: at.Format(time.RFC3339), Alive: true,
 		CountryCF: "US", CountryIPInfo: "US", ASN: "AS1", ExitHash: name,
 		AIReady: true, StreamReady: true, AIStreak: 3, AIRepeat: "passed",
@@ -381,7 +386,7 @@ func TestSliceATimezoneInvalidLegacyAndTierBlockAutoPublishWithWarnings(t *testi
 	}
 }
 
-func TestSliceACertModeChangeInvalidatesHistoryInMemoryOnly(t *testing.T) {
+func TestSliceACertModeChangeBeforeFirstBindInvalidatesHistory(t *testing.T) {
 	dir := t.TempDir()
 	qm, err := quality.NewManager(dir, config.QualityConfig{Enabled: true}, nil)
 	if err != nil {
@@ -414,24 +419,19 @@ func TestSliceACertModeChangeInvalidatesHistoryInMemoryOnly(t *testing.T) {
 		t.Fatalf("expected binding key for local identity storage: %s", raw)
 	}
 
+	// Production order is bindHistoryCert before enrichScoresCert. The prior
+	// insecure provenance against the current strict proof is a change before
+	// the first build and must reject inherited windows.
 	strictState := trojanCertState{ProofReady: true, Proof: map[string]string{"candidate": TrojanCertModeStrict}}
 	first := []quality.NodeScore{score}
-	enrichScoresCert(first, strictState)
 	svc.bindHistoryCert(first, strictState)
-	if len(first[0].Business["ai_service"]) != 3 || !first[0].BusinessReady || first[0].CertMode != TrojanCertModeStrict {
-		t.Fatalf("first cert binding should keep valid history: %+v", first[0])
-	}
-
-	insecureState := trojanCertState{ProofReady: true, Proof: map[string]string{"candidate": TrojanCertModeInsecure}}
-	second := []quality.NodeScore{score}
-	enrichScoresCert(second, insecureState)
-	svc.bindHistoryCert(second, insecureState)
-	if len(second[0].Business["ai_service"]) != 0 || second[0].BusinessReady || second[0].Evidence["ai_service"].Ready {
-		t.Fatalf("cert mode change must invalidate business history/readiness: %+v", second[0])
+	enrichScoresCert(first, strictState)
+	if len(first[0].Business["ai_service"]) != 0 || first[0].BusinessReady || first[0].Evidence["ai_service"].Ready || first[0].CertMode != TrojanCertModeStrict {
+		t.Fatalf("cert mode change before first build must invalidate history/readiness: %+v", first[0])
 	}
 	stored := qm.Store().ScoresMap()["candidate"]
 	if len(stored.Business["ai_service"]) != 0 || stored.BusinessReady || stored.CurrentBusinessObserved || stored.Evidence["ai_service"].Ready {
-		t.Fatalf("store history must be invalidated after in-memory cert mode change: %+v", stored)
+		t.Fatalf("store history must be invalidated after cert mode change: %+v", stored)
 	}
 	rawAfter, err := json.Marshal(qm.Store().Scores())
 	if err != nil {
