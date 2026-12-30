@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"sync"
@@ -508,7 +510,7 @@ func TestStandaloneConfirmationPreconditions(t *testing.T) {
 			if err := store.SavePolicy(seed); err != nil {
 				t.Fatal(err)
 			}
-			patch, err := json.Marshal(map[string]any{"expected_evidence_tier": seed.EvidenceTier, "expected_evidence_generation": srv.quality.PublicPolicy().EvidenceGeneration, "confirm_builtin_reachability": true})
+			patch, err := json.Marshal(map[string]any{"expected_auth_revision": store.Policy().AuthRevision, "expected_evidence_tier": seed.EvidenceTier, "expected_evidence_generation": srv.quality.PublicPolicy().EvidenceGeneration, "confirm_builtin_reachability": true})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -564,6 +566,7 @@ func builtinPatch(t *testing.T, baseline quality.Policy, raw string) string {
 	if err := json.Unmarshal([]byte(raw), &fields); err != nil {
 		t.Fatal(err)
 	}
+	fields["expected_auth_revision"] = baseline.AuthRevision
 	fields["expected_evidence_tier"] = baseline.EvidenceTier
 	fields["expected_evidence_generation"] = baseline.EvidenceGeneration
 	data, err := json.Marshal(fields)
@@ -631,5 +634,80 @@ func TestBuiltinAuthorizationRequiresFreshPreconditions(t *testing.T) {
 				t.Fatal("fresh mode enable failed")
 			}
 		})
+	}
+}
+
+func TestBuiltinModeReplayAfterManualRestoration(t *testing.T) {
+	srv, cfg := newSliceBServer(t)
+	h := srv.Handler()
+	store := srv.quality.Store()
+	seed := sliceBBuiltinPolicySeed()
+	seed.PublishMode = "manual"
+	seed.EvidenceTierConfirmed = true
+	if err := store.SavePolicy(seed); err != nil {
+		t.Fatal(err)
+	}
+	initial := store.Policy()
+	_, _, tag := quality.BusinessProvenance(initial, "sample")
+	path := filepath.Join(cfg.Storage.DataDir, "quality", "policy.json")
+	disk := func() string {
+		t.Helper()
+		b, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+	put := func(body string, want int) {
+		t.Helper()
+		before, rev := disk(), store.Revision()
+		code, _ := sliceBHTTP(t, h, http.MethodPut, "/api/quality/policy", cfg.Auth.AdminToken, body)
+		if code != want {
+			t.Fatalf("status %d want %d", code, want)
+		}
+		if want == 409 && (before != disk() || rev != store.Revision()) {
+			t.Fatal("conflict wrote policy")
+		}
+	}
+	const enable = `{"publish_mode":"auto_safe","confirm_builtin_reachability":true}`
+	original := builtinPatch(t, initial, enable)
+	for _, action := range []string{enable, `{"confirm_builtin_reachability":true}`, `{"evidence_tier":"builtin_reachability","confirm_builtin_reachability":true}`} {
+		for _, key := range []string{"expected_auth_revision", "expected_evidence_generation", "expected_evidence_tier"} {
+			var fields map[string]any
+			if err := json.Unmarshal([]byte(builtinPatch(t, initial, action)), &fields); err != nil {
+				t.Fatal(err)
+			}
+			delete(fields, key)
+			b, err := json.Marshal(fields)
+			if err != nil {
+				t.Fatal(err)
+			}
+			put(string(b), 409)
+		}
+	}
+	put(original, 200)
+	put(builtinPatch(t, store.Policy(), `{"publish_mode":"manual"}`), 200)
+	restored := store.Policy()
+	if restored.AuthRevision != initial.AuthRevision+2 || restored.PublishMode != "manual" || restored.EvidenceGeneration != initial.EvidenceGeneration {
+		t.Fatal("incorrect counters")
+	}
+	put(original, 409)
+	reopened, err := quality.OpenStore(cfg.Storage.DataDir, cfg.Quality)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p := reopened.Policy(); p.AuthRevision != restored.AuthRevision || p.PublishMode != "manual" {
+		t.Fatal("revision not durable")
+	}
+	code, body := sliceBHTTP(t, h, http.MethodGet, "/api/quality/policy", cfg.Auth.AdminToken, "")
+	var refreshed quality.Policy
+	if code != 200 || json.Unmarshal([]byte(body), &refreshed) != nil || refreshed.AuthRevision != restored.AuthRevision {
+		t.Fatal("refresh missing authorization")
+	}
+	put(builtinPatch(t, refreshed, enable), 200)
+	final := store.Policy()
+	_, _, after := quality.BusinessProvenance(final, "sample")
+	if final.PublishMode != "auto_safe" || final.AuthRevision != restored.AuthRevision+1 || tag != after || initial.EvidenceGeneration != final.EvidenceGeneration {
+		t.Fatal("mode change invalidated history")
 	}
 }

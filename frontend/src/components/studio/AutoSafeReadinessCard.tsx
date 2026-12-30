@@ -71,7 +71,7 @@ export function buildAutoSafePolicyPayload(args: {
   ) {
     body.confirm_builtin_reachability = true;
   }
-  if (body.evidence_tier === 'builtin_reachability' || body.confirm_builtin_reachability) {
+  if (body.evidence_tier !== undefined || body.confirm_builtin_reachability) {
     Object.assign(body, evidencePreconditions(args.baseline));
   }
   return body;

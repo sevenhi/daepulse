@@ -21,15 +21,16 @@ type Policy struct {
 	Timezone              string   `json:"timezone,omitempty"`                // IANA timezone; default "Asia/Shanghai"; empty = legacy local
 	EvidenceTier          string   `json:"evidence_tier,omitempty"`           // "monitor_streaming" | "builtin_reachability"
 	EvidenceTierConfirmed bool     `json:"evidence_tier_confirmed,omitempty"` // explicit admin confirmation of weaker builtin_reachability disclosure
-	EvidenceGeneration    uint64   `json:"evidence_generation,omitempty"`     // monotonic counter incremented on every evidence_tier change; binds windows and in-flight rounds
-	BlackoutWindows       []string `json:"blackout_windows"`                  // default ["19:30-23:30"]
-	PublishMode           string   `json:"publish_mode"`                      // "auto_safe" | "manual"
-	ExcludedAICountries   []string `json:"excluded_ai_countries"`             // default ["HK","CN","RU","MO"]
-	PinnedAINodes         []string `json:"pinned_ai_nodes"`                   // default []
-	MinScoreDelta         float64  `json:"min_score_delta"`                   // default 15
-	ReplaceAfterFails     int      `json:"replace_after_fails"`               // default 2
-	MaxRunsRetained       int      `json:"max_runs_retained"`                 // default 30
-	EnableSpeedTest       bool     `json:"enable_speed_test"`                 // default false
+	AuthRevision          uint64   `json:"auth_revision"`
+	EvidenceGeneration    uint64   `json:"evidence_generation,omitempty"` // monotonic counter incremented on every evidence_tier change; binds windows and in-flight rounds
+	BlackoutWindows       []string `json:"blackout_windows"`              // default ["19:30-23:30"]
+	PublishMode           string   `json:"publish_mode"`                  // "auto_safe" | "manual"
+	ExcludedAICountries   []string `json:"excluded_ai_countries"`         // default ["HK","CN","RU","MO"]
+	PinnedAINodes         []string `json:"pinned_ai_nodes"`               // default []
+	MinScoreDelta         float64  `json:"min_score_delta"`               // default 15
+	ReplaceAfterFails     int      `json:"replace_after_fails"`           // default 2
+	MaxRunsRetained       int      `json:"max_runs_retained"`             // default 30
+	EnableSpeedTest       bool     `json:"enable_speed_test"`             // default false
 }
 
 func DefaultPolicy(cfg config.QualityConfig) Policy {
@@ -63,6 +64,7 @@ func DefaultPolicy(cfg config.QualityConfig) Policy {
 		Timezone:            "Asia/Shanghai",
 		EvidenceTier:        EvidenceTierMonitorStreaming,
 		EvidenceGeneration:  1,
+		AuthRevision:        1,
 		BlackoutWindows:     []string{"19:30-23:30"},
 		PublishMode:         "manual",
 		ExcludedAICountries: []string{"HK", "CN", "RU", "MO"},
@@ -75,6 +77,9 @@ func DefaultPolicy(cfg config.QualityConfig) Policy {
 }
 
 func (p *Policy) Normalize() {
+	if p.AuthRevision == 0 {
+		p.AuthRevision = 1
+	}
 	if p.CoreType == "" {
 		p.CoreType = "mihomo"
 	}
@@ -141,6 +146,7 @@ type PublicPolicy struct {
 	ScheduleAnchorHHMM     string   `json:"schedule_anchor_hhmm,omitempty"`
 	Timezone               string   `json:"timezone,omitempty"`
 	EvidenceTier           string   `json:"evidence_tier,omitempty"`
+	AuthRevision           uint64   `json:"auth_revision"`
 	EvidenceGeneration     uint64   `json:"evidence_generation"`
 	EvidenceTierConfirmed  bool     `json:"evidence_tier_confirmed"`
 	EvidenceCapabilityNote string   `json:"evidence_capability_note,omitempty"`

@@ -232,3 +232,67 @@ func TestSliceBConcurrentCoreSaveVsRevokeNeverResurrectsPolicy(t *testing.T) {
 		})
 	}
 }
+
+func TestAuthRevisionMigrationAndHistoryIsolation(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.QualityConfig{Enabled: true}
+	store, err := OpenStore(dir, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if store.Policy().AuthRevision != 1 {
+		t.Fatal("new policy revision")
+	}
+	if err := os.WriteFile(store.policyPath, []byte(`{"evidence_generation":4,"publish_mode":"manual","evidence_tier":"builtin_reachability","timezone":"Asia/Shanghai"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	store, err = OpenStore(dir, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := store.Policy()
+	if p.AuthRevision != 1 {
+		t.Fatal("legacy revision")
+	}
+	p.AuthRevision = 99
+	p.EvidenceTierConfirmed = true
+	if err := store.SavePolicy(p); err != nil {
+		t.Fatal(err)
+	}
+	p = store.Policy()
+	if p.AuthRevision != 2 || p.EvidenceGeneration != 4 {
+		t.Fatal("confirmation affected history or trusted external counter")
+	}
+	now := time.Date(2026, 12, 25, 13, 30, 0, 0, time.UTC)
+	var score *NodeScore
+	for _, at := range []time.Time{now.Add(-2 * time.Hour), now.Add(-time.Hour), now} {
+		obs := sliceBBuiltinObs(p, at, sliceABinding(), store.HistoryBinding(), sliceBBuiltinReport(at, "", ""))
+		n := ApplyObservation(score, obs, p)
+		score = &n
+	}
+	if err := store.SaveScores(map[string]NodeScore{score.Name: *score}); err != nil {
+		t.Fatal(err)
+	}
+	for _, mode := range []string{"auto_safe", "manual"} {
+		if _, err := store.UpdatePolicy(func(p *Policy) error { p.PublishMode = mode; return nil }); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p, err = store.UpdatePolicy(func(p *Policy) error { p.BatchSize = 7; return nil })
+	if err != nil || p.AuthRevision != 4 || p.EvidenceGeneration != 4 {
+		t.Fatal("unexpected revision after mode cycle and unrelated save", err)
+	}
+	got := store.ScoresMap()[score.Name]
+	got.RefreshEvidenceWithPolicy(now, p)
+	if a := got.Evidence["ai_service"]; a.Windows != 3 || !a.Ready {
+		t.Fatalf("mode cycle lost history: %+v", a)
+	}
+	p, err = store.UpdatePolicy(func(p *Policy) error {
+		p.EvidenceTier = EvidenceTierMonitorStreaming
+		p.EvidenceTierConfirmed = false
+		return nil
+	})
+	if err != nil || p.AuthRevision != 5 || p.EvidenceGeneration != 5 {
+		t.Fatal("tier switch must advance both once", err)
+	}
+}

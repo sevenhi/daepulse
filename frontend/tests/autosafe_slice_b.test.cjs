@@ -132,7 +132,7 @@ test('recommended schedule shortcut is a form-only button with the exact require
 
 test('policy payload only sends explicit builtin confirmation and never switches publish mode', () => {
   const base = {
-    baseline: { ...policy, evidence_tier: 'monitor_streaming', evidence_generation: 12 },
+    baseline: { ...policy, evidence_tier: 'monitor_streaming', evidence_generation: 12, auth_revision: 32 },
     selectedTier: 'builtin_reachability',
     confirmBuiltin: false,
     includeEvidenceTier: true,
@@ -152,10 +152,11 @@ test('policy payload only sends explicit builtin confirmation and never switches
   assert.ok(!('timezone' in unconfirmed));
   const confirmed = buildAutoSafePolicyPayload({ ...base, confirmBuiltin: true });
   assert.deepEqual(confirmed, { evidence_tier: 'builtin_reachability', confirm_builtin_reachability: true,
-    expected_evidence_tier: 'monitor_streaming', expected_evidence_generation: 12 });
+    expected_evidence_tier: 'monitor_streaming', expected_evidence_generation: 12, expected_auth_revision: 32 });
   assert.throws(() => buildAutoSafePolicyPayload({ ...base, baseline: policy, confirmBuiltin: true }), /刷新/);
-  const monitor = buildAutoSafePolicyPayload({ ...base, baseline: policy, selectedTier: 'monitor_streaming', confirmBuiltin: true });
+  const monitor = buildAutoSafePolicyPayload({ ...base, baseline: { ...policy, evidence_generation: 13, auth_revision: 33 }, selectedTier: 'monitor_streaming', confirmBuiltin: true });
   assert.equal(monitor.evidence_tier, 'monitor_streaming');
+  assert.equal(monitor.expected_auth_revision, 33);
   assert.equal('confirm_builtin_reachability' in monitor, false);
   assert.equal('publish_mode' in monitor, false);
 });
@@ -176,7 +177,7 @@ test('schedule-only save omits evidence_tier by default, including unknown raw t
   assert.equal('confirm_builtin_reachability' in untouched, false);
   assert.equal('publish_mode' in untouched, false);
   assert.deepEqual(untouched, {});
-  const explicit = buildAutoSafePolicyPayload({ ...base, includeEvidenceTier: true });
+  const explicit = buildAutoSafePolicyPayload({ ...base, baseline: { ...policy, evidence_generation: 5, auth_revision: 6 }, includeEvidenceTier: true });
   assert.equal(explicit.evidence_tier, 'future_unknown_tier');
   assert.equal('confirm_builtin_reachability' in explicit, false);
 });
@@ -285,7 +286,7 @@ for (const publish_mode of ['manual', 'auto_safe']) {
         nodeType: 1, tagName: 'DIV', addEventListener() {},
         ownerDocument: { addEventListener() {} },
       });
-      const initial = { ...policy, timezone: undefined, evidence_generation: 7, publish_mode, evidence_tier_confirmed: false };
+      const initial = { ...policy, timezone: undefined, evidence_generation: 7, auth_revision: 27, publish_mode, evidence_tier_confirmed: false };
       let latest = initial;
       let resolvePut;
       const saves = [];
@@ -323,7 +324,7 @@ for (const publish_mode of ['manual', 'auto_safe']) {
       assert.equal(saves.length, 1);
       if (checked) {
         assert.equal(saves[0].confirm_builtin_reachability, true);
-        assert.deepEqual(saves[0], { confirm_builtin_reachability: true, expected_evidence_tier: 'builtin_reachability', expected_evidence_generation: 7 });
+        assert.deepEqual(saves[0], { confirm_builtin_reachability: true, expected_evidence_tier: 'builtin_reachability', expected_evidence_generation: 7, expected_auth_revision: 27 });
       } else {
         assert.deepEqual(saves[0], { schedule_interval_h: 8 });
         assert.ok(!('confirm_builtin_reachability' in saves[0]));
@@ -333,7 +334,7 @@ for (const publish_mode of ['manual', 'auto_safe']) {
         e.props.children.includes('服务端当前证据等级为 monitor_streaming，确认状态：未确认')));
       // A newer GET must supersede a delayed PUT even inside the mounted card.
       await act(async () => elements.find(e => e.type === 'button' && e.props.children === '保存证据等级与调度策略').props.onClick());
-      latest = { ...initial, evidence_tier: 'monitor_streaming', evidence_generation: 9 };
+      latest = { ...initial, evidence_tier: 'monitor_streaming', evidence_generation: 9, auth_revision: 29 };
       await act(async () => root.render(createElement(Capture)));
       await act(async () => resolvePut({ ...initial, evidence_tier_confirmed: true }));
       assert.equal(elements.find(e => e.type === 'select').props.value, 'monitor_streaming');
@@ -404,14 +405,17 @@ test('mode enable uses only refreshed authorization and never guesses a generati
   const { modePayload } = dataModule;
   assert.throws(() => modePayload('auto_safe', null, true), /刷新/);
   assert.throws(() => modePayload('auto_safe', policy, true), /刷新/);
-  const fresh = { ...policy, evidence_generation: 15 };
+  const fresh = { ...policy, evidence_generation: 15, auth_revision: 35 };
   assert.throws(() => modePayload('auto_safe', fresh, false), /确认/);
   assert.deepEqual(modePayload('auto_safe', fresh, true), {
     publish_mode: 'auto_safe', confirm_builtin_reachability: true,
-    expected_evidence_tier: 'builtin_reachability', expected_evidence_generation: 15,
+    expected_evidence_tier: 'builtin_reachability', expected_evidence_generation: 15, expected_auth_revision: 35,
   });
   assert.deepEqual(modePayload('auto_safe', { ...fresh, evidence_tier: undefined }, false), {
-    publish_mode: 'auto_safe', expected_evidence_tier: '', expected_evidence_generation: 15,
+    publish_mode: 'auto_safe', expected_evidence_tier: '', expected_evidence_generation: 15, expected_auth_revision: 35,
   });
-  assert.deepEqual(modePayload('manual', null, false), { publish_mode: 'manual' });
+  assert.throws(() => modePayload('auto_safe', { ...fresh, auth_revision: undefined }, true), /刷新/);
+  assert.deepEqual(modePayload('manual', fresh, false), { publish_mode: 'manual',
+    expected_evidence_tier: 'builtin_reachability', expected_evidence_generation: 15, expected_auth_revision: 35 });
+  assert.equal(modePayload('auto_safe', { ...fresh, auth_revision: 37 }, true).expected_auth_revision, 37);
 });

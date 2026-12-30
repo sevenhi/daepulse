@@ -70,18 +70,20 @@ export async function refreshAfterCandidate(
 // A missing raw tier is the legacy empty tier. The generation must always
 // come from a loaded policy, never from readiness or a guessed default.
 export function evidencePreconditions(policy?: QualityPolicy | null) {
+  const revision = policy?.auth_revision;
   const generation = policy?.evidence_generation;
-  if (!policy || !generation || !Number.isSafeInteger(generation) || generation < 1) {
+  if (!policy || !revision || !Number.isSafeInteger(revision) || revision < 1 || !generation || !Number.isSafeInteger(generation) || generation < 1) {
     throw new Error('请刷新策略后再确认或启用自动托管。');
   }
   return {
     expected_evidence_tier: policy.evidence_tier ?? '',
     expected_evidence_generation: generation,
+    expected_auth_revision: revision,
   };
 }
 
 export function modePayload(mode: 'manual' | 'auto_safe', policy: QualityPolicy | null, confirmed: boolean) {
-  if (mode === 'manual') return { publish_mode: mode };
+  if (mode === 'manual') return { publish_mode: mode, ...evidencePreconditions(policy) };
   const builtin = policy?.evidence_tier === 'builtin_reachability';
   if (builtin && !confirmed) throw new Error('请先确认内置匿名可达性探测。');
   return {

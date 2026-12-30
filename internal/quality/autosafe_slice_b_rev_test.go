@@ -244,6 +244,26 @@ func TestSliceBFormalBuiltinSamplingAndRecheckRejectStructuredContradictions(t *
 		},
 	}
 
+	for name, content := range map[string]string{
+		"prose":               "You cannot ask Gemini from this country.",
+		"noncontrol":          "<div>Ask Gemini</div>",
+		"negative_button":     "<button>You cannot ask Gemini from this country.</button>",
+		"hidden":              "<button hidden>Ask Gemini</button>",
+		"disabled":            "<button disabled>Ask Gemini</button>",
+		"aria_hidden":         `<button aria-hidden="true">Ask Gemini</button>`,
+		"ancestor_hidden":     "<section hidden><button>Ask Gemini</button></section>",
+		"ancestor_disabled":   "<fieldset disabled><button>Ask Gemini</button></fieldset>",
+		"ancestor_aria":       "<div aria-hidden=true><button>Ask Gemini</button></div>",
+		"ancestor_display":    `<main style="display: none"><button>Ask Gemini</button></main>`,
+		"ancestor_visibility": `<div style="visibility:hidden"><button>Ask Gemini</button></div>`,
+		"descendant_hidden":   "<button>Ask <span hidden>Gemini</span></button>",
+		"descendant_disabled": "<button><span disabled>Ask Gemini</span></button>",
+		"descendant_aria":     "<button><span aria-hidden=true>Ask Gemini</span></button>",
+		"descendant_style":    `<button><span style="display:none">Ask Gemini</span></button>`,
+	} {
+		cases = append(cases, formalCase{name, "gemini.google.com", "Gemini", 200, "text/html", "<html><head><title>Gemini</title></head><body>" + content + "</body></html>"})
+	}
+
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

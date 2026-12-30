@@ -268,30 +268,34 @@ func (s *Store) UpdatePolicy(fn func(*Policy) error) (Policy, error) {
 	if err := fn(&p); err != nil {
 		return Policy{}, err
 	}
-	p.Normalize()
-	prevGen := evidenceGenerationForPolicy(s.policy)
-	if strings.TrimSpace(p.EvidenceTier) != strings.TrimSpace(s.policy.EvidenceTier) {
-		p.EvidenceGeneration = prevGen + 1
-	} else {
-		p.EvidenceGeneration = prevGen
-	}
-	if err := writeJSONAtomic(s.policyPath, p); err != nil {
+	if err := s.savePolicyLocked(p); err != nil {
 		return Policy{}, err
 	}
-	s.policy = clonePolicy(p)
-	s.policyRev++
-	return clonePolicy(p), nil
+	return clonePolicy(s.policy), nil
 }
 
 func (s *Store) SavePolicy(p Policy) error {
-	p.Normalize()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	prevGen := evidenceGenerationForPolicy(s.policy)
-	if strings.TrimSpace(p.EvidenceTier) != strings.TrimSpace(s.policy.EvidenceTier) {
-		p.EvidenceGeneration = prevGen + 1
-	} else {
-		p.EvidenceGeneration = prevGen
+	return s.savePolicyLocked(p)
+}
+
+// Both write paths derive counters from the locked state. Only a tier
+// change invalidates sampled history, while any consent change fences replays.
+func (s *Store) savePolicyLocked(p Policy) error {
+	p.Normalize()
+	old := s.policy
+	p.EvidenceGeneration = evidenceGenerationForPolicy(old)
+	p.AuthRevision = max(old.AuthRevision, 1)
+	tierChanged := strings.TrimSpace(p.EvidenceTier) != strings.TrimSpace(old.EvidenceTier)
+	if tierChanged || p.PublishMode != old.PublishMode || p.EvidenceTierConfirmed != old.EvidenceTierConfirmed {
+		if p.AuthRevision == ^uint64(0) {
+			return errors.New("authorization revision exhausted")
+		}
+		p.AuthRevision++
+	}
+	if tierChanged {
+		p.EvidenceGeneration++
 	}
 	if err := writeJSONAtomic(s.policyPath, p); err != nil {
 		return err

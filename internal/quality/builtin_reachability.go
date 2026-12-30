@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"encoding/xml"
 	"errors"
 	"html"
 	"io"
@@ -11,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -396,6 +398,101 @@ var builtinActions = map[string][]string{
 	"claude":  {"message claude", "chat with claude", "log in to claude", "try claude"},
 }
 
+// Scan HTML tokens without rendering CSS or executing scripts. Only native
+// controls with an exact visible action label count. RawToken lets us reject
+// mismatched nesting rather than accepting a decoder's implicit closing tags.
+func builtinControl(document, service string) bool {
+	type frame struct {
+		tag     string
+		blocked bool
+	}
+	d := xml.NewDecoder(strings.NewReader(document))
+	d.Strict = false // HTML permits boolean and unquoted attributes.
+	d.Entity = xml.HTMLEntity
+	var stack []frame
+	var label strings.Builder
+	control, body := 0, 0
+	found := false
+	matches := func(text string) bool {
+		return slices.Contains(builtinActions[service], strings.Join(strings.Fields(text), " "))
+	}
+	for {
+		tok, err := d.RawToken()
+		if err == io.EOF {
+			return found && len(stack) == 0
+		}
+		if err != nil || len(stack) > 256 {
+			return false
+		}
+		switch e := tok.(type) {
+		case xml.StartElement:
+			if e.Name.Space != "" {
+				return false
+			}
+			tag := e.Name.Local
+			blocked := len(stack) > 0 && stack[len(stack)-1].blocked
+			attrs := map[string]string{}
+			for _, a := range e.Attr {
+				k, v := a.Name.Local, strings.TrimSpace(strings.ToLower(a.Value))
+				if _, dup := attrs[k]; dup {
+					return false
+				}
+				attrs[k] = v
+				switch k {
+				case "hidden", "disabled", "inert":
+					blocked = true
+				case "aria-hidden", "aria-disabled":
+					blocked = blocked || v == "true"
+				case "style":
+					style := strings.Join(strings.Fields(v), "")
+					blocked = blocked || strings.Contains(style, "display:none") || strings.Contains(style, "visibility:hidden") || strings.Contains(style, "visibility:collapse")
+				}
+			}
+			switch tag {
+			case "script", "style", "template", "noscript", "textarea", "select", "iframe", "object", "svg", "canvas", "title", "head":
+				blocked = true
+			}
+			if tag == "body" {
+				body = len(stack) + 1
+			}
+			if body != 0 && !blocked {
+				switch {
+				case tag == "button" || (tag == "a" && attrs["href"] != "" && !strings.HasPrefix(attrs["href"], "javascript:")):
+					if control != 0 {
+						return false
+					}
+					control = len(stack) + 1
+					label.Reset()
+				case tag == "input" && (attrs["type"] == "submit" || attrs["type"] == "button"):
+					found = found || matches(attrs["value"])
+				}
+			}
+			if !slices.Contains(xml.HTMLAutoClose, tag) {
+				stack = append(stack, frame{tag, blocked})
+			}
+		case xml.CharData:
+			if control > 0 && !stack[len(stack)-1].blocked {
+				label.Write(e)
+			}
+		case xml.EndElement:
+			if slices.Contains(xml.HTMLAutoClose, e.Name.Local) {
+				continue
+			}
+			if len(stack) == 0 || stack[len(stack)-1].tag != e.Name.Local {
+				return false
+			}
+			if len(stack) == control {
+				found = found || matches(label.String())
+				control = 0
+			}
+			if len(stack) == body {
+				body = 0
+			}
+			stack = stack[:len(stack)-1]
+		}
+	}
+}
+
 func validateBuiltinHTML(markers []string) func(code int, header http.Header, body []byte, mediaType string) (bool, string) {
 	return func(code int, header http.Header, body []byte, mediaType string) (bool, string) {
 		if code != http.StatusOK {
@@ -431,10 +528,8 @@ func validateBuiltinHTML(markers []string) func(code int, header http.Header, bo
 		if reason, bad := builtinTextReject(visible); bad {
 			return false, reason
 		}
-		for _, action := range builtinActions[service] {
-			if strings.Contains(visible, action) {
-				return true, ""
-			}
+		if builtinControl(document, service) {
+			return true, ""
 		}
 		return false, "unexpected_response"
 	}

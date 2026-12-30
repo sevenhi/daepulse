@@ -212,7 +212,7 @@ export function StudioPage({
   }, [qStatus?.running, loadCandidateAndReadiness, loadQualityAndScores]);
 
   const currentMode: 'manual' | 'auto_safe' =
-    report?.publish_mode === 'auto_safe' ? 'auto_safe' : 'manual';
+    (policyLoaded && policy ? policy.publish_mode : report?.publish_mode) === 'auto_safe' ? 'auto_safe' : 'manual';
 
   const handleModeChange = async (mode: 'manual' | 'auto_safe') => {
     if (!adminUnlocked) {

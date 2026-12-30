@@ -396,6 +396,7 @@ func (m *Manager) PublicPolicy() PublicPolicy {
 		Timezone:               p.Timezone,
 		EvidenceTier:           rawTier,
 		EvidenceGeneration:     p.EvidenceGeneration,
+		AuthRevision:           p.AuthRevision,
 		EvidenceTierConfirmed:  p.EvidenceTierConfirmed,
 		EvidenceCapabilityNote: note,
 		Warnings:               PolicyWarnings(p, time.Now()),

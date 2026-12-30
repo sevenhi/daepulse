@@ -201,6 +201,38 @@ func TestSliceBBuiltinReachabilityFixedEndpointsNoCredentialsAndAllFivePass(t *t
 		t.Fatalf("rate limiter did not visibly pace requests: elapsed=%v", elapsed)
 	}
 
+	// Use actual five-service TLS responses for three peak windows and an
+	// independent repeat, without making any external connections.
+	pol := sliceAPolicy()
+	pol.EvidenceTier = EvidenceTierBuiltinReachability
+	pol.EvidenceTierConfirmed = true
+	startAt := time.Date(2026, 12, 25, 11, 30, 0, 0, time.UTC)
+	var score NodeScore
+	for i := 0; i < 4; i++ {
+		if i > 0 {
+			report = probeBuiltinReachabilityWithClient(context.Background(), client, fixedBuiltinServiceSpecs, cfg)
+		}
+		at := startAt.Add(time.Duration(min(i, 2)) * time.Hour)
+		if i == 3 {
+			at = at.Add(5 * time.Minute)
+		}
+		obs := sliceBBuiltinObs(pol, at, sliceABinding(), "session", report)
+		if i == 3 {
+			score.ApplyAIRecheck(&obs)
+		} else if i == 0 {
+			score = ApplyObservation(nil, obs, pol)
+		} else {
+			score = ApplyObservation(&score, obs, pol)
+		}
+		score.RefreshEvidenceWithPolicy(at, pol)
+		if a := score.Evidence["ai_service"]; a.Windows != min(i+1, 3) || (i >= 2 && (!a.Ready || !a.Peak)) {
+			t.Fatalf("round %d: %+v", i, a)
+		}
+	}
+	if score.AIRepeat != "passed" || !BuiltinReachabilityAllPassing(score.BuiltinRepeatChecks) {
+		t.Fatal("formal repeat failed")
+	}
+
 	checks := map[string]bool{}
 	for name, r := range report.Services {
 		checks[name] = r.Reachable
@@ -383,14 +415,14 @@ func TestSliceBBuiltinReachabilityPerServiceAllowlistsNotStatusOnly(t *testing.T
 	}
 	// Direct HTML validator checks for the other services.
 	gValidator := validateBuiltinHTML([]string{"gemini"})
-	if ok, reason := gValidator(200, http.Header{"Content-Type": []string{"text/html"}}, []byte("<!doctype html><html><head><title>Gemini</title></head><body>Ask Gemini</body></html>"), "text/html"); !ok {
+	if ok, reason := gValidator(200, http.Header{"Content-Type": []string{"text/html"}}, []byte("<!doctype html><html><head><title>Gemini</title></head><body><button>Ask <span>Gemini</span></button></body></html>"), "text/html"); !ok {
 		t.Fatalf("gemini allowlist failed: %s", reason)
 	}
 	if ok, reason := gValidator(200, http.Header{"Content-Type": []string{"text/html"}}, []byte("<!doctype html><html><head><title>Other</title></head><body>Other</body></html>"), "text/html"); ok || reason != "unexpected_response" {
 		t.Fatalf("gemini unknown HTML page must fail: ok=%v reason=%q", ok, reason)
 	}
 	cValidator := validateBuiltinHTML([]string{"claude", "anthropic"})
-	if ok, reason := cValidator(200, http.Header{"Content-Type": []string{"text/html"}}, []byte("<!doctype html><html><head><title>Claude</title></head><body>Message Claude</body></html>"), "text/html"); !ok {
+	if ok, reason := cValidator(200, http.Header{"Content-Type": []string{"text/html"}}, []byte("<!doctype html><html><head><title>Claude</title></head><body><a href='/chat'>Message Claude</a></body></html>"), "text/html"); !ok {
 		t.Fatalf("claude allowlist failed: %s", reason)
 	}
 	if ok, reason := cValidator(200, http.Header{"Content-Type": []string{"text/html"}}, []byte("<!doctype html><html><head><title>Claude</title></head><body>Claude truncated"), "text/html"); ok || reason != "truncated_response" {

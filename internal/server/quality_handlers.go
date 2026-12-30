@@ -126,6 +126,7 @@ func (s *Server) handleQualityGetPolicy(w http.ResponseWriter, r *http.Request) 
 }
 
 type updateQualityPolicyReq struct {
+	ExpectedAuthRevision       *uint64   `json:"expected_auth_revision"`
 	ExpectedTier               *string   `json:"expected_evidence_tier"`
 	ExpectedGeneration         *uint64   `json:"expected_evidence_generation"`
 	Enabled                    *bool     `json:"enabled"`
@@ -179,8 +180,8 @@ func (s *Server) handleQualityPutPolicy(w http.ResponseWriter, r *http.Request) 
 		confirming := req.ConfirmBuiltinReachability != nil && *req.ConfirmBuiltinReachability
 		enabling := req.PublishMode != nil && strings.TrimSpace(*req.PublishMode) == "auto_safe"
 		builtin := targetTier == quality.EvidenceTierBuiltinReachability
-		if confirming || (builtin && (tierProvided || enabling)) || req.ExpectedTier != nil || req.ExpectedGeneration != nil {
-			if req.ExpectedTier == nil || req.ExpectedGeneration == nil || *req.ExpectedTier != strings.TrimSpace(pol.EvidenceTier) || *req.ExpectedGeneration != pol.EvidenceGeneration || (confirming && !builtin) {
+		if confirming || (builtin && (tierProvided || enabling)) || req.ExpectedTier != nil || req.ExpectedGeneration != nil || req.ExpectedAuthRevision != nil {
+			if req.ExpectedAuthRevision == nil || *req.ExpectedAuthRevision != pol.AuthRevision || req.ExpectedTier == nil || req.ExpectedGeneration == nil || *req.ExpectedTier != strings.TrimSpace(pol.EvidenceTier) || *req.ExpectedGeneration != pol.EvidenceGeneration || (confirming && !builtin) {
 				return conflict
 			}
 		}
