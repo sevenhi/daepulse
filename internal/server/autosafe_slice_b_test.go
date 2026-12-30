@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -328,6 +329,93 @@ func TestSliceBPolicyPutExplicitBuiltinConfirmationAndNoSilentDowngrade(t *testi
 	}
 	if st := srv.studio.State().Get(); !st.AutoPaused || st.AutoPauseReason != "manual-hold" {
 		t.Fatalf("all policy updates must keep AutoPaused untouched: %+v", st)
+	}
+}
+
+func TestSliceBPolicyPutAtomicConcurrentSaveVsRevokeNeverResurrects(t *testing.T) {
+	srv, cfg := newSliceBServer(t)
+	h := srv.Handler()
+	admin := cfg.Auth.AdminToken
+
+	scenarios := []struct {
+		name            string
+		payload         string
+		wantScheduleInt int
+		wantAnchor      string
+		wantEnabled     bool
+	}{
+		{
+			name:            "schedule_save_vs_revoke",
+			payload:         `{"schedule_mode":"interval","schedule_interval_h":12,"schedule_anchor_hhmm":"04:00","timezone":"Asia/Shanghai"}`,
+			wantScheduleInt: 12,
+			wantAnchor:      "04:00",
+			wantEnabled:     true,
+		},
+		{
+			name:            "disable_save_vs_revoke",
+			payload:         `{"enabled":false}`,
+			wantScheduleInt: 6,
+			wantAnchor:      "02:30",
+			wantEnabled:     false,
+		},
+	}
+	for _, sc := range scenarios {
+		t.Run(sc.name, func(t *testing.T) {
+			for round := 0; round < 8; round++ {
+				seed := sliceBBuiltinPolicySeed()
+				seed.Enabled = true
+				seed.PublishMode = "auto_safe"
+				seed.EvidenceTier = quality.EvidenceTierBuiltinReachability
+				seed.EvidenceTierConfirmed = true
+				seed.ScheduleMode = "interval"
+				seed.ScheduleIntervalH = 6
+				seed.ScheduleAnchorHHMM = "02:30"
+				seed.Timezone = "Asia/Shanghai"
+				seed.BlackoutWindows = []string{}
+				if err := srv.quality.Store().SavePolicy(seed); err != nil {
+					t.Fatal(err)
+				}
+				start := make(chan struct{})
+				type result struct {
+					code int
+					body string
+				}
+				results := make(chan result, 2)
+				var wg sync.WaitGroup
+				wg.Add(2)
+				go func() {
+					defer wg.Done()
+					<-start
+					code, body := sliceBHTTP(t, h, http.MethodPut, "/api/quality/policy", admin, sc.payload)
+					results <- result{code: code, body: body}
+				}()
+				go func() {
+					defer wg.Done()
+					<-start
+					code, body := sliceBHTTP(t, h, http.MethodPut, "/api/quality/policy", admin,
+						`{"evidence_tier":"monitor_streaming","publish_mode":"manual"}`)
+					results <- result{code: code, body: body}
+				}()
+				close(start)
+				wg.Wait()
+				close(results)
+				for res := range results {
+					if res.code != http.StatusOK {
+						t.Fatalf("round %d concurrent PUT expected 200, got %d (%s)", round, res.code, res.body)
+					}
+				}
+				got := srv.quality.Store().Policy()
+				if got.EvidenceTier != quality.EvidenceTierMonitorStreaming || got.EvidenceTierConfirmed || got.PublishMode != "manual" {
+					t.Fatalf("round %d stale save resurrected revoked tier/confirmation/publish_mode: %+v", round, got)
+				}
+				if got.ScheduleIntervalH != sc.wantScheduleInt || got.ScheduleAnchorHHMM != sc.wantAnchor {
+					t.Fatalf("round %d schedule fields lost: %+v", round, got)
+				}
+				if got.Enabled != sc.wantEnabled {
+					t.Fatalf("round %d enabled=%v want %v: %+v", round, got.Enabled, sc.wantEnabled, got)
+				}
+			}
+		})
 	}
 }
 

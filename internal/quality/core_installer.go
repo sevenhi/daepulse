@@ -341,12 +341,14 @@ func (ci *CoreInstaller) SwitchCore(coreType, corePath string) error {
 	if err != nil {
 		return fmt.Errorf("计算 SHA-256 失败: %w", err)
 	}
-	pol := ci.store.Policy()
-	pol.CoreType = ct
-	pol.CorePath = p
-	pol.CoreSHA256 = sha
-	pol.Enabled = true
-	return ci.store.SavePolicy(pol)
+	_, err = ci.store.UpdatePolicy(func(pol *Policy) error {
+		pol.CoreType = ct
+		pol.CorePath = p
+		pol.CoreSHA256 = sha
+		pol.Enabled = true
+		return nil
+	})
+	return err
 }
 
 // Install binds a verified local core or downloads & SHA-256 checks an official release.
@@ -415,23 +417,24 @@ func (ci *CoreInstaller) Install(ctx context.Context, req InstallCoreRequest) er
 	}
 
 	ci.setProgress("保存配置", 95, "", true)
-	pol := ci.store.Policy()
-	pol.CoreType = coreType
-	pol.CorePath = corePath
-	pol.CoreSHA256 = coreSHA
-	if req.Mirror != "" {
-		pol.DownloadMirror = strings.TrimSpace(req.Mirror)
-	}
-	if req.ProxyURL != "" {
-		pol.DownloadProxy = strings.TrimSpace(req.ProxyURL)
-	}
-	if strings.TrimSpace(req.SubStoreURL) != "" {
-		pol.SubStoreURL = strings.TrimSpace(req.SubStoreURL)
-	}
-	if req.EnableQuality {
-		pol.Enabled = true
-	}
-	if err := ci.store.SavePolicy(pol); err != nil {
+	if _, err := ci.store.UpdatePolicy(func(pol *Policy) error {
+		pol.CoreType = coreType
+		pol.CorePath = corePath
+		pol.CoreSHA256 = coreSHA
+		if req.Mirror != "" {
+			pol.DownloadMirror = strings.TrimSpace(req.Mirror)
+		}
+		if req.ProxyURL != "" {
+			pol.DownloadProxy = strings.TrimSpace(req.ProxyURL)
+		}
+		if strings.TrimSpace(req.SubStoreURL) != "" {
+			pol.SubStoreURL = strings.TrimSpace(req.SubStoreURL)
+		}
+		if req.EnableQuality {
+			pol.Enabled = true
+		}
+		return nil
+	}); err != nil {
 		return fail(fmt.Errorf("保存策略失败: %w", err))
 	}
 	ci.setProgress("已完成", 100, "", false)

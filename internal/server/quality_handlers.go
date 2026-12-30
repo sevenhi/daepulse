@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"sort"
@@ -157,117 +158,132 @@ func (s *Server) handleQualityPutPolicy(w http.ResponseWriter, r *http.Request) 
 		writeJSON(w, http.StatusBadRequest, map[string]any{"detail": "请求参数无效"})
 		return
 	}
-	pol := s.quality.Store().Policy()
-	oldRawTier := strings.TrimSpace(pol.EvidenceTier)
-	oldConfirmed := pol.EvidenceTierConfirmed
-	oldPublishMode := pol.PublishMode
 	tierProvided := req.EvidenceTier != nil
-	if req.Enabled != nil {
-		pol.Enabled = *req.Enabled
+	var rejectDetail string
+	errPolicyUpdateRejected := errors.New("policy update rejected")
+	reject := func(detail string) error {
+		rejectDetail = detail
+		return errPolicyUpdateRejected
 	}
-	if req.SubStoreURL != nil {
-		v := strings.TrimSpace(*req.SubStoreURL)
-		if v != "" && !strings.HasPrefix(v, "http://") && !strings.HasPrefix(v, "https://") {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"detail": "订阅地址必须以 http:// 或 https:// 开头"})
-			return
+	pol, err := s.quality.Store().UpdatePolicy(func(pol *quality.Policy) error {
+		oldRawTier := strings.TrimSpace(pol.EvidenceTier)
+		oldConfirmed := pol.EvidenceTierConfirmed
+		oldPublishMode := pol.PublishMode
+		if req.Enabled != nil {
+			pol.Enabled = *req.Enabled
 		}
-		pol.SubStoreURL = v
-	}
-	if req.DownloadMirror != nil {
-		pol.DownloadMirror = strings.TrimSpace(*req.DownloadMirror)
-	}
-	if req.DownloadProxy != nil {
-		pol.DownloadProxy = strings.TrimSpace(*req.DownloadProxy)
-	}
-	if req.BypassDSCP != nil {
-		pol.BypassDSCP = *req.BypassDSCP
-	}
-	if req.BatchSize != nil {
-		pol.BatchSize = *req.BatchSize
-	}
-	if req.ScheduleMode != nil {
-		pol.ScheduleMode = strings.TrimSpace(*req.ScheduleMode)
-	}
-	if req.ScheduleWeekdays != nil {
-		pol.ScheduleWeekdays = *req.ScheduleWeekdays
-	}
-	if req.ScheduleTimeHHMM != nil {
-		pol.ScheduleTimeHHMM = strings.TrimSpace(*req.ScheduleTimeHHMM)
-	}
-	if req.ScheduleIntervalH != nil {
-		pol.ScheduleIntervalH = *req.ScheduleIntervalH
-	}
-	if req.ScheduleAnchorHHMM != nil {
-		pol.ScheduleAnchorHHMM = strings.TrimSpace(*req.ScheduleAnchorHHMM)
-	}
-	if req.Timezone != nil {
-		pol.Timezone = strings.TrimSpace(*req.Timezone)
-	}
-	if req.EvidenceTier != nil {
-		pol.EvidenceTier = strings.TrimSpace(*req.EvidenceTier)
-	}
-	if req.BlackoutWindows != nil {
-		pol.BlackoutWindows = *req.BlackoutWindows
-	}
-	if req.PublishMode != nil {
-		pol.PublishMode = strings.TrimSpace(*req.PublishMode)
-	}
-	if req.ExcludedAICountries != nil {
-		pol.ExcludedAICountries = *req.ExcludedAICountries
-	}
-	if req.PinnedAINodes != nil {
-		pol.PinnedAINodes = *req.PinnedAINodes
-	}
-	if req.MinScoreDelta != nil {
-		pol.MinScoreDelta = *req.MinScoreDelta
-	}
-	if req.ReplaceAfterFails != nil {
-		pol.ReplaceAfterFails = *req.ReplaceAfterFails
-	}
-	if req.EnableSpeedTest != nil {
-		pol.EnableSpeedTest = *req.EnableSpeedTest
-	}
-	// Evidence tier is an explicit, fail-closed choice. Unknown tiers are
-	// rejected; builtin_reachability (which only proves anonymous reachability
-	// and always records StreamDone=false) requires an explicit admin
-	// acknowledgement in the request that selects, saves or enables it for
-	// auto_safe. Ordinary updates never backfill confirmation, downgrade a
-	// policy, switch publish_mode or clear AutoPaused.
-	newRawTier := strings.TrimSpace(pol.EvidenceTier)
-	switch newRawTier {
-	case "", quality.EvidenceTierMonitorStreaming, quality.EvidenceTierBuiltinReachability:
-	default:
-		if tierProvided {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"detail": "不支持的证据等级（evidence_tier），仅支持 monitor_streaming 或 builtin_reachability"})
-			return
+		if req.SubStoreURL != nil {
+			v := strings.TrimSpace(*req.SubStoreURL)
+			if v != "" && !strings.HasPrefix(v, "http://") && !strings.HasPrefix(v, "https://") {
+				return reject("订阅地址必须以 http:// 或 https:// 开头")
+			}
+			pol.SubStoreURL = v
 		}
-		// An already-persisted unknown tier (for example from a newer version)
-		// must be preserved verbatim by unrelated updates such as schedule-only
-		// saves. It remains fail-closed: auto-publish stays blocked until an
-		// admin explicitly selects a supported tier.
-	}
-	confirmBuiltin := req.ConfirmBuiltinReachability != nil && *req.ConfirmBuiltinReachability
-	if req.ConfirmBuiltinReachability != nil && !*req.ConfirmBuiltinReachability && newRawTier == quality.EvidenceTierBuiltinReachability {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"detail": "选择 builtin_reachability 必须勾选确认：该等级仅证明 5 项服务匿名可达（StreamDone 恒为 false），不代表登录、模型调用或流式响应"})
-		return
-	}
-	if newRawTier == quality.EvidenceTierBuiltinReachability {
-		newSelect := oldRawTier != quality.EvidenceTierBuiltinReachability || req.EvidenceTier != nil && !oldConfirmed
-		enableAutoSafe := pol.PublishMode == "auto_safe" &&
-			(!oldConfirmed || oldRawTier != quality.EvidenceTierBuiltinReachability || oldPublishMode != "auto_safe")
-		if (newSelect || enableAutoSafe) && !confirmBuiltin {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"detail": "选择或启用 builtin_reachability 自动发布需要显式确认字段 confirm_builtin_reachability=true（仅证明匿名可达，StreamDone 恒为 false）"})
-			return
+		if req.DownloadMirror != nil {
+			pol.DownloadMirror = strings.TrimSpace(*req.DownloadMirror)
 		}
-		if confirmBuiltin {
-			pol.EvidenceTierConfirmed = true
-		} else if oldRawTier != quality.EvidenceTierBuiltinReachability {
+		if req.DownloadProxy != nil {
+			pol.DownloadProxy = strings.TrimSpace(*req.DownloadProxy)
+		}
+		if req.BypassDSCP != nil {
+			pol.BypassDSCP = *req.BypassDSCP
+		}
+		if req.BatchSize != nil {
+			pol.BatchSize = *req.BatchSize
+		}
+		if req.ScheduleMode != nil {
+			pol.ScheduleMode = strings.TrimSpace(*req.ScheduleMode)
+		}
+		if req.ScheduleWeekdays != nil {
+			pol.ScheduleWeekdays = *req.ScheduleWeekdays
+		}
+		if req.ScheduleTimeHHMM != nil {
+			pol.ScheduleTimeHHMM = strings.TrimSpace(*req.ScheduleTimeHHMM)
+		}
+		if req.ScheduleIntervalH != nil {
+			pol.ScheduleIntervalH = *req.ScheduleIntervalH
+		}
+		if req.ScheduleAnchorHHMM != nil {
+			pol.ScheduleAnchorHHMM = strings.TrimSpace(*req.ScheduleAnchorHHMM)
+		}
+		if req.Timezone != nil {
+			pol.Timezone = strings.TrimSpace(*req.Timezone)
+		}
+		if req.EvidenceTier != nil {
+			pol.EvidenceTier = strings.TrimSpace(*req.EvidenceTier)
+		}
+		if req.BlackoutWindows != nil {
+			pol.BlackoutWindows = *req.BlackoutWindows
+		}
+		if req.PublishMode != nil {
+			pol.PublishMode = strings.TrimSpace(*req.PublishMode)
+		}
+		if req.ExcludedAICountries != nil {
+			pol.ExcludedAICountries = *req.ExcludedAICountries
+		}
+		if req.PinnedAINodes != nil {
+			pol.PinnedAINodes = *req.PinnedAINodes
+		}
+		if req.MinScoreDelta != nil {
+			pol.MinScoreDelta = *req.MinScoreDelta
+		}
+		if req.ReplaceAfterFails != nil {
+			pol.ReplaceAfterFails = *req.ReplaceAfterFails
+		}
+		if req.EnableSpeedTest != nil {
+			pol.EnableSpeedTest = *req.EnableSpeedTest
+		}
+		// Timezone is validated against the merged policy inside the store lock.
+		// Empty timezone remains the explicit legacy-local fallback.
+		if tz := strings.TrimSpace(pol.Timezone); tz != "" {
+			if res := quality.ResolvePolicyLocation(*pol); !res.Valid {
+				return reject(fmt.Sprintf("无效的时区（timezone）: %s", tz))
+			}
+		}
+		// Evidence tier is an explicit, fail-closed choice. Unknown tiers are
+		// rejected; builtin_reachability (which only proves anonymous reachability
+		// and always records StreamDone=false) requires an explicit admin
+		// acknowledgement in the request that selects, saves or enables it for
+		// auto_safe. Ordinary updates never backfill confirmation, downgrade a
+		// policy, switch publish_mode or clear AutoPaused.
+		newRawTier := strings.TrimSpace(pol.EvidenceTier)
+		switch newRawTier {
+		case "", quality.EvidenceTierMonitorStreaming, quality.EvidenceTierBuiltinReachability:
+		default:
+			if tierProvided {
+				return reject("不支持的证据等级（evidence_tier），仅支持 monitor_streaming 或 builtin_reachability")
+			}
+			// An already-persisted unknown tier (for example from a newer version)
+			// must be preserved verbatim by unrelated updates such as schedule-only
+			// saves. It remains fail-closed: auto-publish stays blocked until an
+			// admin explicitly selects a supported tier.
+		}
+		confirmBuiltin := req.ConfirmBuiltinReachability != nil && *req.ConfirmBuiltinReachability
+		if req.ConfirmBuiltinReachability != nil && !*req.ConfirmBuiltinReachability && newRawTier == quality.EvidenceTierBuiltinReachability {
+			return reject("选择 builtin_reachability 必须勾选确认：该等级仅证明 5 项服务匿名可达（StreamDone 恒为 false），不代表登录、模型调用或流式响应")
+		}
+		if newRawTier == quality.EvidenceTierBuiltinReachability {
+			newSelect := oldRawTier != quality.EvidenceTierBuiltinReachability || req.EvidenceTier != nil && !oldConfirmed
+			enableAutoSafe := pol.PublishMode == "auto_safe" &&
+				(!oldConfirmed || oldRawTier != quality.EvidenceTierBuiltinReachability || oldPublishMode != "auto_safe")
+			if (newSelect || enableAutoSafe) && !confirmBuiltin {
+				return reject("选择或启用 builtin_reachability 自动发布需要显式确认字段 confirm_builtin_reachability=true（仅证明匿名可达，StreamDone 恒为 false）")
+			}
+			if confirmBuiltin {
+				pol.EvidenceTierConfirmed = true
+			} else if oldRawTier != quality.EvidenceTierBuiltinReachability {
+				pol.EvidenceTierConfirmed = false
+			}
+		} else {
 			pol.EvidenceTierConfirmed = false
 		}
-	} else {
-		pol.EvidenceTierConfirmed = false
-	}
-	if err := s.quality.Store().SavePolicy(pol); err != nil {
+		return nil
+	})
+	if err != nil {
+		if errors.Is(err, errPolicyUpdateRejected) {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"detail": rejectDetail})
+			return
+		}
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"detail": err.Error()})
 		return
 	}

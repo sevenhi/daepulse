@@ -1,8 +1,10 @@
 package quality
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -176,6 +178,136 @@ func TestSliceBBuiltinProbeRejectsFalsePositiveCounterexamplesIndividually(t *te
 	}
 	if ok, reason := validateBuiltinCloudCode(200, jsonHeader, []byte(`{"status":"healthy"}`), "application/json"); !ok {
 		t.Fatalf("valid cloud 200 rejected: %s", reason)
+	}
+}
+
+func TestSliceBFormalBuiltinSamplingAndRecheckRejectStructuredContradictions(t *testing.T) {
+	pol := sliceAPolicy()
+	pol.EvidenceTier = EvidenceTierBuiltinReachability
+	pol.EvidenceTierConfirmed = true
+	binding := sliceABinding()
+	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	token := "formal-contradiction-token"
+
+	type formalCase struct {
+		name       string
+		host       string
+		service    string
+		statusCode int
+		contentTyp string
+		body       string
+	}
+	cases := []formalCase{
+		{
+			name: "brand_title_service_unavailable", host: "gemini.google.com", service: "Gemini",
+			statusCode: http.StatusOK, contentTyp: "text/html; charset=utf-8",
+			body: `<!doctype html><html><head><title>Gemini</title></head><body><h1>Service Unavailable</h1><p>Gemini is temporarily unavailable</p></body></html>`,
+		},
+		{
+			name: "brand_title_access_denied_tag_split", host: "gemini.google.com", service: "Gemini",
+			statusCode: http.StatusOK, contentTyp: "text/html; charset=utf-8",
+			body: `<!doctype html><html><head><title>Gemini</title></head><body><p>Access <b>denied</b> - Gemini</p></body></html>`,
+		},
+		{
+			name: "openai_401_invalid_request_missing_key_insufficient_quota", host: "api.openai.com", service: "OpenAI",
+			statusCode: http.StatusUnauthorized, contentTyp: "application/json",
+			body: `{"error":{"message":"Missing API key","type":"invalid_request_error","code":"insufficient_quota"}}`,
+		},
+		{
+			name: "openai_200_list_with_null_model", host: "api.openai.com", service: "OpenAI",
+			statusCode: http.StatusOK, contentTyp: "application/json",
+			body: `{"object":"list","data":[null]}`,
+		},
+		{
+			name: "cloudcode_200_ok_true_ready_false_status_down", host: "daily-cloudcode-pa.googleapis.com", service: "Cloud Code",
+			statusCode: http.StatusOK, contentTyp: "application/json",
+			body: `{"ok":true,"ready":false,"status":"down"}`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Host == tc.host {
+					w.Header().Set("Content-Type", tc.contentTyp)
+					w.WriteHeader(tc.statusCode)
+					_, _ = io.WriteString(w, tc.body)
+					return
+				}
+				switch r.Host {
+				case "chatgpt.com":
+					w.Header().Set("Content-Type", "text/html; charset=utf-8")
+					_, _ = io.WriteString(w, sliceBHTMLChatGPT)
+				case "api.openai.com":
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusUnauthorized)
+					_, _ = io.WriteString(w, sliceBOpenAIAuth)
+				case "gemini.google.com":
+					w.Header().Set("Content-Type", "text/html; charset=utf-8")
+					_, _ = io.WriteString(w, sliceBHTMLGemini)
+				case "daily-cloudcode-pa.googleapis.com":
+					w.Header().Set("Content-Type", "application/json; charset=utf-8")
+					w.WriteHeader(http.StatusNotFound)
+					_, _ = io.WriteString(w, sliceBCloud404)
+				case "claude.ai":
+					w.Header().Set("Content-Type", "text/html; charset=utf-8")
+					_, _ = io.WriteString(w, sliceBHTMLClaude)
+				default:
+					http.Error(w, "unexpected host", http.StatusBadRequest)
+				}
+			})
+			_, client := sliceBStartTLSServer(t, handler, sliceBAllHosts, nil)
+			cfg := builtinProbeConfig{Timeout: 2 * time.Second, Concurrency: 1, Retries: 0, BodyLimit: builtinReachabilityBodyLimit}
+			report := probeBuiltinReachabilityWithClient(context.Background(), client, fixedBuiltinServiceSpecs, cfg)
+			if report.AllReachable || report.StreamDone {
+				t.Fatalf("formal report must fail closed with StreamDone=false: %+v", report)
+			}
+			svc := report.Services[tc.service]
+			if svc.Reachable || svc.Reason == "" || svc.Reason == "ok" {
+				t.Fatalf("formal sampling must reject %s: %+v", tc.service, svc)
+			}
+			// The same formal report is the sole input to business-window
+			// summarization, observation application and same-round recheck.
+			obs := sliceBBuiltinObs(pol, now, binding, token, report)
+			if obs.AIReady || obs.Checks[tc.service] {
+				t.Fatalf("observation must carry failed service check: %+v", obs.Checks)
+			}
+			n := ApplyObservation(nil, obs, pol)
+			n.RefreshEvidenceWithPolicy(now, pol)
+			if n.Evidence["ai_service"].Windows != 0 || n.BusinessReady {
+				t.Fatalf("rejected counterexample counted %d windows / business ready=%v: %+v business=%+v",
+					n.Evidence["ai_service"].Windows, n.BusinessReady, n.Evidence["ai_service"], n.Business["ai_service"])
+			}
+			for _, w := range n.Business["ai_service"] {
+				if w.Status == "ok" {
+					t.Fatalf("rejected counterexample produced an ok window: %+v", w)
+				}
+			}
+
+			// Build a clean prior-round score and run the recheck path against
+			// the failed formal observation (both raw and with forged AIReady).
+			cleanReport := sliceBBuiltinReport(now.Add(-time.Hour), "", "")
+			cleanObs := sliceBBuiltinObs(pol, now.Add(-time.Hour), binding, token, cleanReport)
+			prev := ApplyObservation(nil, cleanObs, pol)
+			prev.EvidenceTier = EvidenceTierBuiltinReachability
+			prev.Checks = map[string]bool{}
+			for name, ok := range cleanObs.Checks {
+				prev.Checks[name] = ok
+			}
+			if !BuiltinReachabilityAllPassing(prev.Checks) {
+				t.Fatalf("clean checks fixture wrong: %+v", prev.Checks)
+			}
+			prev.ExitHash, prev.CountryCF, prev.CountryIPInfo, prev.ASN = obs.ExitHash, obs.CountryCF, obs.CountryIPInfo, obs.ASN
+			prev.AIReady = true
+			if got := repeatStatus(prev, obs); got != "failed" {
+				t.Fatalf("same-round recheck must fail on counterexample, got %q", got)
+			}
+			forgedObs := obs
+			forgedObs.AIReady = true
+			if got := repeatStatus(prev, forgedObs); got != "failed" {
+				t.Fatalf("same-round recheck must fail on failed builtin checks even with AIReady=true, got %q", got)
+			}
+		})
 	}
 }
 

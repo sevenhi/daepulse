@@ -88,6 +88,16 @@ func verifiedScores(store *quality.Store, live string, nodes []subscriptions.Par
 	return mappedScores(store, live, nodes, now, 24*time.Hour, true)
 }
 func mappedScores(store *quality.Store, live string, nodes []subscriptions.ParsedNode, now time.Time, maxAge time.Duration, verify bool) []quality.NodeScore {
+	return mappedScoresWithRunCheck(store, live, nodes, now, maxAge, verify, true)
+}
+
+// mappedScoresWithRunCheck shares identity, credential-binding and freshness
+// validation with mappedScores. When requireSucceededRun is false (read-only
+// historical monitor diagnostics only), it still requires a live alias match,
+// a unique source identity, a matching credential binding and a fresh score,
+// but does not require the score to belong to the latest succeeded run. It must
+// never be used to admit current candidates or count current windows.
+func mappedScoresWithRunCheck(store *quality.Store, live string, nodes []subscriptions.ParsedNode, now time.Time, maxAge time.Duration, verify, requireSucceededRun bool) []quality.NodeScore {
 	key := displayURIKey
 	start, end, ok := findBlockBounds(live, "node")
 	if !ok {
@@ -117,8 +127,12 @@ func mappedScores(store *quality.Store, live string, nodes []subscriptions.Parse
 		sources[key(n.OriginalURI)]++
 	}
 	runs := store.RunIndex()
-	if len(runs) == 0 || runs[0].Status != "succeeded" {
-		return nil
+	currentRunID := ""
+	if requireSucceededRun {
+		if len(runs) == 0 || runs[0].Status != "succeeded" {
+			return nil
+		}
+		currentRunID = runs[0].ID
 	}
 	scores := store.ScoresMap()
 	var result []quality.NodeScore
@@ -129,7 +143,7 @@ func mappedScores(store *quality.Store, live string, nodes []subscriptions.Parse
 			continue
 		}
 		score, ok := scores[n.Name]
-		if !ok || score.Binding == "" || score.RunID != runs[0].ID || score.Binding != store.Binding(quality.FeedNode{SourceID: n.SourceID, URI: n.OriginalURI, Proto: n.Proto, Server: n.Server, Port: n.Port, Raw: n.ClashMap}) {
+		if !ok || score.Binding == "" || (requireSucceededRun && score.RunID != currentRunID) || score.Binding != store.Binding(quality.FeedNode{SourceID: n.SourceID, URI: n.OriginalURI, Proto: n.Proto, Server: n.Server, Port: n.Port, Raw: n.ClashMap}) {
 			continue
 		}
 		at, err := time.Parse(time.RFC3339, score.LastCheckedAt)

@@ -239,15 +239,48 @@ func (s *Store) loadPolicy() {
 	}
 }
 
+func clonePolicy(p Policy) Policy {
+	cp := p
+	cp.ScheduleWeekdays = append([]int(nil), p.ScheduleWeekdays...)
+	cp.BlackoutWindows = append([]string(nil), p.BlackoutWindows...)
+	cp.ExcludedAICountries = append([]string(nil), p.ExcludedAICountries...)
+	cp.PinnedAINodes = append([]string(nil), p.PinnedAINodes...)
+	return cp
+}
+
 func (s *Store) Policy() Policy {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	cp := s.policy
-	cp.ScheduleWeekdays = append([]int(nil), s.policy.ScheduleWeekdays...)
-	cp.BlackoutWindows = append([]string(nil), s.policy.BlackoutWindows...)
-	cp.ExcludedAICountries = append([]string(nil), s.policy.ExcludedAICountries...)
-	cp.PinnedAINodes = append([]string(nil), s.policy.PinnedAINodes...)
-	return cp
+	return clonePolicy(s.policy)
+}
+
+// UpdatePolicy atomically reads the latest policy under the store write lock,
+// applies fn to a private copy, normalizes and advances EvidenceGeneration from
+// the latest persisted generation, then writes and publishes the result. If fn
+// returns an error (validation rejection), nothing is written or published.
+func (s *Store) UpdatePolicy(fn func(*Policy) error) (Policy, error) {
+	if fn == nil {
+		return Policy{}, errors.New("nil policy update")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p := clonePolicy(s.policy)
+	if err := fn(&p); err != nil {
+		return Policy{}, err
+	}
+	p.Normalize()
+	prevGen := evidenceGenerationForPolicy(s.policy)
+	if strings.TrimSpace(p.EvidenceTier) != strings.TrimSpace(s.policy.EvidenceTier) {
+		p.EvidenceGeneration = prevGen + 1
+	} else {
+		p.EvidenceGeneration = prevGen
+	}
+	if err := writeJSONAtomic(s.policyPath, p); err != nil {
+		return Policy{}, err
+	}
+	s.policy = clonePolicy(p)
+	s.policyRev++
+	return clonePolicy(p), nil
 }
 
 func (s *Store) SavePolicy(p Policy) error {
@@ -263,7 +296,7 @@ func (s *Store) SavePolicy(p Policy) error {
 	if err := writeJSONAtomic(s.policyPath, p); err != nil {
 		return err
 	}
-	s.policy = p
+	s.policy = clonePolicy(p)
 	s.policyRev++
 	return nil
 }

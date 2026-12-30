@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"html"
 	"io"
 	"mime"
 	"net/http"
@@ -169,6 +170,13 @@ var builtinChallengeMarkers = []string{
 	"turnstile",
 }
 
+var builtinUnavailableMarkers = []string{
+	"service unavailable",
+	"service_unavailable",
+	"service is unavailable",
+	"temporarily unavailable",
+}
+
 var builtinForbiddenMarkers = []string{
 	"access denied",
 	"access to this page has been denied",
@@ -222,6 +230,11 @@ func builtinTextReject(lower string) (string, bool) {
 			return "region_blocked", true
 		}
 	}
+	for _, m := range builtinUnavailableMarkers {
+		if strings.Contains(lower, m) {
+			return "unexpected_response", true
+		}
+	}
 	for _, m := range builtinForbiddenMarkers {
 		if strings.Contains(lower, m) {
 			return "access_denied", true
@@ -230,14 +243,49 @@ func builtinTextReject(lower string) (string, bool) {
 	return "", false
 }
 
+// builtinVisibleText removes markup tags and decodes entities so block phrases
+// split across inline tags (for example "Access <b>denied</b>") are detected
+// the same as plain text.
+func builtinVisibleText(raw string) string {
+	var b strings.Builder
+	inTag := false
+	for _, r := range raw {
+		switch {
+		case r == '<':
+			inTag = true
+			b.WriteByte(' ')
+		case r == '>' && inTag:
+			inTag = false
+			b.WriteByte(' ')
+		case !inTag:
+			b.WriteRune(r)
+		}
+	}
+	s := html.UnescapeString(b.String())
+	return strings.Join(strings.Fields(strings.ToLower(s)), " ")
+}
+
+func builtinTextRejectAny(raw string) (string, bool) {
+	if reason, bad := builtinTextReject(strings.ToLower(raw)); bad {
+		return reason, true
+	}
+	visible := builtinVisibleText(raw)
+	if visible != strings.ToLower(raw) {
+		if reason, bad := builtinTextReject(visible); bad {
+			return reason, true
+		}
+	}
+	return "", false
+}
+
 func builtinContentReject(body []byte) (string, bool) {
-	return builtinTextReject(strings.ToLower(string(body)))
+	return builtinTextRejectAny(string(body))
 }
 
 func builtinJSONValueReject(v any) (string, bool) {
 	switch x := v.(type) {
 	case string:
-		return builtinTextReject(strings.ToLower(x))
+		return builtinTextRejectAny(x)
 	case map[string]any:
 		for k, item := range x {
 			if reason, bad := builtinTextReject(strings.ToLower(k)); bad {
@@ -462,6 +510,18 @@ func validateBuiltinOpenAI(code int, header http.Header, body []byte, mediaType 
 		if typ != "invalid_request_error" && typ != "authentication_error" {
 			return false, "unexpected_response"
 		}
+		// A pure authentication rejection must not additionally carry quota,
+		// billing or capacity failure indicators; mixed bodies are ambiguous or
+		// contradictory and fail closed.
+		authLower := msgLower + " " + codeLower
+		if strings.Contains(authLower, "insufficient_quota") ||
+			strings.Contains(authLower, "insufficient quota") ||
+			strings.Contains(authLower, "quota") ||
+			strings.Contains(authLower, "billing") ||
+			strings.Contains(authLower, "exceeded") ||
+			strings.Contains(authLower, "rate limit") {
+			return false, "unexpected_response"
+		}
 		authSpecific := strings.Contains(codeLower, "api_key") ||
 			strings.Contains(codeLower, "authentication") ||
 			strings.Contains(codeLower, "unauthorized") ||
@@ -481,9 +541,30 @@ func validateBuiltinOpenAI(code int, header http.Header, body []byte, mediaType 
 			return false, "unexpected_response"
 		}
 		if obj["object"] == "list" {
-			if _, ok := obj["data"].([]any); ok {
-				return true, ""
+			data, ok := obj["data"].([]any)
+			if !ok {
+				return false, "unexpected_response"
 			}
+			for _, rawItem := range data {
+				item, ok := rawItem.(map[string]any)
+				if !ok || item == nil {
+					return false, "unexpected_response"
+				}
+				if _, hasErr := item["error"]; hasErr {
+					return false, "unexpected_response"
+				}
+				id, ok := item["id"].(string)
+				if !ok || strings.TrimSpace(id) == "" {
+					return false, "unexpected_response"
+				}
+				if objField, hasObject := item["object"]; hasObject {
+					modelObject, ok := objField.(string)
+					if !ok || !strings.EqualFold(strings.TrimSpace(modelObject), "model") {
+						return false, "unexpected_response"
+					}
+				}
+			}
+			return true, ""
 		}
 		return false, "unexpected_response"
 	default:
@@ -544,28 +625,43 @@ func validateBuiltinCloudCode(code int, header http.Header, body []byte, mediaTy
 		if errVal, hasErr := obj["error"]; hasErr && builtinNonEmptyJSONValue(errVal) {
 			return false, "unexpected_response"
 		}
+		// Every present health indicator must agree positive. Any negative,
+		// malformed or disagreeing status/ready/ok field rejects the response.
+		positive := false
 		if okVal, hasOK := obj["ok"]; hasOK {
 			b, ok := okVal.(bool)
 			if !ok || !b {
 				return false, "unexpected_response"
 			}
-			return true, ""
+			positive = true
 		}
 		if status, hasStatus := obj["status"]; hasStatus {
 			s, ok := status.(string)
 			if !ok || !builtinPositiveStatus(s) {
 				return false, "unexpected_response"
 			}
-			return true, ""
+			positive = true
 		}
 		if ready, hasReady := obj["ready"]; hasReady {
 			b, ok := ready.(bool)
 			if !ok || !b {
 				return false, "unexpected_response"
 			}
-			return true, ""
+			positive = true
 		}
-		return false, "unexpected_response"
+		for _, key := range []string{"healthy", "available"} {
+			if val, has := obj[key]; has {
+				b, ok := val.(bool)
+				if !ok || !b {
+					return false, "unexpected_response"
+				}
+				positive = true
+			}
+		}
+		if !positive {
+			return false, "unexpected_response"
+		}
+		return true, ""
 	default:
 		return false, "unexpected_status"
 	}

@@ -260,3 +260,70 @@ test('policy load failure disables save even when readiness succeeds; ready admi
     adminUnlocked: true, saving: false, policyLoaded: failed.policyOk, policyError: failed.policyError, hasPolicy: Boolean(failed.policy),
   }), false);
 });
+
+// Run the card's hooks in a real React root. Capture its JSX before host
+// rendering so node:test needs neither a browser nor a DOM dependency.
+for (const publish_mode of ['manual', 'auto_safe']) {
+  for (const checked of [true, false]) {
+    test(`card save in ${publish_mode}, standalone confirmation ${checked}`, async (t) => {
+      const { act, Children, isValidElement } = require('react');
+      const { createRoot } = require('react-dom/client');
+      const previous = global.window;
+      const previousAct = global.IS_REACT_ACT_ENVIRONMENT;
+      global.window = { HTMLIFrameElement: class {} };
+      global.IS_REACT_ACT_ENVIRONMENT = true;
+      t.after(() => {
+        act(() => root.unmount());
+        global.window = previous;
+        global.IS_REACT_ACT_ENVIRONMENT = previousAct;
+      });
+      const root = createRoot({
+        nodeType: 1, tagName: 'DIV', addEventListener() {},
+        ownerDocument: { addEventListener() {} },
+      });
+      const initial = { ...policy, publish_mode, evidence_tier_confirmed: false };
+      const saves = [];
+      let elements;
+      function Capture() {
+        elements = [];
+        function visit(child) {
+          if (!isValidElement(child)) return;
+          elements.push(child);
+          Children.forEach(child.props.children, visit);
+        }
+        visit(AutoSafeReadinessCard({
+          policy: initial, readiness: { ...readiness, publish_mode, evidence_tier_confirmed: false },
+          adminUnlocked: true,
+          onSave: async body => {
+            saves.push(body);
+            return { ...initial, evidence_tier: 'monitor_streaming' };
+          },
+        }));
+        return null;
+      }
+      await act(async () => root.render(createElement(Capture)));
+      const checkbox = elements.find(e => e.type === 'input' && e.props.type === 'checkbox');
+      assert.equal(checkbox.props.checked, false);
+      if (checked) {
+        await act(async () => checkbox.props.onChange({ target: { checked } }));
+      } else {
+        const interval = elements.find(e => e.type === 'input' && e.props.type === 'number');
+        await act(async () => interval.props.onChange({ target: { value: '8' } }));
+      }
+      const save = elements.find(e => e.type === 'button' && e.props.children === '保存证据等级与调度策略');
+      assert.equal(save.props.disabled, false);
+      await act(async () => save.props.onClick());
+      assert.equal(saves.length, 1);
+      if (checked) {
+        assert.equal(saves[0].confirm_builtin_reachability, true);
+        assert.equal(saves[0].evidence_tier, 'builtin_reachability');
+      } else {
+        assert.equal(saves[0].schedule_interval_h, 8);
+        assert.ok(!('confirm_builtin_reachability' in saves[0]));
+        assert.ok(!('evidence_tier' in saves[0]));
+      }
+      assert.ok(elements.some(e => typeof e.props.children === 'string' &&
+        e.props.children.includes('服务端当前证据等级为 monitor_streaming，确认状态：未确认')));
+    });
+  }
+}

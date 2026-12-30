@@ -83,6 +83,7 @@ export function StudioPage({
   const [policyLoaded, setPolicyLoaded] = useState(false);
   const [policyError, setPolicyError] = useState<string | null>(null);
   const [readiness, setReadiness] = useState<AutoSafeReadiness | null>(null);
+  const [readinessStale, setReadinessStale] = useState(false);
   const [core, setCore] = useState<QualityCoreStatus | null>(null);
   const [household, setHousehold] = useState<Record<string, number>>({});
   const [scores, setScores] = useState<NodeScore[]>([]);
@@ -146,18 +147,27 @@ export function StudioPage({
     }
   }, [groupTab, query, aliveOnly, liveOnly]);
 
-  const loadAutoSafe = useCallback(async () => {
+  const loadAutoSafe = useCallback(async (keepPolicyOnError = false) => {
     const result = await loadAutoSafeData(
       () => apiFetch<QualityPolicy>('/api/quality/policy'),
       () => apiFetch<AutoSafeReadiness>('/api/studio/auto-safe/readiness'),
     );
     if (result.readinessOk && result.readiness) {
       setReadiness(result.readiness);
+      setReadinessStale(false);
+    } else {
+      // Keep the last known readiness summary for context, but mark it stale so
+      // the UI never presents cached values as the current server state.
+      setReadinessStale(true);
     }
     if (result.policyOk && result.policy) {
       setPolicy(result.policy);
       setPolicyLoaded(true);
       setPolicyError(null);
+    } else if (keepPolicyOnError) {
+      // The PUT response already provided the authoritative saved policy; a
+      // failed follow-up GET must not erase or invalidate that displayed state.
+      setReadinessStale(true);
     } else {
       // Admin policy failed (for example 403 for a viewer). Disable saving until a
       // policy is loaded again, but keep the independently fetched readiness summary.
@@ -226,12 +236,17 @@ export function StudioPage({
         }
         body.confirm_builtin_reachability = true;
       }
-      await apiFetch('/api/quality/policy', {
+      const saved = await apiFetch<QualityPolicy>('/api/quality/policy', {
         method: 'PUT',
         body: JSON.stringify(body),
       });
+      if (saved && typeof saved === 'object' && ('evidence_tier' in saved || 'publish_mode' in saved)) {
+        setPolicy(saved);
+        setPolicyLoaded(true);
+        setPolicyError(null);
+      }
       notify('good', mode === 'auto_safe' ? '已切换为「自动托管」模式' : '已切换为「手动管理」模式');
-      await Promise.all([loadCandidate(), loadQualityAndScores(), loadAutoSafe()]);
+      await Promise.all([loadCandidate(), loadQualityAndScores(), loadAutoSafe(true)]);
     } catch (err) {
       notify('bad', err instanceof Error ? err.message : '切换模式失败');
     } finally {
@@ -250,12 +265,24 @@ export function StudioPage({
     }
     setSavingPolicy(true);
     try {
-      await apiFetch('/api/quality/policy', {
+      const saved = await apiFetch<QualityPolicy>('/api/quality/policy', {
         method: 'PUT',
         body: JSON.stringify(payload),
       });
+      const savedPolicy =
+        saved && typeof saved === 'object' && ('evidence_tier' in saved || 'schedule_mode' in saved)
+          ? saved
+          : null;
+      if (savedPolicy) {
+        // Use the authoritative PUT response immediately; the follow-up reload
+        // only refreshes advisory readiness/candidate data.
+        setPolicy(savedPolicy);
+        setPolicyLoaded(true);
+        setPolicyError(null);
+      }
       notify('good', '证据等级与调度策略已保存');
-      await Promise.all([loadCandidate(), loadQualityAndScores(), loadAutoSafe()]);
+      await Promise.all([loadCandidate(), loadQualityAndScores(), loadAutoSafe(true)]);
+      return savedPolicy ?? undefined;
     } catch (err) {
       notify('bad', err instanceof Error ? err.message : '保存失败');
       throw err;
@@ -591,10 +618,11 @@ export function StudioPage({
         policy={policy}
         policyLoaded={policyLoaded}
         policyError={policyError}
+        readinessStale={readinessStale}
         adminUnlocked={adminUnlocked}
         saving={savingPolicy}
         onSave={handleSaveAutoPolicy}
-        onReload={loadAutoSafe}
+        onReload={() => { void loadAutoSafe(); }}
       />
 
       {/* Onboarding banner when core not ready */}

@@ -416,9 +416,10 @@ func (m *Manager) Disable() error {
 	if running {
 		return fmt.Errorf("评测任务正在运行，请先停止任务后再停用")
 	}
-	pol := m.store.Policy()
-	pol.Enabled = false
-	if err := m.store.SavePolicy(pol); err != nil {
+	if _, err := m.store.UpdatePolicy(func(pol *Policy) error {
+		pol.Enabled = false
+		return nil
+	}); err != nil {
 		return err
 	}
 	m.NotifyPolicyChanged()

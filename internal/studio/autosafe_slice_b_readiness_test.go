@@ -1,13 +1,16 @@
 package studio
 
 import (
+	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/sevenhi/daepulse/internal/config"
 	"github.com/sevenhi/daepulse/internal/quality"
+	"github.com/sevenhi/daepulse/internal/subscriptions"
 )
 
 func sliceBReadinessWindows(pol quality.Policy, binding string, times []time.Time) []quality.BusinessWindow {
@@ -35,6 +38,128 @@ func sliceBReadinessScore(pol quality.Policy, name, binding, token string, now t
 	}
 	s.RefreshEvidenceWithPolicy(now, pol)
 	return s
+}
+
+type sliceBReadinessFixture struct {
+	sm       *subscriptions.Manager
+	dep      *sliceADeployer
+	sourceID string
+	order    []string
+	uris     map[string]string
+	bindings map[string]string
+	pol      quality.Policy
+	active   []string
+}
+
+// newSliceBReadinessFixture builds a realistic read-only environment: cached
+// subscription nodes with unique identities, matching live config aliases, a
+// pinned protected active member and source/candidate credential bindings.
+func newSliceBReadinessFixture(t *testing.T, dir string, qm *quality.Manager, names []string, active []string, mutate func(*quality.Policy)) *sliceBReadinessFixture {
+	t.Helper()
+	sm, err := subscriptions.NewManager(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sm.SetConfigMode(subscriptions.ConfigModeExistingLayered); err != nil {
+		t.Fatal(err)
+	}
+	uris := make([]string, len(names))
+	uriByName := map[string]string{}
+	for i, name := range names {
+		uris[i] = fmt.Sprintf("anytls://test@192.0.2.%d:443#%s", 20+i, name)
+		uriByName[name] = uris[i]
+	}
+	sourceID := ""
+	if len(uris) > 0 {
+		src, err := sm.Create(context.Background(), subscriptions.CreateRequest{
+			Type: subscriptions.SourceTypeManual, RawURIs: strings.Join(uris, "\n"),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sourceID = src.ID
+	}
+	nodes, err := sm.CachedNodes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	bindings := map[string]string{}
+	for _, n := range nodes {
+		bindings[n.Name] = qm.Store().Binding(quality.FeedNode{
+			SourceID: n.SourceID, URI: n.OriginalURI, Proto: n.Proto,
+			Server: n.Server, Port: n.Port, Raw: n.ClashMap,
+		})
+	}
+	for _, name := range names {
+		if bindings[name] == "" {
+			t.Fatalf("fixture missing binding for %q (have %+v)", name, bindings)
+		}
+	}
+	var b strings.Builder
+	b.WriteString("node {\n    protected: 'anytls://x@192.0.2.250:443'\n")
+	for i, name := range names {
+		fmt.Fprintf(&b, "    %s: '%s'\n", name, uris[i])
+	}
+	b.WriteString("}\n")
+	live := b.String()
+	pol := sliceASavePolicy(t, qm, func(p *quality.Policy) {
+		if mutate != nil {
+			mutate(p)
+		}
+		pinned := false
+		for _, pn := range p.PinnedAINodes {
+			if pn == "protected" {
+				pinned = true
+				break
+			}
+		}
+		if !pinned {
+			p.PinnedAINodes = append(p.PinnedAINodes, "protected")
+		}
+	})
+	activeMembers := []quality.LiveMemberInfo{{Name: "protected"}}
+	for _, name := range active {
+		activeMembers = append(activeMembers, quality.LiveMemberInfo{Name: name})
+	}
+	qm.SetLiveGroupProvider(func() map[string][]quality.LiveMemberInfo {
+		return map[string][]quality.LiveMemberInfo{"ai_service": append([]quality.LiveMemberInfo(nil), activeMembers...)}
+	})
+	return &sliceBReadinessFixture{
+		sm: sm, dep: newSliceADeployer(live), sourceID: sourceID, order: append([]string(nil), names...),
+		uris: uriByName, bindings: bindings, pol: pol, active: append([]string(nil), active...),
+	}
+}
+
+func (fx *sliceBReadinessFixture) rawURIs() string {
+	out := make([]string, 0, len(fx.order))
+	for _, name := range fx.order {
+		out = append(out, fx.uris[name])
+	}
+	return strings.Join(out, "\n")
+}
+
+// replaceNodeURI updates the subscription node and live config with the same
+// alias name but a new URI (for example changed credentials).
+func (fx *sliceBReadinessFixture) replaceNodeURI(t *testing.T, name, uri string) {
+	t.Helper()
+	old := fx.uris[name]
+	fx.uris[name] = uri
+	joined := fx.rawURIs()
+	if _, err := fx.sm.Update(context.Background(), fx.sourceID, subscriptions.UpdateRequest{RawURIs: &joined}); err != nil {
+		t.Fatal(err)
+	}
+	fx.dep.mu.Lock()
+	fx.dep.live = strings.Replace(fx.dep.live, "'"+old+"'", "'"+uri+"'", 1)
+	fx.dep.mu.Unlock()
+}
+
+func (fx *sliceBReadinessFixture) service(t *testing.T, qm *quality.Manager, dir string, now time.Time) *Service {
+	t.Helper()
+	svc := NewService(config.StudioConfig{DeployMode: "local"}, fx.sm, qm, nil, dir)
+	svc.SetDeployer(fx.dep)
+	svc.now = func() time.Time { return now }
+	svc.autoNow = func() time.Time { return now }
+	return svc
 }
 
 func sliceBReadinessItem(t *testing.T, r AutoSafeReadiness, id string) ReadinessItem {
@@ -202,7 +327,7 @@ func TestSliceBReadinessTierUnknownGateParityAndMonitorStatuses(t *testing.T) {
 	}
 
 	// Monitor tier with no scores -> no_data; with samples -> pass.
-	mon := sliceASavePolicy(t, qm, func(p *quality.Policy) {
+	fx := newSliceBReadinessFixture(t, dir, qm, []string{"candidate-A-secret", "candidate-B-secret"}, nil, func(p *quality.Policy) {
 		p.PublishMode = "auto_safe"
 		p.ScheduleMode = "interval"
 		p.ScheduleIntervalH = 6
@@ -211,6 +336,8 @@ func TestSliceBReadinessTierUnknownGateParityAndMonitorStatuses(t *testing.T) {
 		p.BlackoutWindows = []string{}
 		p.EvidenceTier = quality.EvidenceTierMonitorStreaming
 	})
+	mon := fx.pol
+	svc = fx.service(t, qm, dir, now)
 	r = svc.AutoSafeReadiness()
 	if it := sliceBReadinessItem(t, r, "monitor_status"); it.Status != readinessNoData {
 		t.Fatalf("monitor tier without scores monitor item=%+v", it)
@@ -224,8 +351,8 @@ func TestSliceBReadinessTierUnknownGateParityAndMonitorStatuses(t *testing.T) {
 	if err := qm.Store().SaveRun(run, 5); err != nil {
 		t.Fatal(err)
 	}
-	bindingA := strings.Repeat("a", 64)
-	bindingB := strings.Repeat("b", 64)
+	bindingA := fx.bindings["candidate-A-secret"]
+	bindingB := fx.bindings["candidate-B-secret"]
 	// Candidate A: three consecutive non-peak windows (valid count, missing peak).
 	timesA := []time.Time{now.Add(-2 * time.Hour), now.Add(-time.Hour), now}
 	scoreA := sliceBReadinessScore(mon, "candidate-A-secret", bindingA, token, now, timesA)
@@ -395,7 +522,11 @@ func TestSliceBReadinessAccurateCandidateAndFreshnessSemantics(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	pol := sliceASavePolicy(t, qm, func(p *quality.Policy) {
+	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC) // 20:00 Asia/Shanghai
+	fx := newSliceBReadinessFixture(t, dir, qm, []string{
+		"active-one", "dead-three", "old-token-three", "active-no-windows",
+		"active-expired-30m", "active-expired-72h", "active-fresh-three",
+	}, nil, func(p *quality.Policy) {
 		p.PublishMode = "auto_safe"
 		p.ScheduleMode = "interval"
 		p.ScheduleIntervalH = 6
@@ -404,18 +535,16 @@ func TestSliceBReadinessAccurateCandidateAndFreshnessSemantics(t *testing.T) {
 		p.BlackoutWindows = []string{}
 		p.EvidenceTier = quality.EvidenceTierMonitorStreaming
 	})
-	svc := NewService(config.StudioConfig{DeployMode: "local"}, nil, qm, nil, dir)
-	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC) // 20:00 Asia/Shanghai
-	svc.now = func() time.Time { return now }
-	svc.autoNow = func() time.Time { return now }
+	pol := fx.pol
+	svc := fx.service(t, qm, dir, now)
 	run := quality.QualityRun{ID: "run-ok", Status: "succeeded", Trigger: "schedule"}
 	if err := qm.Store().SaveRun(run, 5); err != nil {
 		t.Fatal(err)
 	}
 	token := qm.Store().HistoryBinding()
-	bindingActive := strings.Repeat("c", 64)
-	bindingDead := strings.Repeat("d", 64)
-	bindingOtherToken := strings.Repeat("e", 64)
+	bindingActive := fx.bindings["active-one"]
+	bindingDead := fx.bindings["dead-three"]
+	bindingOtherToken := fx.bindings["old-token-three"]
 
 	// 1. Active-only: dead candidate has 3 windows, active candidate has 1. The
 	// selection must ignore dead and old-token scores.
@@ -441,7 +570,7 @@ func TestSliceBReadinessAccurateCandidateAndFreshnessSemantics(t *testing.T) {
 	}
 
 	// 2. Scored candidate with no windows -> no_data, never pending.
-	noWindows := sliceBReadinessScore(pol, "active-no-windows", bindingActive, token, now, nil)
+	noWindows := sliceBReadinessScore(pol, "active-no-windows", fx.bindings["active-no-windows"], token, now, nil)
 	noWindows.RunID = run.ID
 	noWindows.Business = nil
 	noWindows.RefreshEvidenceWithPolicy(now, pol)
@@ -463,7 +592,7 @@ func TestSliceBReadinessAccurateCandidateAndFreshnessSemantics(t *testing.T) {
 	}
 
 	// 3. Expired >30m but within 72h: not current, historical warn only.
-	expired30 := sliceBReadinessScore(pol, "active-expired-30m", bindingActive, token, now, []time.Time{now.Add(-3 * time.Hour), now.Add(-2 * time.Hour), now.Add(-45 * time.Minute)})
+	expired30 := sliceBReadinessScore(pol, "active-expired-30m", fx.bindings["active-expired-30m"], token, now, []time.Time{now.Add(-3 * time.Hour), now.Add(-2 * time.Hour), now.Add(-45 * time.Minute)})
 	expired30.RunID = run.ID
 	if err := qm.Store().SaveScores(map[string]quality.NodeScore{expired30.Name: expired30}); err != nil {
 		t.Fatal(err)
@@ -477,7 +606,7 @@ func TestSliceBReadinessAccurateCandidateAndFreshnessSemantics(t *testing.T) {
 	}
 
 	// 4. Expired >72h: no history, no_data and never monitor pass.
-	expired72 := sliceBReadinessScore(pol, "active-expired-72h", bindingActive, token, now, []time.Time{now.Add(-75 * time.Hour), now.Add(-74 * time.Hour), now.Add(-73 * time.Hour)})
+	expired72 := sliceBReadinessScore(pol, "active-expired-72h", fx.bindings["active-expired-72h"], token, now, []time.Time{now.Add(-75 * time.Hour), now.Add(-74 * time.Hour), now.Add(-73 * time.Hour)})
 	expired72.RunID = run.ID
 	if err := qm.Store().SaveScores(map[string]quality.NodeScore{expired72.Name: expired72}); err != nil {
 		t.Fatal(err)
@@ -492,7 +621,7 @@ func TestSliceBReadinessAccurateCandidateAndFreshnessSemantics(t *testing.T) {
 
 	// 5. Fresh 3 peak windows from the current succeeded run: pass items 5/6/8
 	// with the same selected candidate.
-	fresh3 := sliceBReadinessScore(pol, "active-fresh-three", bindingActive, token, now, []time.Time{now.Add(-2 * time.Hour), now.Add(-time.Hour), now})
+	fresh3 := sliceBReadinessScore(pol, "active-fresh-three", fx.bindings["active-fresh-three"], token, now, []time.Time{now.Add(-2 * time.Hour), now.Add(-time.Hour), now})
 	fresh3.RunID = run.ID
 	if !fresh3.Evidence["ai_service"].Ready || !fresh3.Evidence["ai_service"].Peak || fresh3.Evidence["ai_service"].Windows != 3 {
 		t.Fatalf("fresh3 fixture wrong: %+v", fresh3.Evidence["ai_service"])
@@ -552,7 +681,8 @@ func TestSliceBReadinessRestartInvalidatesPersistedHistory(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	pol := sliceASavePolicy(t, qm, func(p *quality.Policy) {
+	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	fx := newSliceBReadinessFixture(t, dir, qm, []string{"active-before-restart"}, nil, func(p *quality.Policy) {
 		p.PublishMode = "auto_safe"
 		p.ScheduleMode = "interval"
 		p.ScheduleIntervalH = 6
@@ -561,21 +691,19 @@ func TestSliceBReadinessRestartInvalidatesPersistedHistory(t *testing.T) {
 		p.BlackoutWindows = []string{}
 		p.EvidenceTier = quality.EvidenceTierMonitorStreaming
 	})
-	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	pol := fx.pol
 	run := quality.QualityRun{ID: "run-restart", Status: "succeeded", Trigger: "schedule"}
 	if err := qm.Store().SaveRun(run, 5); err != nil {
 		t.Fatal(err)
 	}
-	binding := strings.Repeat("f", 64)
+	binding := fx.bindings["active-before-restart"]
 	token := qm.Store().HistoryBinding()
 	score := sliceBReadinessScore(pol, "active-before-restart", binding, token, now, []time.Time{now.Add(-2 * time.Hour), now.Add(-time.Hour), now})
 	score.RunID = run.ID
 	if err := qm.Store().SaveScores(map[string]quality.NodeScore{score.Name: score}); err != nil {
 		t.Fatal(err)
 	}
-	svc1 := NewService(config.StudioConfig{DeployMode: "local"}, nil, qm, nil, dir)
-	svc1.now = func() time.Time { return now }
-	svc1.autoNow = func() time.Time { return now }
+	svc1 := fx.service(t, qm, dir, now)
 	if it := sliceBReadinessItem(t, svc1.AutoSafeReadiness(), "best_candidate_windows"); it.Status != readinessPass {
 		t.Fatalf("pre-restart fixture should pass: %+v", it)
 	}
@@ -584,9 +712,10 @@ func TestSliceBReadinessRestartInvalidatesPersistedHistory(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	svc2 := NewService(config.StudioConfig{DeployMode: "local"}, nil, qm2, nil, dir)
-	svc2.now = func() time.Time { return now }
-	svc2.autoNow = func() time.Time { return now }
+	qm2.SetLiveGroupProvider(func() map[string][]quality.LiveMemberInfo {
+		return map[string][]quality.LiveMemberInfo{"ai_service": {{Name: "protected"}}}
+	})
+	svc2 := fx.service(t, qm2, dir, now)
 	r := svc2.AutoSafeReadiness()
 	if it := sliceBReadinessItem(t, r, "best_candidate_windows"); it.Status != readinessNoData {
 		t.Fatalf("restart persisted history must not be eligible: %+v", it)
@@ -596,6 +725,201 @@ func TestSliceBReadinessRestartInvalidatesPersistedHistory(t *testing.T) {
 	}
 	if it := sliceBReadinessItem(t, r, "monitor_status"); it.Status == readinessPass || it.Status != readinessNoData {
 		t.Fatalf("restart monitor must not pass from persisted windows: %+v", it)
+	}
+}
+
+func sliceBReadinessMonitorPolicy(p *quality.Policy) {
+	p.PublishMode = "auto_safe"
+	p.ScheduleMode = "interval"
+	p.ScheduleIntervalH = 6
+	p.ScheduleAnchorHHMM = "02:30"
+	p.Timezone = "Asia/Shanghai"
+	p.BlackoutWindows = []string{}
+	p.EvidenceTier = quality.EvidenceTierMonitorStreaming
+}
+
+func TestSliceBReadinessActiveMembersAreNotCandidatesAndPeakBelongsToCandidate(t *testing.T) {
+	dir := t.TempDir()
+	qm, err := quality.NewManager(dir, config.QualityConfig{Enabled: true}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 26, 15, 35, 0, 0, time.UTC) // 23:35 local, just after peak
+	fx := newSliceBReadinessFixture(t, dir, qm, []string{"active-three", "candidate-one"}, []string{"active-three"}, sliceBReadinessMonitorPolicy)
+	svc := fx.service(t, qm, dir, now)
+	run := quality.QualityRun{ID: "run-active-membership", Status: "succeeded", Trigger: "schedule"}
+	if err := qm.Store().SaveRun(run, 5); err != nil {
+		t.Fatal(err)
+	}
+	token := qm.Store().HistoryBinding()
+	active3 := sliceBReadinessScore(fx.pol, "active-three", fx.bindings["active-three"], token, now,
+		[]time.Time{now.Add(-2 * time.Hour), now.Add(-time.Hour), now})
+	active3.RunID = run.ID
+	if !active3.Evidence["ai_service"].Ready || active3.Evidence["ai_service"].Windows != 3 {
+		t.Fatalf("active-only fixture wrong: %+v", active3.Evidence["ai_service"])
+	}
+	if err := qm.Store().SaveScores(map[string]quality.NodeScore{active3.Name: active3}); err != nil {
+		t.Fatal(err)
+	}
+	// Even a fully ready active group member must not be treated as a candidate.
+	r := svc.AutoSafeReadiness()
+	if it := sliceBReadinessItem(t, r, "best_candidate_windows"); it.Status != readinessNoData || it.CurrentWindows != 0 {
+		t.Fatalf("active member must not count as candidate: %+v", it)
+	}
+	if it := sliceBReadinessItem(t, r, "evening_peak"); it.Status != readinessNoData {
+		t.Fatalf("active member must not supply peak evidence: %+v", it)
+	}
+
+	// Add a real candidate with a single non-peak window. Progress and peak must
+	// come from that candidate alone (1/3), never from the active member's 3 peak windows.
+	candidate1 := sliceBReadinessScore(fx.pol, "candidate-one", fx.bindings["candidate-one"], token, now, []time.Time{now})
+	candidate1.RunID = run.ID
+	if err := qm.Store().SaveScores(map[string]quality.NodeScore{
+		active3.Name: active3, candidate1.Name: candidate1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	r = svc.AutoSafeReadiness()
+	it5 := sliceBReadinessItem(t, r, "best_candidate_windows")
+	if it5.Status != readinessPending || it5.CurrentWindows != 1 || it5.RequiredWindows != 3 {
+		t.Fatalf("candidate progress must be 1/3 from real candidate only, not active member 3/3: %+v", it5)
+	}
+	it6 := sliceBReadinessItem(t, r, "evening_peak")
+	if it6.Status != readinessPending || !strings.Contains(it6.Detail, "尚未包含") {
+		t.Fatalf("candidate peak must take only the real candidate's single window, not active member peak history: %+v", it6)
+	}
+	qm.SetLiveGroupProvider(func() map[string][]quality.LiveMemberInfo {
+		return map[string][]quality.LiveMemberInfo{"proxy": {}}
+	})
+	if it := sliceBReadinessItem(t, svc.AutoSafeReadiness(), "best_candidate_windows"); it.Status != readinessNoData || it.CurrentWindows != 0 {
+		t.Fatalf("missing AI membership must not admit candidates: %+v", it)
+	}
+}
+
+func TestSliceBReadinessSameNameChangedCredentialAndDeletedSourceExcluded(t *testing.T) {
+	dir := t.TempDir()
+	qm, err := quality.NewManager(dir, config.QualityConfig{Enabled: true}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC) // 20:00 Asia/Shanghai peak
+	fx := newSliceBReadinessFixture(t, dir, qm, []string{"same-name"}, nil, sliceBReadinessMonitorPolicy)
+	svc := fx.service(t, qm, dir, now)
+	run := quality.QualityRun{ID: "run-changed-credential", Status: "succeeded", Trigger: "schedule"}
+	if err := qm.Store().SaveRun(run, 5); err != nil {
+		t.Fatal(err)
+	}
+	token := qm.Store().HistoryBinding()
+	times := []time.Time{now.Add(-2 * time.Hour), now.Add(-time.Hour), now}
+	score := sliceBReadinessScore(fx.pol, "same-name", fx.bindings["same-name"], token, now, times)
+	score.RunID = run.ID
+	if err := qm.Store().SaveScores(map[string]quality.NodeScore{score.Name: score}); err != nil {
+		t.Fatal(err)
+	}
+	if it := sliceBReadinessItem(t, svc.AutoSafeReadiness(), "best_candidate_windows"); it.Status != readinessPass || it.CurrentWindows != 3 {
+		t.Fatalf("baseline candidate fixture should pass 3/3: %+v", it)
+	}
+
+	// Same alias name, same endpoint, rotated credential. The old score binding
+	// cannot prove the new credential/source identity.
+	newURI := "anytls://rotated@192.0.2.20:443#same-name"
+	fx.replaceNodeURI(t, "same-name", newURI)
+	r := svc.AutoSafeReadiness()
+	if it := sliceBReadinessItem(t, r, "best_candidate_windows"); it.Status != readinessNoData || it.CurrentWindows != 0 {
+		t.Fatalf("same-name changed credential must not reuse old candidate score: %+v", it)
+	}
+	if it := sliceBReadinessItem(t, r, "evening_peak"); it.Status != readinessNoData {
+		t.Fatalf("same-name changed credential must not reuse peak evidence: %+v", it)
+	}
+
+	// Delete the source that owned the candidate identity entirely.
+	if err := fx.sm.Delete(fx.sourceID); err != nil {
+		t.Fatal(err)
+	}
+	r = svc.AutoSafeReadiness()
+	if it := sliceBReadinessItem(t, r, "best_candidate_windows"); it.Status != readinessNoData || it.CurrentWindows != 0 {
+		t.Fatalf("deleted source must not keep old candidate eligible: %+v", it)
+	}
+	if it := sliceBReadinessItem(t, r, "evening_peak"); it.Status != readinessNoData {
+		t.Fatalf("deleted source must not keep peak evidence: %+v", it)
+	}
+}
+
+func TestSliceBReadinessExpiredStrictCachedReportIsNotProof(t *testing.T) {
+	dir := t.TempDir()
+	qm, err := quality.NewManager(dir, config.QualityConfig{Enabled: true}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	fx := newSliceBReadinessFixture(t, dir, qm, []string{"report-candidate"}, nil, sliceBReadinessMonitorPolicy)
+	svc := fx.service(t, qm, dir, now)
+	svc.mu.Lock()
+	svc.last = &CandidateReport{
+		GeneratedAt: now.Add(-5 * time.Minute).Format(time.RFC3339),
+		CertMode:    TrojanCertModeStrict,
+		GroupDiffs:  []GroupDiff{{Group: "ai_service", Reason: "cached"}},
+	}
+	svc.mu.Unlock()
+	r := svc.AutoSafeReadiness()
+	it := sliceBReadinessItem(t, r, "subscriptions_candidates_l3")
+	if it.Status == readinessPass || (it.Status != readinessUnknown && it.Status != readinessNoData) {
+		t.Fatalf("expired strict cached report must not pass L3: %+v", it)
+	}
+	if !strings.Contains(it.Detail, "过期") {
+		t.Fatalf("expired cached report should be reported as expired: %+v", it)
+	}
+	// Even a fresh cached summary alone is not verifiable in-process L3 proof.
+	svc.mu.Lock()
+	svc.last.GeneratedAt = now.Format(time.RFC3339)
+	svc.mu.Unlock()
+	r = svc.AutoSafeReadiness()
+	it = sliceBReadinessItem(t, r, "subscriptions_candidates_l3")
+	if it.Status == readinessPass || (it.Status != readinessUnknown && it.Status != readinessNoData) {
+		t.Fatalf("cached cert summary alone must not pass L3: %+v", it)
+	}
+	if !strings.Contains(it.Detail, "可验证的实时 L3 证书证明") {
+		t.Fatalf("cached-only L3 detail wrong: %+v", it)
+	}
+}
+
+func TestSliceBReadinessUnknownTierNeverComputesMonitorProgress(t *testing.T) {
+	dir := t.TempDir()
+	qm, err := quality.NewManager(dir, config.QualityConfig{Enabled: true}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	fx := newSliceBReadinessFixture(t, dir, qm, []string{"tier-candidate"}, nil, sliceBReadinessMonitorPolicy)
+	svc := fx.service(t, qm, dir, now)
+	run := quality.QualityRun{ID: "run-unknown-tier", Status: "succeeded", Trigger: "schedule"}
+	if err := qm.Store().SaveRun(run, 5); err != nil {
+		t.Fatal(err)
+	}
+	token := qm.Store().HistoryBinding()
+	times := []time.Time{now.Add(-2 * time.Hour), now.Add(-time.Hour), now}
+	score := sliceBReadinessScore(fx.pol, "tier-candidate", fx.bindings["tier-candidate"], token, now, times)
+	score.RunID = run.ID
+	if err := qm.Store().SaveScores(map[string]quality.NodeScore{score.Name: score}); err != nil {
+		t.Fatal(err)
+	}
+	if it := sliceBReadinessItem(t, svc.AutoSafeReadiness(), "best_candidate_windows"); it.Status != readinessPass || it.CurrentWindows != 3 {
+		t.Fatalf("monitor baseline fixture should pass 3/3: %+v", it)
+	}
+	pol := qm.Store().Policy()
+	pol.EvidenceTier = "mystery_tier"
+	if err := qm.Store().SavePolicy(pol); err != nil {
+		t.Fatal(err)
+	}
+	r := svc.AutoSafeReadiness()
+	if it := sliceBReadinessItem(t, r, "best_candidate_windows"); it.Status != readinessNoData || it.CurrentWindows != 0 || it.RequiredWindows != 3 {
+		t.Fatalf("unknown tier must not compute candidate/monitor progress: %+v", it)
+	}
+	if it := sliceBReadinessItem(t, r, "evening_peak"); it.Status != readinessNoData {
+		t.Fatalf("unknown tier must not compute evening peak progress: %+v", it)
+	}
+	if it := sliceBReadinessItem(t, r, "monitor_status"); it.Status != readinessUnknown {
+		t.Fatalf("unknown tier monitor status must be unknown: %+v", it)
 	}
 }
 

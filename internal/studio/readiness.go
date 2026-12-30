@@ -1,12 +1,14 @@
 package studio
 
 import (
+	"context"
 	"fmt"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/sevenhi/daepulse/internal/quality"
+	"github.com/sevenhi/daepulse/internal/subscriptions"
 )
 
 const (
@@ -169,9 +171,174 @@ func readinessCapabilityNote(decision autoPublishPolicyDecision, qualityAvailabl
 	}
 }
 
+type readinessEvidence struct {
+	mapped          map[string]quality.NodeScore
+	candidates      map[string]quality.NodeScore
+	liveOK          bool
+	subsOK          bool
+	proofReady      bool
+	proofMode       string
+	proofInsecure   bool
+	candidateReason string
+}
+
+// readinessProofMode aggregates only real in-process certificate proof modes
+// derived from the current live config and subscription snapshot generation.
+func readinessProofMode(proof map[string]string) (mode string, insecure bool, count int) {
+	hasStrict, hasInsecure, hasPin, hasOther := false, false, false, false
+	for _, raw := range proof {
+		switch strings.TrimSpace(raw) {
+		case TrojanCertModeStrict:
+			hasStrict = true
+			count++
+		case TrojanCertModeInsecure:
+			hasInsecure = true
+			count++
+		case TrojanCertModePin:
+			hasPin = true
+			count++
+		default:
+			hasOther = true
+			count++
+		}
+	}
+	if count == 0 {
+		return "", false, 0
+	}
+	if hasInsecure {
+		return TrojanCertModeInsecure, true, count
+	}
+	if hasStrict && !hasPin && !hasOther {
+		return TrojanCertModeStrict, false, count
+	}
+	if hasPin && !hasStrict && !hasOther {
+		return TrojanCertModePin, false, count
+	}
+	return "unknown", false, count
+}
+
+// collectReadinessEvidence reads the current live config and subscription cache
+// without writes, network, probes or candidate rebuilds. It applies the same
+// identity/binding, freshness, certificate-proof and active/candidate
+// membership rules as mappedScores/managedCandidate. Anything unverifiable
+// yields no candidates and is reported as no_data/unknown, never pass.
+func (s *Service) collectReadinessEvidence(pol quality.Policy, now time.Time, runs []quality.QualityRun, historyBinding string, unknownTier bool) readinessEvidence {
+	ev := readinessEvidence{
+		mapped:     map[string]quality.NodeScore{},
+		candidates: map[string]quality.NodeScore{},
+	}
+	if s.quality == nil || s.quality.Store() == nil {
+		ev.candidateReason = "quality_unavailable"
+		return ev
+	}
+	s.mu.RLock()
+	dep := s.deployer
+	s.mu.RUnlock()
+	var live string
+	if dep != nil {
+		if text, _, err := dep.ReadLiveConfig(context.Background()); err == nil && strings.TrimSpace(text) != "" {
+			live = text
+			ev.liveOK = true
+		}
+	}
+	var nodes []subscriptions.ParsedNode
+	if s.subs != nil {
+		if got, err := s.subs.CachedNodes(); err == nil {
+			nodes = got
+			ev.subsOK = true
+		}
+	}
+	var certState trojanCertState
+	if ev.liveOK && s.subs != nil {
+		certState = s.trojanCertState(live)
+		if certState.ProofReady {
+			mode, insecure, count := readinessProofMode(certState.Proof)
+			if count > 0 {
+				ev.proofReady = true
+				ev.proofMode = mode
+				ev.proofInsecure = insecure
+			}
+		}
+	}
+	if unknownTier {
+		ev.candidateReason = "unknown_tier"
+		return ev
+	}
+	if !ev.liveOK || !ev.subsOK || len(nodes) == 0 {
+		ev.candidateReason = "identity_unverifiable"
+		return ev
+	}
+	runOK := len(runs) > 0 && runs[0].Status == "succeeded" && strings.TrimSpace(runs[0].ID) != ""
+	mapped := mappedScoresWithRunCheck(s.quality.Store(), live, nodes, now, 24*time.Hour, true, runOK)
+	eligible := func(sc quality.NodeScore) bool {
+		if !sc.Alive || sc.Binding == "" || sc.HistoryBinding == "" || sc.HistoryBinding != historyBinding {
+			return false
+		}
+		mode, proven := provenCurrentCertMode(certState, &sc)
+		if !proven {
+			return false
+		}
+		if mode != "" {
+			priorMode := strings.TrimSpace(sc.CertMode)
+			priorSource := strings.TrimSpace(sc.CertModeSource)
+			if priorMode == "" || priorSource == "" || priorMode != mode {
+				return false
+			}
+		}
+		return true
+	}
+	if !runOK {
+		// Keep only verified identity/binding scores for historical monitor
+		// diagnostics; current candidates and current windows stay empty.
+		for _, sc := range mapped {
+			if eligible(sc) {
+				ev.mapped[sc.Name] = sc
+			}
+		}
+		ev.candidateReason = "no_succeeded_run"
+		return ev
+	}
+	mappedByAlias := map[string]quality.NodeScore{}
+	for _, sc := range mapped {
+		mappedByAlias[sc.Name] = sc
+		if eligible(sc) {
+			ev.mapped[sc.Name] = sc
+		}
+	}
+	runtime := s.quality.LiveGroupMembers()
+	if _, known := runtime["ai_service"]; !known {
+		ev.candidateReason = "runtime_membership_unavailable"
+		return ev
+	}
+	active := map[string]bool{}
+	if members, hasAI := runtime["ai_service"]; hasAI {
+		unresolved := false
+		for _, member := range members {
+			active[member.Name] = true
+			if _, ok := mappedByAlias[member.Name]; !ok && !slices.Contains(pol.PinnedAINodes, member.Name) {
+				unresolved = true
+			}
+		}
+		if unresolved {
+			ev.candidateReason = "runtime_member_unmapped"
+			return ev
+		}
+	}
+	for name, sc := range ev.mapped {
+		if active[name] {
+			continue
+		}
+		ev.candidates[name] = sc
+	}
+	if len(ev.candidates) == 0 && ev.candidateReason == "" {
+		ev.candidateReason = "no_eligible_candidate"
+	}
+	return ev
+}
+
 // AutoSafeReadiness computes the 8-item readiness checklist using only
-// authorized in-memory snapshots (state, quality policy/runs/scores and the
-// cached candidate report/subscription summary). It performs no disk write,
+// authorized in-memory snapshots (state, quality policy/runs/scores, current
+// subscription cache and read-only live config). It performs no disk write,
 // outbound network call, probe, quality run trigger or candidate rebuild.
 func (s *Service) AutoSafeReadiness() AutoSafeReadiness {
 	now := s.autoCheckTime()
@@ -210,13 +377,16 @@ func (s *Service) AutoSafeReadiness() AutoSafeReadiness {
 		}
 	}
 	var hasReport bool
-	var certMode string
-	var insecureTLS bool
+	var reportCertMode string
+	var reportExpired bool
 	s.mu.RLock()
 	if s.last != nil {
 		hasReport = true
-		certMode = safeReadinessCertMode(s.last.CertMode)
-		insecureTLS = s.last.InsecureTLS || certMode == TrojanCertModeInsecure
+		reportCertMode = safeReadinessCertMode(s.last.CertMode)
+		at, err := time.Parse(time.RFC3339, strings.TrimSpace(s.last.GeneratedAt))
+		if err != nil || at.After(now) || now.Sub(at) > time.Minute {
+			reportExpired = true
+		}
 	}
 	s.mu.RUnlock()
 
@@ -236,6 +406,7 @@ func (s *Service) AutoSafeReadiness() AutoSafeReadiness {
 		subNodes = sum.TotalNodes
 	}
 
+	unknownTier := qualityAvailable && decision.TierReason == "evidence_tier_unknown"
 	prepared := quality.PrepareEvidencePolicy(pol)
 	runSucceeded := false
 	currentRunID := ""
@@ -243,27 +414,11 @@ func (s *Service) AutoSafeReadiness() AutoSafeReadiness {
 		runSucceeded = true
 		currentRunID = runs[0].ID
 	}
-	candidates := map[string]quality.NodeScore{}
+	ev := readinessEvidence{mapped: map[string]quality.NodeScore{}, candidates: map[string]quality.NodeScore{}}
 	if qualityAvailable {
-		for name, sc := range scoresMap {
-			// Actual candidate eligibility: active node, process-local history
-			// binding still valid, and a score produced by the current succeeded
-			// run. Persisted/restarted scores have no in-memory binding and fail.
-			if !sc.Alive || sc.Binding == "" {
-				continue
-			}
-			if !runSucceeded || sc.RunID == "" || sc.RunID != currentRunID {
-				continue
-			}
-			if historyBinding == "" || sc.HistoryBinding != historyBinding {
-				continue
-			}
-			cp := sc
-			prepared.RefreshEvidence(&cp, now)
-			candidates[name] = cp
-		}
+		ev = s.collectReadinessEvidence(pol, now, runs, historyBinding, unknownTier)
 	}
-	_, _, bestAssessment, hasBest := selectReadinessCandidate(candidates, now)
+	_, _, bestAssessment, hasBest := selectReadinessCandidate(ev.candidates, now)
 
 	items := make([]ReadinessItem, 0, 8)
 	add := func(it ReadinessItem) {
@@ -310,8 +465,9 @@ func (s *Service) AutoSafeReadiness() AutoSafeReadiness {
 		add(ReadinessItem{ID: "evidence_tier", Title: "证据等级与能力说明", Status: readinessBlock, Detail: "证据等级不可用（原因码：evidence_tier_unknown）"})
 	}
 
-	// 3. Subscriptions and actual cached L3 certificate evidence. GroupDiffs count
-	// is NOT L3 evidence; a missing cert mode is reported as missing data.
+	// 3. Subscriptions and real in-process L3 certificate proof. A cached
+	// CandidateReport CertMode summary (especially an expired one) is never
+	// sufficient proof by itself. Missing/unverifiable proof is no_data/unknown.
 	switch {
 	case !qualityAvailable && s.subs == nil && !hasReport:
 		add(ReadinessItem{ID: "subscriptions_candidates_l3", Title: "订阅与候选/L3 摘要", Status: readinessNoData, Detail: "暂无订阅与候选快照"})
@@ -319,22 +475,28 @@ func (s *Service) AutoSafeReadiness() AutoSafeReadiness {
 		add(ReadinessItem{ID: "subscriptions_candidates_l3", Title: "订阅与候选/L3 摘要", Status: readinessNoData, Detail: "暂无订阅与候选快照"})
 	case s.subs != nil && (subNodes == 0 || subEnabled == 0):
 		add(ReadinessItem{ID: "subscriptions_candidates_l3", Title: "订阅与候选/L3 摘要", Status: readinessWarn, Detail: fmt.Sprintf("订阅源 %d 个（启用 %d 个），候选节点 %d 个", subTotal, subEnabled, subNodes)})
-	case !hasReport:
-		add(ReadinessItem{ID: "subscriptions_candidates_l3", Title: "订阅与候选/L3 摘要", Status: readinessNoData, Detail: fmt.Sprintf("订阅源 %d 个（启用 %d 个），候选节点 %d 个；尚无候选报告快照", subTotal, subEnabled, subNodes)})
-	case certMode == "":
-		add(ReadinessItem{ID: "subscriptions_candidates_l3", Title: "订阅与候选/L3 摘要", Status: readinessNoData, Detail: fmt.Sprintf("订阅源 %d 个（启用 %d 个），候选节点 %d 个；候选报告缺少可验证的 L3 证书模式证据", subTotal, subEnabled, subNodes)})
-	case certMode == "unknown":
-		add(ReadinessItem{ID: "subscriptions_candidates_l3", Title: "订阅与候选/L3 摘要", Status: readinessUnknown, Detail: fmt.Sprintf("订阅源 %d 个（启用 %d 个），候选节点 %d 个；候选 L3 证书模式证据不可识别", subTotal, subEnabled, subNodes)})
-	default:
-		detail := fmt.Sprintf("订阅源 %d 个（启用 %d 个），候选节点 %d 个；L3 证书模式 %s", subTotal, subEnabled, subNodes, certMode)
-		if insecureTLS {
+	case ev.proofReady && ev.proofMode != "" && ev.proofMode != "unknown":
+		detail := fmt.Sprintf("订阅源 %d 个（启用 %d 个），候选节点 %d 个；实时 L3 证书模式 %s", subTotal, subEnabled, subNodes, ev.proofMode)
+		if ev.proofInsecure {
 			detail += "（存在 insecure 证书模式）"
 		}
 		st3 := readinessPass
-		if certMode == TrojanCertModeInsecure || insecureTLS || certMode == TrojanCertModePin {
+		if ev.proofMode == TrojanCertModeInsecure || ev.proofInsecure || ev.proofMode == TrojanCertModePin {
 			st3 = readinessWarn
 		}
 		add(ReadinessItem{ID: "subscriptions_candidates_l3", Title: "订阅与候选/L3 摘要", Status: st3, Detail: detail})
+	case ev.proofReady && ev.proofMode == "unknown":
+		add(ReadinessItem{ID: "subscriptions_candidates_l3", Title: "订阅与候选/L3 摘要", Status: readinessUnknown, Detail: fmt.Sprintf("订阅源 %d 个（启用 %d 个），候选节点 %d 个；实时 L3 证书模式证据不可识别", subTotal, subEnabled, subNodes)})
+	case hasReport && reportExpired:
+		add(ReadinessItem{ID: "subscriptions_candidates_l3", Title: "订阅与候选/L3 摘要", Status: readinessUnknown, Detail: fmt.Sprintf("订阅源 %d 个（启用 %d 个），候选节点 %d 个；候选报告快照已过期，缺少可验证的实时 L3 证书证明（不采用过期或缓存证书摘要）", subTotal, subEnabled, subNodes)})
+	case hasReport && reportCertMode == "":
+		add(ReadinessItem{ID: "subscriptions_candidates_l3", Title: "订阅与候选/L3 摘要", Status: readinessNoData, Detail: fmt.Sprintf("订阅源 %d 个（启用 %d 个），候选节点 %d 个；缺少可验证的实时 L3 证书模式证据", subTotal, subEnabled, subNodes)})
+	case hasReport && reportCertMode == "unknown":
+		add(ReadinessItem{ID: "subscriptions_candidates_l3", Title: "订阅与候选/L3 摘要", Status: readinessUnknown, Detail: fmt.Sprintf("订阅源 %d 个（启用 %d 个），候选节点 %d 个；L3 证书模式证据不可识别，且缺少可验证的实时证书证明", subTotal, subEnabled, subNodes)})
+	case hasReport:
+		add(ReadinessItem{ID: "subscriptions_candidates_l3", Title: "订阅与候选/L3 摘要", Status: readinessUnknown, Detail: fmt.Sprintf("订阅源 %d 个（启用 %d 个），候选节点 %d 个；仅有缓存候选报告证书摘要，缺少可验证的实时 L3 证书证明", subTotal, subEnabled, subNodes)})
+	default:
+		add(ReadinessItem{ID: "subscriptions_candidates_l3", Title: "订阅与候选/L3 摘要", Status: readinessNoData, Detail: fmt.Sprintf("订阅源 %d 个（启用 %d 个），候选节点 %d 个；尚无候选报告快照或可验证的实时 L3 证书证明", subTotal, subEnabled, subNodes)})
 	}
 
 	// 4. Schedule and 72h phase compatibility in the resolved policy timezone.
@@ -376,13 +538,24 @@ func (s *Service) AutoSafeReadiness() AutoSafeReadiness {
 	switch {
 	case !qualityAvailable:
 		add(ReadinessItem{ID: "best_candidate_windows", Title: "最佳候选业务窗口", Status: readinessNoData, Detail: "质量评测模块不可用", RequiredWindows: 3})
+	case unknownTier:
+		add(ReadinessItem{ID: "best_candidate_windows", Title: "最佳候选业务窗口", Status: readinessNoData, Detail: "证据等级未知：不计算候选业务窗口进度，且不会静默降级为 monitor_streaming", RequiredWindows: 3})
 	case !hasBest:
 		detail := "无可用候选评分快照"
-		if !runSucceeded {
+		switch {
+		case ev.candidateReason == "identity_unverifiable":
+			detail = "无法只读核对当前订阅唯一身份、凭据绑定与线上配置，不计算候选业务窗口"
+		case ev.candidateReason == "runtime_membership_unavailable":
+			detail = "无法核对当前线上分组成员，无法区分在用成员与候选，不计算候选业务窗口"
+		case ev.candidateReason == "runtime_member_unmapped":
+			detail = "当前线上分组存在缺少当前批次唯一映射的成员，无法按真实候选资格计算业务窗口"
+		case ev.candidateReason == "no_eligible_candidate":
+			detail = "当前轮无可用的活跃候选评分（存活、绑定、当前轮次、来源或证书证明未通过）"
+		case !runSucceeded:
 			detail = "最近一次评测未成功或尚无成功评测，当前无可用候选"
-		} else if len(scoresMap) == 0 {
+		case len(scoresMap) == 0:
 			detail = "当前无评分快照"
-		} else {
+		default:
 			detail = "当前轮无可用的活跃候选评分（存活、绑定、当前轮次或来源校验未通过）"
 		}
 		add(ReadinessItem{ID: "best_candidate_windows", Title: "最佳候选业务窗口", Status: readinessNoData, Detail: detail, RequiredWindows: 3})
@@ -408,7 +581,11 @@ func (s *Service) AutoSafeReadiness() AutoSafeReadiness {
 	// 6. Evening peak status for the same best candidate as item 5.
 	switch {
 	case !qualityAvailable || !hasBest:
-		add(ReadinessItem{ID: "evening_peak", Title: "晚高峰窗口状态", Status: readinessNoData, Detail: "无可用候选评分快照"})
+		detail := "无可用候选评分快照"
+		if qualityAvailable && unknownTier {
+			detail = "证据等级未知：不计算候选晚高峰窗口"
+		}
+		add(ReadinessItem{ID: "evening_peak", Title: "晚高峰窗口状态", Status: readinessNoData, Detail: detail})
 	case decision.TimezoneReason == "timezone_unset_legacy" || decision.TimezoneReason == "timezone_invalid":
 		add(ReadinessItem{ID: "evening_peak", Title: "晚高峰窗口状态", Status: readinessBlock, Detail: "策略时区无效或未显式设置，无法验证 19:30-23:30 晚高峰窗口"})
 	case bestAssessment.Windows == 0:
@@ -446,7 +623,7 @@ func (s *Service) AutoSafeReadiness() AutoSafeReadiness {
 	case safeReadinessResolvedTier(decision) == quality.EvidenceTierBuiltinReachability:
 		add(ReadinessItem{ID: "monitor_status", Title: "daepulse-monitor 状态", Status: readinessNotApplicable, Detail: "builtin_reachability 仅使用内置 5 项匿名可达性探测；daepulse-monitor 为可选组件"})
 	case safeReadinessResolvedTier(decision) == quality.EvidenceTierMonitorStreaming:
-		current, history := readinessMonitorSamples(scoresMap, prepared, now, historyBinding, currentRunID, runSucceeded)
+		current, history := readinessMonitorSamples(ev.mapped, prepared, now, historyBinding, currentRunID, runSucceeded)
 		switch {
 		case current > 0:
 			add(ReadinessItem{ID: "monitor_status", Title: "daepulse-monitor 状态", Status: readinessPass, Detail: fmt.Sprintf("内存中存在 %d 个节点的当前轮 monitor_streaming 有效样本（30 分钟内）；monitor_streaming 必需 daepulse-monitor（本接口仅基于内存样本推断，不探测）", current)})
