@@ -341,14 +341,19 @@ func (d *commandDeployer) publishLocalManaged(ctx context.Context, payload Deplo
 	// Read-only prechecks complete before the final commit gate and before the
 	// first config/temp directory write.
 	existing, readErr := os.ReadFile(target)
-	if payload.ExpectedLiveSHA != "" && (readErr != nil || sha256Short(existing) != payload.ExpectedLiveSHA) {
-		res.Message = "本地配置已变化，请重新生成候选配置"
-		return res, fmt.Errorf("%s", res.Message)
-	}
 	if readErr != nil && !os.IsNotExist(readErr) {
 		return res, fmt.Errorf("旧配置读取失败")
 	}
-	if readErr == nil && d.studioDir() == "" {
+	baselinePresent := readErr == nil
+	baselineSHA := ""
+	if baselinePresent {
+		baselineSHA = sha256Short(existing)
+	}
+	if payload.ExpectedLiveSHA != "" && (!baselinePresent || baselineSHA != payload.ExpectedLiveSHA) {
+		res.Message = "本地配置已变化，请重新生成候选配置"
+		return res, fmt.Errorf("%s", res.Message)
+	}
+	if baselinePresent && d.studioDir() == "" {
 		return res, fmt.Errorf("缺少备份目录")
 	}
 	// Final auto-publish gate immediately before the first temp/config write.
@@ -386,6 +391,39 @@ func (d *commandDeployer) publishLocalManaged(ctx context.Context, payload Deplo
 		return res, fmt.Errorf("%s", res.Message)
 	}
 	res.Steps = append(res.Steps, StepResult{Name: "dae_validate", Status: "ok", DurationMS: time.Since(t0).Milliseconds(), Detail: "语法校验通过"})
+
+	// Re-read the target after validate and verify the expected baseline still
+	// exists with the same SHA-256. Any external create/modify/delete during
+	// validate must abort before backup or rename, touching only our temp file.
+	postExisting, postErr := os.ReadFile(target)
+	if baselinePresent {
+		if postErr != nil {
+			if os.IsNotExist(postErr) {
+				res.Message = "本地配置已变化，请重新生成候选配置"
+				return res, fmt.Errorf("%s", res.Message)
+			}
+			return res, fmt.Errorf("旧配置读取失败")
+		}
+		if sha256Short(postExisting) != baselineSHA {
+			res.Message = "本地配置已变化，请重新生成候选配置"
+			return res, fmt.Errorf("%s", res.Message)
+		}
+	} else {
+		if postErr == nil {
+			res.Message = "本地配置已变化，请重新生成候选配置"
+			return res, fmt.Errorf("%s", res.Message)
+		}
+		if !os.IsNotExist(postErr) {
+			return res, fmt.Errorf("旧配置读取失败")
+		}
+	}
+	// Re-run the commit gate after validate and the read-only target recheck,
+	// immediately before backup/rename. Refusal cleans up the temp file via defer.
+	if deferPreCommit(payload, &res) {
+		return res, nil
+	}
+	existing = postExisting
+	readErr = postErr
 
 	// Step 2: Backup existing config if present
 	t0 = time.Now()

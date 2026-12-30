@@ -478,16 +478,26 @@ func (s *Service) publish(ctx context.Context, trigger, revision string, reviewe
 	payload.Trigger = trigger
 	var gatePassed bool
 	var gatePauseEpoch uint64
+	var gatePausePinned bool
 	if trigger == "auto_safe" && s.quality != nil {
 		expected := payload
 		expectedRecs := rep.Recommendations
 		payload.PreCommitCheck = func() string {
 			reason, epoch := s.autoPublishCommitGate(ctx, dep, expected, expectedRecs)
-			if reason == "" {
-				gatePassed = true
-				gatePauseEpoch = epoch
+			if reason != "" {
+				return reason
 			}
-			return reason
+			if !gatePausePinned {
+				// Pin the pause epoch once for the entire publish attempt. Every
+				// later check must match this baseline; a pause+resume during a
+				// blocking precheck increments the epoch and is rejected here.
+				gatePauseEpoch = epoch
+				gatePausePinned = true
+			} else if epoch != gatePauseEpoch {
+				return "auto_state_changed"
+			}
+			gatePassed = true
+			return ""
 		}
 	}
 	res, err := dep.Publish(ctx, payload)

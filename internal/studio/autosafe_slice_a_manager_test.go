@@ -231,6 +231,26 @@ func TestSliceAManagerPreCommitCheckAfterBlockingRollbackStatus(t *testing.T) {
 			wantPaused:      true,
 			wantPauseReason: "concurrent pause",
 		},
+		{
+			name:    "pause_then_resume_during_rollback_status",
+			baseNow: baseNormal,
+			windows: []time.Time{peak1, peak2, baseNormal},
+			mutate: func(t *testing.T, m *sliceAManagerMockEnv, _ func(time.Time), _ time.Time) {
+				if err := m.env.svc.State().Update(func(st *StudioState) {
+					st.AutoPaused = true
+					st.AutoPauseReason = "temporary pause"
+				}); err != nil {
+					t.Fatal(err)
+				}
+				if err := m.env.svc.State().Update(func(st *StudioState) {
+					st.AutoPaused = false
+					st.AutoPauseReason = ""
+				}); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantReason: "auto_state_changed",
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
