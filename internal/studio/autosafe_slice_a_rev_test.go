@@ -674,6 +674,7 @@ routing {
 		{name: "consistent_mode_control", withSidecar: true, priorCertMode: TrojanCertModeStrict, wantRecommend: true},
 		{name: "mode_changed_before_first_build", withSidecar: true, priorCertMode: TrojanCertModeInsecure, wantRecommend: false},
 		{name: "prior_provenance_unprovable", withSidecar: true, priorCertMode: "", wantRecommend: false},
+		{name: "pin_prior_mode_unprovable", withSidecar: true, priorCertMode: TrojanCertModePin, wantRecommend: false},
 		{name: "current_proof_unprovable", withSidecar: false, priorCertMode: TrojanCertModeStrict, wantRecommend: false},
 	}
 	for _, tc := range cases {
@@ -741,6 +742,8 @@ routing {
 				candScore.CertModeSource = "default_strict"
 			} else if tc.priorCertMode == TrojanCertModeInsecure {
 				candScore.CertModeSource = "uri_allowinsecure"
+			} else if tc.priorCertMode == TrojanCertModePin {
+				candScore.CertModeSource = "uri_cert_mode"
 			}
 			candScore.InsecureTLS = tc.priorCertMode == TrojanCertModeInsecure
 			candScore.RefreshEvidenceWithPolicy(now, pol)
@@ -1034,6 +1037,239 @@ func TestSliceAAutoPausedDuringActualWriteIsNotCleared(t *testing.T) {
 	}
 }
 
+func TestSliceACommitGateStateLockBarrierRechecksFreshClock(t *testing.T) {
+	ctx := context.Background()
+	peak1 := time.Date(2026, 12, 25, 11, 30, 0, 0, time.UTC) // 19:30 Asia/Shanghai
+	peak2 := time.Date(2026, 12, 25, 12, 30, 0, 0, time.UTC) // 20:30 Asia/Shanghai
+	baseBlackout := time.Date(2026, 12, 26, 11, 29, 59, 0, time.UTC)
+	baseNormal := time.Date(2026, 12, 26, 16, 0, 0, 0, time.UTC)
+	cases := []struct {
+		name       string
+		baseNow    time.Time
+		windows    []time.Time
+		advance    time.Duration
+		wantOK     bool
+		wantReason string
+	}{
+		{
+			name:       "blackout_crossed_while_state_lock_held",
+			baseNow:    baseBlackout,
+			windows:    []time.Time{peak1, peak2, baseBlackout},
+			advance:    2 * time.Second, // 19:29:59 -> 19:30:01 Asia/Shanghai
+			wantOK:     false,
+			wantReason: "in_blackout_window",
+		},
+		{
+			name:       "72h_plus_1s_crossed_while_state_lock_held",
+			baseNow:    baseNormal,
+			windows:    []time.Time{baseNormal.Add(-72 * time.Hour), baseNormal.Add(-time.Hour), baseNormal},
+			advance:    time.Second,
+			wantOK:     false,
+			wantReason: "evidence_changed",
+		},
+		{
+			name:    "normal_control_publishes_cleanly",
+			baseNow: baseNormal,
+			windows: []time.Time{peak1, peak2, baseNormal},
+			advance: 0,
+			wantOK:  true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var clockMu sync.Mutex
+			current := tc.baseNow
+			setNow := func(ts time.Time) {
+				clockMu.Lock()
+				current = ts
+				clockMu.Unlock()
+			}
+			var armAfterNow atomic.Bool
+			afterNowRead := make(chan struct{}, 1)
+			nowFn := func() time.Time {
+				clockMu.Lock()
+				ts := current
+				clockMu.Unlock()
+				if armAfterNow.CompareAndSwap(true, false) {
+					afterNowRead <- struct{}{}
+				}
+				return ts
+			}
+			entered := make(chan struct{})
+			release := make(chan struct{})
+			var enteredOnce sync.Once
+			var calls, reloads int32
+			reloader := func(context.Context, string) error {
+				atomic.AddInt32(&reloads, 1)
+				return nil
+			}
+			env := newSliceARealAutoEnv(t, tc.baseNow, tc.windows, reloader, nil, nowFn)
+			env.qm.SetLiveGroupProvider(func() map[string][]quality.LiveMemberInfo {
+				if atomic.AddInt32(&calls, 1) == 3 {
+					enteredOnce.Do(func() { close(entered) })
+					<-release
+				}
+				return map[string][]quality.LiveMemberInfo{"ai_service": {{Name: "protected"}, {Name: "incumbent"}, {Name: "keep"}}}
+			})
+			configBefore, err := os.ReadFile(env.livePath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			infoBefore, err := os.Stat(env.livePath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan struct {
+				ok     bool
+				reason string
+			}, 1)
+			go func() {
+				ok, reason := env.svc.MaybeAutoPublish(ctx, env.run)
+				done <- struct {
+					ok     bool
+					reason string
+				}{ok, reason}
+			}()
+			select {
+			case <-entered:
+			case <-time.After(5 * time.Second):
+				t.Fatal("final gate recompute did not reach LiveGroupProvider barrier")
+			}
+
+			// Hold the real state-store write lock while the final gate is past
+			// the provider barrier. Arm clock tracking, release the provider,
+			// and wait until the gate has read its pre-lock review clock
+			// (nowAfter). It then blocks on state.Get while this lock is held.
+			stateLocked := true
+			defer func() {
+				if stateLocked {
+					env.svc.state.mu.Unlock()
+				}
+			}()
+			env.svc.state.mu.Lock()
+			armAfterNow.Store(true)
+			close(release)
+			select {
+			case <-afterNowRead:
+			case <-time.After(5 * time.Second):
+				t.Fatal("final gate did not read pre-lock review clock")
+			}
+			if tc.advance > 0 {
+				setNow(tc.baseNow.Add(tc.advance))
+			}
+			env.svc.state.mu.Unlock()
+			stateLocked = false
+
+			var res struct {
+				ok     bool
+				reason string
+			}
+			select {
+			case res = <-done:
+			case <-time.After(5 * time.Second):
+				t.Fatal("auto-publish did not finish after state lock release")
+			}
+			st := env.svc.State().Get()
+			if tc.wantOK {
+				if !res.ok {
+					t.Fatalf("positive control must publish cleanly: reason=%q", res.reason)
+				}
+				if got := atomic.LoadInt32(&reloads); got != 1 {
+					t.Fatalf("positive control must reload once: reloads=%d", got)
+				}
+				if st.AutoPaused {
+					t.Fatalf("positive control must not set AutoPaused: %+v", st)
+				}
+				if st.LastAutoPublishAt == "" {
+					t.Fatalf("positive control must record LastAutoPublishAt: %+v", st)
+				}
+				temps, _ := filepath.Glob(filepath.Join(env.dir, ".daepulse-next-*"))
+				if len(temps) != 0 {
+					t.Fatalf("successful publish left temp files: %v", temps)
+				}
+				return
+			}
+			if res.ok || res.reason != tc.wantReason {
+				t.Fatalf("state-lock barrier case must defer with %q: ok=%v reason=%q", tc.wantReason, res.ok, res.reason)
+			}
+			if got := atomic.LoadInt32(&reloads); got != 0 {
+				t.Fatalf("refused gate must not reload dae: reloads=%d", got)
+			}
+			configAfter, err := os.ReadFile(env.livePath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(configAfter) != string(configBefore) {
+				t.Fatal("refused gate changed config.dae")
+			}
+			infoAfter, err := os.Stat(env.livePath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !infoAfter.ModTime().Equal(infoBefore.ModTime()) || infoAfter.Size() != infoBefore.Size() {
+				t.Fatal("refused gate wrote config.dae")
+			}
+			temps, _ := filepath.Glob(filepath.Join(env.dir, ".daepulse-next-*"))
+			if len(temps) != 0 {
+				t.Fatalf("refused gate left temp files: %v", temps)
+			}
+			if st.AutoPaused {
+				t.Fatalf("refused gate must not set AutoPaused: %+v", st)
+			}
+			if st.PublishDeferredReason != tc.wantReason {
+				t.Fatalf("deferred reason not recorded: %+v", st)
+			}
+			if st.LastAutoPublishAt != "" {
+				t.Fatalf("refused gate recorded a publish time: %+v", st)
+			}
+		})
+	}
+}
+
+func TestSliceAResumeAfterPauseAutoPublishesCleanly(t *testing.T) {
+	ctx := context.Background()
+	baseNow := time.Date(2026, 12, 26, 16, 0, 0, 0, time.UTC)
+	peak1 := time.Date(2026, 12, 25, 11, 30, 0, 0, time.UTC)
+	peak2 := time.Date(2026, 12, 25, 12, 30, 0, 0, time.UTC)
+	var reloads int32
+	reloader := func(context.Context, string) error {
+		atomic.AddInt32(&reloads, 1)
+		return nil
+	}
+	env := newSliceARealAutoEnv(t, baseNow, []time.Time{peak1, peak2, baseNow}, reloader, nil, nil)
+	if err := env.svc.State().Update(func(st *StudioState) {
+		st.AutoPaused = true
+		st.AutoPauseReason = "manual pause"
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if ok, reason := env.svc.MaybeAutoPublish(ctx, env.run); ok || !strings.Contains(reason, "auto_paused") {
+		t.Fatalf("paused state must refuse auto-publish: ok=%v reason=%q", ok, reason)
+	}
+	if got := atomic.LoadInt32(&reloads); got != 0 {
+		t.Fatalf("paused state must not reload: reloads=%d", got)
+	}
+	if err := env.svc.State().Update(func(st *StudioState) {
+		st.AutoPaused = false
+		st.AutoPauseReason = ""
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if ok, reason := env.svc.MaybeAutoPublish(ctx, env.run); !ok {
+		t.Fatalf("resume after pause must publish cleanly: reason=%q", reason)
+	}
+	if got := atomic.LoadInt32(&reloads); got != 1 {
+		t.Fatalf("resume publish must reload once: reloads=%d", got)
+	}
+	st := env.svc.State().Get()
+	if st.AutoPaused || st.AutoPauseReason != "" {
+		t.Fatalf("resumed state must remain unpaused: %+v", st)
+	}
+	if st.LastAutoPublishAt == "" {
+		t.Fatalf("resume publish must record LastAutoPublishAt: %+v", st)
+	}
+}
+
 func sliceACertHistoryFixture(t *testing.T, now time.Time) (*Service, *quality.Manager, quality.Policy, string, string) {
 	t.Helper()
 	dir := t.TempDir()
@@ -1153,6 +1389,31 @@ func TestSliceACertHistoryRequiresSampledProvenanceAndRejectsModeChanges(t *test
 			}
 		})
 	}
+	t.Run("pin_proof_mode_rejected_and_enrich_clears", func(t *testing.T) {
+		svc, qm, pol, binding, token := sliceACertHistoryFixture(t, now)
+		score := sliceACertHistoryScore(pol, binding, token, now, TrojanCertModePin, "uri_cert_mode")
+		if !score.BusinessReady || len(score.Business["ai_service"]) != 3 {
+			t.Fatalf("pin fixture not ready: %+v", score.Evidence["ai_service"])
+		}
+		if err := qm.Store().SaveScores(map[string]quality.NodeScore{"candidate": score}); err != nil {
+			t.Fatal(err)
+		}
+		pinState := trojanCertState{ProofReady: true, Proof: map[string]string{"candidate": TrojanCertModePin}}
+		scores := []quality.NodeScore{score}
+		svc.bindHistoryCert(scores, pinState)
+		if len(scores[0].Business["ai_service"]) != 0 || scores[0].BusinessReady || scores[0].Evidence["ai_service"].Ready {
+			t.Fatalf("pin proof mode must not preserve history: %+v", scores[0])
+		}
+		stored := qm.Store().ScoresMap()["candidate"]
+		if len(stored.Business["ai_service"]) != 0 || stored.BusinessReady || stored.Evidence["ai_service"].Ready {
+			t.Fatalf("pin proof mode must clear stored history: %+v", stored)
+		}
+		enriched := []quality.NodeScore{score}
+		enrichScoresCert(enriched, pinState)
+		if enriched[0].CertMode != "" || enriched[0].CertModeSource != "" || enriched[0].InsecureTLS {
+			t.Fatalf("pin proof mode must not be exposed as proven cert metadata: mode=%q source=%q insecure=%v", enriched[0].CertMode, enriched[0].CertModeSource, enriched[0].InsecureTLS)
+		}
+	})
 }
 
 func TestSliceAThreeRoundSampledScoringRebuildStrictTrojan(t *testing.T) {

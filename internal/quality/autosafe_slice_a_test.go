@@ -35,6 +35,22 @@ func sliceAObs(at time.Time, checks map[string]checkResult, exit, binding, token
 	return obs
 }
 
+func sliceATrojanRaw(overrides map[string]any) map[string]any {
+	raw := map[string]any{
+		"type":     "trojan",
+		"password": "test-trojan-password",
+		"sni":      "example.com",
+	}
+	for k, v := range overrides {
+		if v == nil {
+			delete(raw, k)
+			continue
+		}
+		raw[k] = v
+	}
+	return raw
+}
+
 func TestSliceACertModeSamplerStampsInMemoryProvenance(t *testing.T) {
 	cases := []struct {
 		name       string
@@ -44,43 +60,43 @@ func TestSliceACertModeSamplerStampsInMemoryProvenance(t *testing.T) {
 	}{
 		{
 			name:       "trojan_uri_default_strict",
-			node:       FeedNode{Name: "n", Proto: "trojan", URI: "trojan://p@example.com:443?sni=example.com#frag"},
+			node:       FeedNode{Name: "n", Proto: "trojan", URI: "trojan://p@example.com:443?sni=example.com#frag", Raw: sliceATrojanRaw(nil)},
 			wantMode:   CertModeStrict,
 			wantSource: certSourceURIDefault,
 		},
 		{
 			name:       "trojan_uri_allow_insecure",
-			node:       FeedNode{Name: "n", Proto: "trojan", URI: "trojan://p@example.com:443?allowInsecure=1"},
+			node:       FeedNode{Name: "n", Proto: "trojan", URI: "trojan://p@example.com:443?allowInsecure=1", Raw: sliceATrojanRaw(map[string]any{"skip-cert-verify": true})},
 			wantMode:   CertModeInsecure,
 			wantSource: "uri_allowinsecure",
 		},
 		{
-			name:       "trojan_uri_cert_mode_pin",
-			node:       FeedNode{Name: "n", Proto: "trojan", URI: "trojan://p@example.com:443?cert_mode=pin&cert_pin=abc"},
-			wantMode:   CertModePin,
-			wantSource: certSourceURICertMode,
+			name:       "trojan_uri_cert_mode_pin_unsupported",
+			node:       FeedNode{Name: "n", Proto: "trojan", URI: "trojan://p@example.com:443?cert_mode=pin&cert_pin=abc", Raw: sliceATrojanRaw(nil)},
+			wantMode:   "",
+			wantSource: "",
 		},
 		{
-			name:       "trojan_uri_cert_pin",
-			node:       FeedNode{Name: "n", Proto: "trojan", URI: "trojan://p@example.com:443?cert_pin=abc"},
-			wantMode:   CertModePin,
-			wantSource: certSourceURICertPin,
+			name:       "trojan_uri_cert_pin_unsupported",
+			node:       FeedNode{Name: "n", Proto: "trojan", URI: "trojan://p@example.com:443?cert_pin=abc", Raw: sliceATrojanRaw(nil)},
+			wantMode:   "",
+			wantSource: "",
 		},
 		{
 			name:       "trojan_uri_explicit_conflicts_with_skip",
-			node:       FeedNode{Name: "n", Proto: "trojan", URI: "trojan://p@example.com:443?cert_mode=strict&allowInsecure=1"},
+			node:       FeedNode{Name: "n", Proto: "trojan", URI: "trojan://p@example.com:443?cert_mode=strict&allowInsecure=1", Raw: sliceATrojanRaw(nil)},
 			wantMode:   "",
 			wantSource: "",
 		},
 		{
 			name:       "trojan_clash_skip_true",
-			node:       FeedNode{Name: "n", Proto: "trojan", Raw: map[string]any{"skip-cert-verify": true}},
+			node:       FeedNode{Name: "n", Proto: "trojan", Raw: sliceATrojanRaw(map[string]any{"skip-cert-verify": true})},
 			wantMode:   CertModeInsecure,
 			wantSource: certSourceClashSkip,
 		},
 		{
 			name:       "trojan_clash_default_strict",
-			node:       FeedNode{Name: "n", Proto: "trojan", Raw: map[string]any{"sni": "example.com"}},
+			node:       FeedNode{Name: "n", Proto: "trojan", Raw: sliceATrojanRaw(nil)},
 			wantMode:   CertModeStrict,
 			wantSource: certSourceClashDefault,
 		},
@@ -96,6 +112,329 @@ func TestSliceACertModeSamplerStampsInMemoryProvenance(t *testing.T) {
 			obs := NewNodeObservation(tc.node, nil, "2026-12-26T00:00:00Z")
 			if obs.CertMode != tc.wantMode || obs.CertModeSource != tc.wantSource {
 				t.Fatalf("mode=%q source=%q want mode=%q source=%q", obs.CertMode, obs.CertModeSource, tc.wantMode, tc.wantSource)
+			}
+		})
+	}
+}
+
+func TestSliceACertModePerCorePolicyMatchesGeneratedOutbound(t *testing.T) {
+	strictURI := "trojan://p@example.com:443?sni=example.com#n"
+	insecureURI := "trojan://p@example.com:443?allowInsecure=1"
+	pinURI := "trojan://p@example.com:443?sni=example.com&cert_mode=pin&cert_pin=wrong-pin"
+	pinOnlyURI := "trojan://p@example.com:443?cert_pin=wrong-pin"
+	cases := []struct {
+		name       string
+		core       string
+		node       FeedNode
+		wantMode   string
+		wantSource string
+	}{
+		{
+			name:       "singbox_strict_match_control",
+			core:       "sing-box",
+			node:       FeedNode{Name: "n", Proto: "trojan", URI: strictURI, Raw: sliceATrojanRaw(nil)},
+			wantMode:   CertModeStrict,
+			wantSource: certSourceURIDefault,
+		},
+		{
+			name:       "mihomo_strict_match_control",
+			core:       "mihomo",
+			node:       FeedNode{Name: "n", Proto: "trojan", URI: strictURI, Raw: sliceATrojanRaw(nil)},
+			wantMode:   CertModeStrict,
+			wantSource: certSourceURIDefault,
+		},
+		{
+			name:       "both_cores_strict_match_control",
+			core:       "",
+			node:       FeedNode{Name: "n", Proto: "trojan", URI: strictURI, Raw: sliceATrojanRaw(nil)},
+			wantMode:   CertModeStrict,
+			wantSource: certSourceURIDefault,
+		},
+		{
+			name:       "singbox_insecure_match_control",
+			core:       "sing-box",
+			node:       FeedNode{Name: "n", Proto: "trojan", URI: insecureURI, Raw: sliceATrojanRaw(map[string]any{"skip-cert-verify": true})},
+			wantMode:   CertModeInsecure,
+			wantSource: "uri_allowinsecure",
+		},
+		{
+			name:       "mihomo_insecure_match_control",
+			core:       "mihomo",
+			node:       FeedNode{Name: "n", Proto: "trojan", URI: insecureURI, Raw: sliceATrojanRaw(map[string]any{"skip-cert-verify": true})},
+			wantMode:   CertModeInsecure,
+			wantSource: "uri_allowinsecure",
+		},
+		{
+			name:       "both_cores_insecure_match_control",
+			core:       "",
+			node:       FeedNode{Name: "n", Proto: "trojan", URI: insecureURI, Raw: sliceATrojanRaw(map[string]any{"skip-cert-verify": true})},
+			wantMode:   CertModeInsecure,
+			wantSource: "uri_allowinsecure",
+		},
+		{
+			name:       "declared_insecure_actual_strict_singbox",
+			core:       "sing-box",
+			node:       FeedNode{Name: "n", Proto: "trojan", URI: insecureURI, Raw: sliceATrojanRaw(nil)},
+			wantMode:   "",
+			wantSource: "",
+		},
+		{
+			name:       "declared_insecure_actual_strict_mihomo",
+			core:       "mihomo",
+			node:       FeedNode{Name: "n", Proto: "trojan", URI: insecureURI, Raw: sliceATrojanRaw(nil)},
+			wantMode:   "",
+			wantSource: "",
+		},
+		{
+			name:       "declared_insecure_actual_strict_both",
+			core:       "",
+			node:       FeedNode{Name: "n", Proto: "trojan", URI: insecureURI, Raw: sliceATrojanRaw(nil)},
+			wantMode:   "",
+			wantSource: "",
+		},
+		{
+			name:       "declared_strict_actual_insecure_singbox",
+			core:       "sing-box",
+			node:       FeedNode{Name: "n", Proto: "trojan", URI: strictURI, Raw: sliceATrojanRaw(map[string]any{"skip-cert-verify": true})},
+			wantMode:   "",
+			wantSource: "",
+		},
+		{
+			name:       "declared_strict_actual_insecure_mihomo",
+			core:       "mihomo",
+			node:       FeedNode{Name: "n", Proto: "trojan", URI: strictURI, Raw: sliceATrojanRaw(map[string]any{"skip-cert-verify": true})},
+			wantMode:   "",
+			wantSource: "",
+		},
+		{
+			name:       "declared_strict_actual_insecure_both",
+			core:       "",
+			node:       FeedNode{Name: "n", Proto: "trojan", URI: strictURI, Raw: sliceATrojanRaw(map[string]any{"skip-cert-verify": true})},
+			wantMode:   "",
+			wantSource: "",
+		},
+		{
+			name:       "pin_uri_unsupported_singbox",
+			core:       "sing-box",
+			node:       FeedNode{Name: "n", Proto: "trojan", URI: pinURI, Raw: sliceATrojanRaw(nil)},
+			wantMode:   "",
+			wantSource: "",
+		},
+		{
+			name:       "pin_uri_unsupported_mihomo",
+			core:       "mihomo",
+			node:       FeedNode{Name: "n", Proto: "trojan", URI: pinURI, Raw: sliceATrojanRaw(nil)},
+			wantMode:   "",
+			wantSource: "",
+		},
+		{
+			name:       "pin_only_uri_unsupported_singbox",
+			core:       "sing-box",
+			node:       FeedNode{Name: "n", Proto: "trojan", URI: pinOnlyURI, Raw: sliceATrojanRaw(nil)},
+			wantMode:   "",
+			wantSource: "",
+		},
+		{
+			name:       "pin_raw_unsupported_singbox",
+			core:       "sing-box",
+			node:       FeedNode{Name: "n", Proto: "trojan", Raw: sliceATrojanRaw(map[string]any{"cert_pin": "wrong-pin"})},
+			wantMode:   "",
+			wantSource: "",
+		},
+		{
+			name:       "pin_raw_unsupported_mihomo",
+			core:       "mihomo",
+			node:       FeedNode{Name: "n", Proto: "trojan", Raw: sliceATrojanRaw(map[string]any{"cert_pin": "wrong-pin"})},
+			wantMode:   "",
+			wantSource: "",
+		},
+		{
+			name:       "raw_cert_mode_pin_unsupported",
+			core:       "sing-box",
+			node:       FeedNode{Name: "n", Proto: "trojan", Raw: sliceATrojanRaw(map[string]any{"cert_mode": CertModePin})},
+			wantMode:   "",
+			wantSource: "",
+		},
+		{
+			name:       "raw_fingerprint_unsupported_mihomo",
+			core:       "mihomo",
+			node:       FeedNode{Name: "n", Proto: "trojan", URI: strictURI, Raw: sliceATrojanRaw(map[string]any{"fingerprint": "sha256:abc"})},
+			wantMode:   "",
+			wantSource: "",
+		},
+		{
+			name:       "raw_cert_mode_insecure_not_enforced_by_singbox",
+			core:       "sing-box",
+			node:       FeedNode{Name: "n", Proto: "trojan", URI: insecureURI, Raw: sliceATrojanRaw(map[string]any{"cert_mode": CertModeInsecure})},
+			wantMode:   "",
+			wantSource: "",
+		},
+		{
+			name:       "singbox_missing_credential_unprovable",
+			core:       "sing-box",
+			node:       FeedNode{Name: "n", Proto: "trojan", URI: strictURI, Raw: sliceATrojanRaw(map[string]any{"password": nil})},
+			wantMode:   "",
+			wantSource: "",
+		},
+		{
+			name:       "mihomo_missing_type_unprovable",
+			core:       "mihomo",
+			node:       FeedNode{Name: "n", Proto: "trojan", Raw: sliceATrojanRaw(map[string]any{"type": nil})},
+			wantMode:   "",
+			wantSource: "",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			obs := NewNodeObservationForCore(tc.node, nil, "2026-12-26T00:00:00Z", tc.core)
+			if obs.CertMode != tc.wantMode || obs.CertModeSource != tc.wantSource {
+				t.Fatalf("mode=%q source=%q want mode=%q source=%q", obs.CertMode, obs.CertModeSource, tc.wantMode, tc.wantSource)
+			}
+		})
+	}
+}
+
+func TestSliceACertModeUnverifiableTrojanFailsClosedInScoring(t *testing.T) {
+	pol := sliceAPolicy()
+	binding := sliceABinding()
+	token := "cert-policy-token"
+	base := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC) // 20:00 Asia/Shanghai
+	roundTimes := []time.Time{base, base.Add(time.Hour), base.Add(2 * time.Hour)}
+	strictNode := FeedNode{Name: "candidate", Proto: "trojan", URI: "trojan://p@example.com:443?sni=example.com", Raw: sliceATrojanRaw(nil)}
+	insecureNode := FeedNode{Name: "candidate", Proto: "trojan", URI: "trojan://p@example.com:443?allowInsecure=1", Raw: sliceATrojanRaw(map[string]any{"skip-cert-verify": true})}
+	certObs := func(node FeedNode, core string, at time.Time) NodeObservation {
+		obs := NewNodeObservationForCore(node, nil, at.Format(time.RFC3339), core)
+		obs.Binding = binding
+		obs.HistoryBinding = token
+		obs.Alive = true
+		obs.LatencyMS, obs.P95MS = 180, 400
+		obs.AIReady, obs.StreamReady = true, true
+		obs.ExitHash, obs.CountryCF, obs.CountryIPInfo, obs.ASN = "A", "US", "US", "AS1"
+		obs.BusinessObserved = true
+		obs.Business = summarizeBusiness(healthyChecks(), at)
+		return obs
+	}
+	validScore := func(node FeedNode, core string) NodeScore {
+		t.Helper()
+		var sc NodeScore
+		for i, at := range roundTimes {
+			obs := certObs(node, core, at)
+			if i == 0 {
+				sc = ApplyObservation(nil, obs, pol)
+			} else {
+				sc = ApplyObservation(&sc, obs, pol)
+			}
+		}
+		sc.RefreshEvidenceWithPolicy(roundTimes[2], pol)
+		return sc
+	}
+
+	for _, tc := range []struct {
+		name       string
+		node       FeedNode
+		core       string
+		wantMode   string
+		wantSource string
+	}{
+		{name: "strict_match_mihomo", node: strictNode, core: "mihomo", wantMode: CertModeStrict, wantSource: certSourceURIDefault},
+		{name: "strict_match_singbox", node: strictNode, core: "sing-box", wantMode: CertModeStrict, wantSource: certSourceURIDefault},
+		{name: "insecure_match_mihomo", node: insecureNode, core: "mihomo", wantMode: CertModeInsecure, wantSource: "uri_allowinsecure"},
+		{name: "insecure_match_singbox", node: insecureNode, core: "sing-box", wantMode: CertModeInsecure, wantSource: "uri_allowinsecure"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sc := validScore(tc.node, tc.core)
+			if sc.CertMode != tc.wantMode || sc.CertModeSource != tc.wantSource {
+				t.Fatalf("mode=%q source=%q want mode=%q source=%q", sc.CertMode, sc.CertModeSource, tc.wantMode, tc.wantSource)
+			}
+			if sc.InsecureTLS != (tc.wantMode == CertModeInsecure) {
+				t.Fatalf("InsecureTLS=%v mode=%q", sc.InsecureTLS, sc.CertMode)
+			}
+			if len(sc.Business["ai_service"]) != 3 || !sc.BusinessReady || !sc.Evidence["ai_service"].Ready {
+				t.Fatalf("matched policy must count 3 ready windows: windows=%d ready=%v evidence=%+v", len(sc.Business["ai_service"]), sc.BusinessReady, sc.Evidence["ai_service"])
+			}
+		})
+	}
+
+	badCases := []struct {
+		name string
+		node FeedNode
+		core string
+	}{
+		{
+			name: "unsupported_pin_uri_wrong_pin_mihomo",
+			node: FeedNode{Name: "candidate", Proto: "trojan", URI: "trojan://p@example.com:443?sni=example.com&cert_mode=pin&cert_pin=wrong-pin", Raw: sliceATrojanRaw(nil)},
+			core: "mihomo",
+		},
+		{
+			name: "unsupported_pin_uri_wrong_pin_singbox",
+			node: FeedNode{Name: "candidate", Proto: "trojan", URI: "trojan://p@example.com:443?sni=example.com&cert_mode=pin&cert_pin=wrong-pin", Raw: sliceATrojanRaw(nil)},
+			core: "sing-box",
+		},
+		{
+			name: "unsupported_pin_raw_mihomo",
+			node: FeedNode{Name: "candidate", Proto: "trojan", Raw: sliceATrojanRaw(map[string]any{"cert_pin": "wrong-pin"})},
+			core: "mihomo",
+		},
+		{
+			name: "declared_insecure_actual_strict_mihomo",
+			node: FeedNode{Name: "candidate", Proto: "trojan", URI: "trojan://p@example.com:443?allowInsecure=1", Raw: sliceATrojanRaw(nil)},
+			core: "mihomo",
+		},
+		{
+			name: "declared_insecure_actual_strict_singbox",
+			node: FeedNode{Name: "candidate", Proto: "trojan", URI: "trojan://p@example.com:443?allowInsecure=1", Raw: sliceATrojanRaw(nil)},
+			core: "sing-box",
+		},
+		{
+			name: "declared_strict_actual_insecure_mihomo",
+			node: FeedNode{Name: "candidate", Proto: "trojan", URI: "trojan://p@example.com:443?sni=example.com", Raw: sliceATrojanRaw(map[string]any{"skip-cert-verify": true})},
+			core: "mihomo",
+		},
+		{
+			name: "declared_strict_actual_insecure_singbox",
+			node: FeedNode{Name: "candidate", Proto: "trojan", URI: "trojan://p@example.com:443?sni=example.com", Raw: sliceATrojanRaw(map[string]any{"skip-cert-verify": true})},
+			core: "sing-box",
+		},
+		{
+			name: "raw_fingerprint_unsupported_singbox",
+			node: FeedNode{Name: "candidate", Proto: "trojan", Raw: sliceATrojanRaw(map[string]any{"fingerprint": "sha256:abc"})},
+			core: "sing-box",
+		},
+	}
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			var sc NodeScore
+			for i, at := range roundTimes {
+				obs := certObs(tc.node, tc.core, at)
+				if obs.CertMode != "" || obs.CertModeSource != "" {
+					t.Fatalf("round %d must not stamp unprovable policy: mode=%q source=%q", i, obs.CertMode, obs.CertModeSource)
+				}
+				if i == 0 {
+					sc = ApplyObservation(nil, obs, pol)
+				} else {
+					sc = ApplyObservation(&sc, obs, pol)
+				}
+			}
+			sc.RefreshEvidenceWithPolicy(roundTimes[2], pol)
+			if len(sc.Business["ai_service"]) != 0 {
+				t.Fatalf("unprovable policy must not count business windows: %d", len(sc.Business["ai_service"]))
+			}
+			if sc.CertMode != "" || sc.CertModeSource != "" || sc.InsecureTLS || sc.CurrentBusinessObserved || sc.BusinessReady || sc.Evidence["ai_service"].Ready {
+				t.Fatalf("unprovable policy must remain unproven and not publishable: mode=%q source=%q insecure=%v observed=%v ready=%v evidence=%+v", sc.CertMode, sc.CertModeSource, sc.InsecureTLS, sc.CurrentBusinessObserved, sc.BusinessReady, sc.Evidence["ai_service"])
+			}
+
+			valid := validScore(strictNode, tc.core)
+			if !valid.BusinessReady || len(valid.Business["ai_service"]) != 3 {
+				t.Fatalf("strict baseline must be ready before inheritance check: %+v", valid)
+			}
+			badAt := roundTimes[2].Add(time.Hour)
+			next := ApplyObservation(&valid, certObs(tc.node, tc.core, badAt), pol)
+			next.RefreshEvidenceWithPolicy(badAt, pol)
+			if len(next.Business["ai_service"]) != 0 {
+				t.Fatalf("unprovable policy must not inherit prior windows: %d", len(next.Business["ai_service"]))
+			}
+			if next.CertMode != "" || next.CertModeSource != "" || next.InsecureTLS || next.CurrentBusinessObserved || next.BusinessReady || next.Evidence["ai_service"].Ready {
+				t.Fatalf("unprovable policy must clear provenance and history: mode=%q source=%q insecure=%v observed=%v ready=%v evidence=%+v", next.CertMode, next.CertModeSource, next.InsecureTLS, next.CurrentBusinessObserved, next.BusinessReady, next.Evidence["ai_service"])
 			}
 		})
 	}
@@ -371,6 +710,7 @@ func TestSliceARestartLosesInMemoryBindingAndCertFieldsNotPersisted(t *testing.T
 		now.Add(-2 * time.Hour), now.Add(-time.Hour), now,
 	}), now)
 	score.CertMode = "insecure"
+	score.CertModeSource = "uri_allowinsecure"
 	score.InsecureTLS = true
 	score.RunID = "run-1"
 	if err := st.SaveScores(map[string]NodeScore{"candidate": score}); err != nil {
@@ -380,7 +720,7 @@ func TestSliceARestartLosesInMemoryBindingAndCertFieldsNotPersisted(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(string(raw), "insecure") || strings.Contains(string(raw), "cert_mode") {
+	if strings.Contains(string(raw), "insecure") || strings.Contains(string(raw), "cert_mode") || strings.Contains(string(raw), "uri_allow") || strings.Contains(string(raw), "cert_mode_source") {
 		t.Fatalf("sensitive certificate fields persisted: %s", raw)
 	}
 
@@ -392,6 +732,9 @@ func TestSliceARestartLosesInMemoryBindingAndCertFieldsNotPersisted(t *testing.T
 		t.Fatal("restart must generate a new process-local history binding")
 	}
 	loaded := restarted.ScoresMap()["candidate"]
+	if loaded.CertMode != "" || loaded.CertModeSource != "" || loaded.InsecureTLS {
+		t.Fatalf("restart must not restore in-memory certificate fields: mode=%q source=%q insecure=%v", loaded.CertMode, loaded.CertModeSource, loaded.InsecureTLS)
+	}
 	if loaded.HistoryBinding != "" || len(loaded.Business["ai_service"]) != 3 {
 		t.Fatalf("restart should lose in-memory binding while keeping history for audit: token=%q windows=%d", loaded.HistoryBinding, len(loaded.Business["ai_service"]))
 	}

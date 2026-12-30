@@ -49,8 +49,13 @@ func ApplyObservation(prev *NodeScore, obs NodeObservation, policy Policy) NodeS
 	certMode := strings.TrimSpace(obs.CertMode)
 	certSource := strings.TrimSpace(obs.CertModeSource)
 	trojan := strings.EqualFold(strings.TrimSpace(obs.Proto), "trojan") || (prev != nil && strings.EqualFold(strings.TrimSpace(prev.Proto), "trojan"))
-	if trojan && certSource == "" {
+	trojanUnverified := trojan && !certModeVerifiable("trojan", certMode, certSource)
+	if trojanUnverified {
 		certMode = ""
+		certSource = ""
+		obs.Business = nil
+		obs.BusinessObserved = false
+		observed = false
 	}
 	mergePrev := prev
 	if trojan {
@@ -58,9 +63,10 @@ func ApplyObservation(prev *NodeScore, obs NodeObservation, policy Policy) NodeS
 		// previous in-memory score and the current observation carry verifiable
 		// sampling provenance for the same mode. Persisted scores have no
 		// provenance (json:"-"), so old windows are never backfilled from the
-		// current mode.
+		// current mode. An unverifiable pin/mismatch round counts no business
+		// window and never inherits prior history.
 		mergePrev = nil
-		if prev != nil && certSource != "" && strings.TrimSpace(prev.CertModeSource) != "" && strings.TrimSpace(prev.CertMode) == certMode {
+		if !trojanUnverified && prev != nil && certSource != "" && strings.TrimSpace(prev.CertModeSource) != "" && strings.TrimSpace(prev.CertMode) == certMode {
 			mergePrev = prev
 		}
 	} else if prev != nil && prev.CertMode != "" && certMode != "" && prev.CertMode != certMode {

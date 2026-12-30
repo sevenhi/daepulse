@@ -640,7 +640,9 @@ func (m *Manager) executeRun(ctx context.Context, run *QualityRun, pol Policy, c
 		m.mu.Unlock()
 
 		var obsList []NodeObservation
+		probeCore := "mihomo"
 		if pol.CoreType == "sing-box" {
+			probeCore = "sing-box"
 			obsList, err = RunSingBoxBatch(ctx, corePath, pol.BypassDSCP, m.store, pol, batch)
 		} else {
 			obsList, err = RunMihomoBatch(ctx, corePath, pol.BypassDSCP, m.store, pol, batch)
@@ -669,7 +671,7 @@ func (m *Manager) executeRun(ctx context.Context, run *QualityRun, pol Policy, c
 				obs.HistoryBinding = m.store.HistoryBinding()
 			}
 			if feedNode, ok := feedNodes[obs.Name]; ok {
-				obs.CertMode, obs.CertModeSource = sampleCertMode(feedNode)
+				obs.CertMode, obs.CertModeSource = sampleCertModeForCore(feedNode, probeCore)
 			}
 			ns := ApplyObservation(prev, obs, pol)
 			ns.Binding = keys[obs.Name]

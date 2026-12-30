@@ -79,6 +79,19 @@ func cloneMap(src map[string]any) map[string]any {
 	return cp
 }
 
+// mihomoProxyConfig is the exact proxy definition generated for real mihomo
+// probes: the FeedNode Raw map with the relay endpoint substituted. The
+// certificate-policy check inspects this same generated config.
+func mihomoProxyConfig(n FeedNode, server string, port int) map[string]any {
+	if n.Raw == nil {
+		return nil
+	}
+	pCopy := cloneMap(n.Raw)
+	pCopy["server"] = server
+	pCopy["port"] = port
+	return pCopy
+}
+
 // RunMihomoBatch evaluates a single batch via a temporary mihomo process + DSCP relay.
 func RunMihomoBatch(ctx context.Context, corePath string, dscp int, store *Store, policy Policy, batch []FeedNode) ([]NodeObservation, error) {
 	if len(batch) == 0 {
@@ -113,9 +126,7 @@ func RunMihomoBatch(ctx context.Context, corePath string, dscp int, store *Store
 		if err != nil {
 			return nil, err
 		}
-		pCopy := cloneMap(n.Raw)
-		pCopy["server"] = rHost
-		pCopy["port"] = rPort
+		pCopy := mihomoProxyConfig(n, rHost, rPort)
 		proxies = append(proxies, pCopy)
 		listeners = append(listeners, map[string]any{
 			"name":  fmt.Sprintf("l_%d", i),
@@ -189,7 +200,7 @@ func RunMihomoBatch(ctx context.Context, corePath string, dscp int, store *Store
 		wg.Add(1)
 		go func(idx int, node FeedNode, port int) {
 			defer wg.Done()
-			results[idx] = probeSingleNode(ctx, node, port, store, excluded, nowStr)
+			results[idx] = probeSingleNode(ctx, node, port, store, excluded, nowStr, "mihomo")
 		}(i, n, nodePorts[n.Name])
 	}
 	wg.Wait()
@@ -246,8 +257,8 @@ func classifyErr(err error) string {
 	}
 }
 
-func probeSingleNode(ctx context.Context, node FeedNode, port int, store *Store, excludedAI map[string]bool, checkedAt string) NodeObservation {
-	obs := NewNodeObservation(node, store, checkedAt)
+func probeSingleNode(ctx context.Context, node FeedNode, port int, store *Store, excludedAI map[string]bool, checkedAt, coreType string) NodeObservation {
+	obs := NewNodeObservationForCore(node, store, checkedAt, coreType)
 
 	// Stage 1: fast alive & latency check
 	c1 := makeProxyClient(port, 6*time.Second)
@@ -329,7 +340,7 @@ func probeSingleNode(ctx context.Context, node FeedNode, port int, store *Store,
 	}
 
 	obs.LatencyMS, obs.P95MS = calcStats(samples)
-	if store != nil && obs.CountryCF != "" && obs.CountryCF == obs.CountryIPInfo && obs.ASN != "" {
+	if store != nil && certModeVerifiable(node.Proto, obs.CertMode, obs.CertModeSource) && obs.CountryCF != "" && obs.CountryCF == obs.CountryIPInfo && obs.ASN != "" {
 		if h, ok := store.observeBusinessSample(ctx, node, port, obs.ExitHash); ok {
 			obs.Business = h
 			obs.BusinessObserved = true

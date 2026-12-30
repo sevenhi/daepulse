@@ -472,6 +472,25 @@ func (n *NodeScore) RefreshEvidenceWithPolicy(now time.Time, policy Policy) {
 	n.refreshEvidenceWithContext(now)
 }
 
+// PreparedEvidencePolicy captures resolved policy metadata (timezone,
+// evidence tier, clock-space definition) so a final clock check can evaluate
+// an already-captured in-memory score snapshot without re-reading policy or
+// tzdata while the publish commit is pending.
+type PreparedEvidencePolicy struct {
+	ctx businessContext
+}
+
+func PrepareEvidencePolicy(policy Policy) PreparedEvidencePolicy {
+	return PreparedEvidencePolicy{ctx: businessContextForPolicy(policy)}
+}
+
+func (p PreparedEvidencePolicy) RefreshEvidence(n *NodeScore, now time.Time) {
+	ctx := p.ctx
+	n.businessContext = &ctx
+	n.EvidenceTier = ctx.EvidenceTier
+	n.refreshEvidenceWithContext(now)
+}
+
 func noRedirect(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 
 func reliableFailure(kind string) bool {

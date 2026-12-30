@@ -832,42 +832,58 @@ func (s *Service) autoPublishCommitGate(ctx context.Context, dep Deployer, expec
 	if s.sourceGeneration() != sourceGen || sourceGen != expected.ExpectedSourceGeneration {
 		return "source_snapshot_changed", 0
 	}
-	// Fresh 72h validity check for every winning candidate window. Assess uses
-	// the fresh clock and current clock-space evidence rules.
+
+	// Capture the final synchronized snapshots first. These are the last
+	// potentially blocking state/store/manager reads before the deployer write.
+	stFinal := s.state.Get()
+	revFinal := store.Revision()
+	srcFinal := s.sourceGeneration()
+	policyFinalReason, finalLoc := s.autoPublishPolicyPrecheck(polAfter)
+	prepared := quality.PrepareEvidencePolicy(polAfter)
 	byName := make(map[string]quality.NodeScore, len(scores))
 	for _, sc := range scores {
 		byName[sc.Name] = sc
 	}
-	for _, rec := range freshRecs {
-		for _, name := range rec.Added {
-			sc, ok := byName[name]
-			if !ok {
-				return "evidence_changed", 0
-			}
-			sc.RefreshEvidenceWithPolicy(nowAfter, polAfter)
-			a := sc.Evidence[rec.Group]
-			if !a.Ready || (rec.Group == "ai_service" && !sc.BusinessReady) {
-				return "evidence_changed", 0
-			}
-		}
-	}
-	// Final sync check: no state, evidence or source mutation occurred during
-	// the short candidate-window validation above.
-	stFinal := s.state.Get()
+
+	// Only now read the final review clock. Everything below evaluates the
+	// already-captured in-memory snapshot with no further synchronized reads or
+	// blocking locks before returning to the deployer's first write.
+	nowFinal := s.autoCheckTime()
 	if stFinal.AutoPaused {
 		return "auto_paused", 0
 	}
 	if stFinal.AutoPauseEpoch != epoch {
 		return "auto_state_changed", 0
 	}
-	if revFinal := store.Revision(); revFinal != revAfter {
+	if policyFinalReason != "" {
+		return policyFinalReason, 0
+	}
+	if revFinal != revAfter {
 		if revFinal.Policy != revAfter.Policy {
 			return "policy_version_changed", 0
 		}
 		return "evidence_changed", 0
 	}
-	if s.sourceGeneration() != sourceGen {
+	if srcFinal != sourceGen || srcFinal != expected.ExpectedSourceGeneration {
 		return "source_snapshot_changed", 0
+	}
+	if quality.InBlackoutWindow(nowFinal.In(finalLoc), polAfter.BlackoutWindows) {
+		return autoPublishDeferredBlackout, 0
+	}
+	// Fresh 72h validity check for every winning candidate window against the
+	// final clock, using only the captured in-memory score snapshot.
+	for _, rec := range freshRecs {
+		for _, name := range rec.Added {
+			sc, ok := byName[name]
+			if !ok {
+				return "evidence_changed", 0
+			}
+			prepared.RefreshEvidence(&sc, nowFinal)
+			a := sc.Evidence[rec.Group]
+			if !a.Ready || (rec.Group == "ai_service" && !sc.BusinessReady) {
+				return "evidence_changed", 0
+			}
+		}
 	}
 	return "", epoch
 }
@@ -879,25 +895,33 @@ func (s *Service) autoPublishGate(policy quality.Policy) string {
 	return s.autoPublishGateAt(policy, s.autoCheckTime())
 }
 
-func (s *Service) autoPublishGateAt(policy quality.Policy, now time.Time) string {
+func (s *Service) autoPublishPolicyPrecheck(policy quality.Policy) (string, *time.Location) {
 	res := quality.ResolvePolicyLocation(policy)
 	if !res.Valid {
 		if res.Warning != "" {
 			log.Printf("studio auto_safe: %s", res.Warning)
 		}
 		if res.Legacy {
-			return "timezone_unset_legacy"
+			return "timezone_unset_legacy", nil
 		}
-		return "timezone_invalid"
+		return "timezone_invalid", nil
 	}
 	tier, tierWarn := quality.ResolveEvidenceTier(policy)
 	if tierWarn != "" {
 		log.Printf("studio auto_safe: %s", tierWarn)
 	}
 	if tier != quality.EvidenceTierMonitorStreaming {
-		return "evidence_tier_not_publishable"
+		return "evidence_tier_not_publishable", nil
 	}
-	if quality.InBlackoutWindow(now.In(res.Location), policy.BlackoutWindows) {
+	return "", res.Location
+}
+
+func (s *Service) autoPublishGateAt(policy quality.Policy, now time.Time) string {
+	reason, loc := s.autoPublishPolicyPrecheck(policy)
+	if reason != "" {
+		return reason
+	}
+	if quality.InBlackoutWindow(now.In(loc), policy.BlackoutWindows) {
 		return autoPublishDeferredBlackout
 	}
 	return ""

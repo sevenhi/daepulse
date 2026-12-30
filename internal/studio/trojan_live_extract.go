@@ -566,8 +566,11 @@ func enrichScoresCert(scores []quality.NodeScore, st trojanCertState) {
 	}
 	for i := range scores {
 		mode, ok := st.Proof[scores[i].Name]
-		if !ok {
+		if !ok || (mode != TrojanCertModeStrict && mode != TrojanCertModeInsecure) {
+			// Pin/unknown modes are not enforceable by the Slice A probe cores;
+			// never expose them as proven certificate metadata.
 			scores[i].CertMode = ""
+			scores[i].CertModeSource = ""
 			scores[i].InsecureTLS = false
 			continue
 		}

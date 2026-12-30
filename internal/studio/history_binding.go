@@ -34,7 +34,14 @@ func hasBusinessHistory(n *quality.NodeScore) bool {
 func provenCurrentCertMode(certState trojanCertState, n *quality.NodeScore) (string, bool) {
 	if certState.ProofReady {
 		if mode, ok := certState.Proof[n.Name]; ok && mode != "" {
-			return mode, true
+			switch mode {
+			case quality.CertModeStrict, quality.CertModeInsecure:
+				return mode, true
+			default:
+				// pin/unknown modes are not enforceable by the Slice A probe
+				// cores and must never be treated as proven evidence.
+				return "", false
+			}
 		}
 	}
 	proto := strings.ToLower(strings.TrimSpace(certState.protoFor(n.Name, *n)))
