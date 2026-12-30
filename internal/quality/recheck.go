@@ -54,6 +54,16 @@ func repeatStatus(n NodeScore, o NodeObservation) string {
 	if n.ExitHash == "" || n.ExitHash != o.ExitHash || n.CountryCF == "" || n.CountryCF != o.CountryCF || n.CountryCF != o.CountryIPInfo || n.ASN == "" || n.ASN != o.ASN {
 		return "unconfirmed"
 	}
+	if n.EvidenceTier == EvidenceTierBuiltinReachability {
+		// Builtin recheck must pass all five anonymous services again in the
+		// same round; StreamDone stays false and is never synthesized.
+		if !BuiltinReachabilityAllPassing(n.Checks) || !BuiltinReachabilityAllPassing(o.Checks) {
+			return "failed"
+		}
+		if o.BuiltinReachability == nil || !o.BuiltinReachability.AllReachable || o.BuiltinReachability.StreamDone {
+			return "failed"
+		}
+	}
 	return "passed"
 }
 func (m *Manager) repeatAI(ctx context.Context, core string, pol Policy, scores map[string]NodeScore, nodes []FeedNode) {
@@ -71,21 +81,37 @@ func (m *Manager) repeatAI(ctx context.Context, core string, pol Policy, scores 
 		}
 		for _, f := range batch {
 			n := scores[f.Name]
-			n.AIRepeat = "unconfirmed"
+			var repeat *NodeObservation
 			if err == nil && len(results) == len(batch) {
-				for _, o := range results {
-					if o.Name == f.Name {
-						n.AIRepeat = repeatStatus(n, o)
-						n.RepeatP95 = o.P95MS
+				for i := range results {
+					if results[i].Name == f.Name {
+						repeat = &results[i]
 						break
 					}
 				}
 			}
-			if n.AIRepeat != "passed" {
-				n.AIStreak = 0
-				n.AIWindow = ""
-			}
+			n.ApplyAIRecheck(repeat)
 			scores[f.Name] = n
 		}
+	}
+}
+
+// ApplyAIRecheck updates same-round verification without adding or removing windows.
+func (n *NodeScore) ApplyAIRecheck(o *NodeObservation) {
+	n.AIRepeat = "unconfirmed"
+	n.BuiltinRepeatChecks = nil
+	if o != nil {
+		n.AIRepeat = repeatStatus(*n, *o)
+		n.RepeatP95 = o.P95MS
+		if n.AIRepeat == "passed" && n.EvidenceTier == EvidenceTierBuiltinReachability {
+			n.BuiltinRepeatChecks = make(map[string]bool, len(o.Checks))
+			for k, v := range o.Checks {
+				n.BuiltinRepeatChecks[k] = v
+			}
+		}
+	}
+	if n.AIRepeat != "passed" {
+		n.AIStreak = 0
+		n.AIWindow = ""
 	}
 }

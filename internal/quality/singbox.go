@@ -485,7 +485,7 @@ func runSingBoxOnce(ctx context.Context, corePath string, dscp int, store *Store
 		wg.Add(1)
 		go func(r runnable) {
 			defer wg.Done()
-			results[r.idx] = probeSingleNode(ctx, r.node, r.port, store, excluded, nowStr, "sing-box")
+			results[r.idx] = probeSingleNode(ctx, r.node, r.port, store, excluded, nowStr, "sing-box", policy)
 		}(item)
 	}
 	wg.Wait()

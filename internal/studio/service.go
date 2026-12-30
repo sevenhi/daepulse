@@ -20,6 +20,7 @@ import (
 const defaultCooldownHours = 6
 
 type Service struct {
+	readiness  *readinessInputs
 	household  Household
 	autoMu     sync.Mutex
 	commitMu   sync.Mutex
@@ -173,6 +174,7 @@ func (s *Service) AvailableLiveNodes(ctx context.Context) []string {
 func (s *Service) InvalidateCache() {
 	s.mu.Lock()
 	s.last = nil
+	s.readiness = nil
 	s.mu.Unlock()
 }
 
@@ -607,6 +609,7 @@ func (s *Service) trojanCertState(live string) trojanCertState {
 	st.Proof = proof
 	st.Bindings = ts.Pairs
 	st.SourceSnap = side.Snapshot
+	st.ProofRun = side.RunID
 	st.ProofReady = true
 	s.quality.SetTrojanSidecarPayload(side.RunID, &trojanSidecarPayload{
 		Bindings:   ts.Pairs,
@@ -949,25 +952,90 @@ func (s *Service) autoPublishGate(policy quality.Policy) string {
 	return s.autoPublishGateAt(policy, s.autoCheckTime())
 }
 
-func (s *Service) autoPublishPolicyPrecheck(policy quality.Policy) (string, *time.Location) {
-	res := quality.ResolvePolicyLocation(policy)
-	if !res.Valid {
-		if res.Warning != "" {
-			log.Printf("studio auto_safe: %s", res.Warning)
-		}
-		if res.Legacy {
-			return "timezone_unset_legacy", nil
-		}
-		return "timezone_invalid", nil
-	}
+// autoPublishPolicyDecision is the side-effect-free policy decision shared by
+// the real auto-safe gate and the read-only readiness view. It never mutates
+// the policy, switches modes, clears AutoPaused or triggers probes.
+type autoPublishPolicyDecision struct {
+	Reason          string
+	Reasons         []string
+	TimezoneReason  string
+	TierReason      string
+	Location        *time.Location
+	Timezone        string
+	Tier            string
+	TierWarning     string
+	LocationWarning string
+	LegacyTimezone  bool
+	RawTier         string
+	TierConfirmed   bool
+	CapabilityNote  string
+}
+
+func evaluateAutoPublishPolicy(policy quality.Policy) autoPublishPolicyDecision {
+	locRes := quality.ResolvePolicyLocation(policy)
 	tier, tierWarn := quality.ResolveEvidenceTier(policy)
-	if tierWarn != "" {
-		log.Printf("studio auto_safe: %s", tierWarn)
+	rawTier := strings.TrimSpace(policy.EvidenceTier)
+	d := autoPublishPolicyDecision{
+		Location:        locRes.Location,
+		Timezone:        locRes.Timezone,
+		LocationWarning: locRes.Warning,
+		LegacyTimezone:  locRes.Legacy,
+		Tier:            tier,
+		TierWarning:     tierWarn,
+		RawTier:         rawTier,
+		TierConfirmed:   policy.EvidenceTierConfirmed,
+		CapabilityNote:  quality.EvidenceCapabilityNote(tier),
 	}
-	if tier != quality.EvidenceTierMonitorStreaming {
-		return "evidence_tier_not_publishable", nil
+	// Timezone validity and evidence tier are evaluated independently: an
+	// invalid timezone must never mask an unknown/unconfirmed tier, and vice versa.
+	if !locRes.Valid {
+		d.Location = nil
+		if locRes.Legacy {
+			d.TimezoneReason = "timezone_unset_legacy"
+		} else {
+			d.TimezoneReason = "timezone_invalid"
+		}
 	}
-	return "", res.Location
+	switch rawTier {
+	case "", quality.EvidenceTierMonitorStreaming:
+		d.Tier = quality.EvidenceTierMonitorStreaming
+		d.TierConfirmed = false
+		d.CapabilityNote = quality.EvidenceCapabilityNote(d.Tier)
+	case quality.EvidenceTierBuiltinReachability:
+		d.Tier = quality.EvidenceTierBuiltinReachability
+		d.CapabilityNote = quality.EvidenceCapabilityNote(d.Tier)
+		if !policy.EvidenceTierConfirmed {
+			d.TierReason = "evidence_tier_not_publishable"
+		}
+	default:
+		// Unknown explicit tiers are never silently downgraded to monitor nor
+		// permitted to auto-publish.
+		d.Tier = rawTier
+		d.TierConfirmed = false
+		d.TierReason = "evidence_tier_unknown"
+	}
+	if d.TimezoneReason != "" {
+		d.Reasons = append(d.Reasons, d.TimezoneReason)
+	}
+	if d.TierReason != "" {
+		d.Reasons = append(d.Reasons, d.TierReason)
+	}
+	d.Reason = strings.Join(d.Reasons, ",")
+	return d
+}
+
+func (s *Service) autoPublishPolicyPrecheck(policy quality.Policy) (string, *time.Location) {
+	d := evaluateAutoPublishPolicy(policy)
+	if d.LocationWarning != "" {
+		log.Printf("studio auto_safe: %s", d.LocationWarning)
+	}
+	if d.TierWarning != "" {
+		log.Printf("studio auto_safe: %s", d.TierWarning)
+	}
+	if d.Reason != "" {
+		return d.Reason, nil
+	}
+	return "", d.Location
 }
 
 func (s *Service) autoPublishGateAt(policy quality.Policy, now time.Time) string {

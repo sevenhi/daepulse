@@ -38,16 +38,18 @@ func (s *Service) LabelScores(ctx context.Context, scores []quality.NodeScore) {
 	if err != nil {
 		return
 	}
-	nodes, err := s.subs.CachedNodes()
-	if err != nil {
+	source := s.subs.CachedSnapshot()
+	nodes := source.MergedNodes
+	pol, runs, stored, _ := s.quality.Store().EvidenceSnapshot()
+	if source.Generation != s.subs.Generation() {
 		return
 	}
 	now := s.currentTime()
 	observed := map[string]string{}
-	for _, v := range mappedScores(s.quality.Store(), live, nodes, now, 24*time.Hour, false) {
+	for _, v := range mapSnapshotScores(s.quality.Store(), live, nodes, now, 24*time.Hour, false, true, pol, runs, stored) {
 		observed[v.Binding] = v.Name
 	}
-	verified := verifiedScores(s.quality.Store(), live, nodes, now)
+	verified := mapSnapshotScores(s.quality.Store(), live, nodes, now, 24*time.Hour, true, true, pol, runs, stored)
 	certState := s.trojanCertState(live)
 	s.bindHistoryCert(verified, certState)
 	enrichScoresCert(verified, certState)
@@ -88,6 +90,20 @@ func verifiedScores(store *quality.Store, live string, nodes []subscriptions.Par
 	return mappedScores(store, live, nodes, now, 24*time.Hour, true)
 }
 func mappedScores(store *quality.Store, live string, nodes []subscriptions.ParsedNode, now time.Time, maxAge time.Duration, verify bool) []quality.NodeScore {
+	return mappedScoresWithRunCheck(store, live, nodes, now, maxAge, verify, true)
+}
+
+// mappedScoresWithRunCheck shares identity, credential-binding and freshness
+// validation with mappedScores. When requireSucceededRun is false (read-only
+// historical monitor diagnostics only), it still requires a live alias match,
+// a unique source identity, a matching credential binding and a fresh score,
+// but does not require the score to belong to the latest succeeded run. It must
+// never be used to admit current candidates or count current windows.
+func mappedScoresWithRunCheck(store *quality.Store, live string, nodes []subscriptions.ParsedNode, now time.Time, maxAge time.Duration, verify, requireSucceededRun bool) []quality.NodeScore {
+	pol, runs, scores, _ := store.EvidenceSnapshot()
+	return mapSnapshotScores(store, live, nodes, now, maxAge, verify, requireSucceededRun, pol, runs, scores)
+}
+func mapSnapshotScores(store *quality.Store, live string, nodes []subscriptions.ParsedNode, now time.Time, maxAge time.Duration, verify, requireSucceededRun bool, pol quality.Policy, runs []quality.QualityRun, scores map[string]quality.NodeScore) []quality.NodeScore {
 	key := displayURIKey
 	start, end, ok := findBlockBounds(live, "node")
 	if !ok {
@@ -116,11 +132,16 @@ func mappedScores(store *quality.Store, live string, nodes []subscriptions.Parse
 	for _, n := range nodes {
 		sources[key(n.OriginalURI)]++
 	}
-	runs := store.RunIndex()
-	if len(runs) == 0 || runs[0].Status != "succeeded" {
-		return nil
+
+	currentRunID := ""
+	if requireSucceededRun {
+		if len(runs) == 0 || runs[0].Status != "succeeded" {
+			return nil
+		}
+		currentRunID = runs[0].ID
 	}
-	scores := store.ScoresMap()
+
+	prepared := quality.PrepareEvidencePolicy(pol)
 	var result []quality.NodeScore
 	for _, n := range nodes {
 		k := key(n.OriginalURI)
@@ -129,7 +150,7 @@ func mappedScores(store *quality.Store, live string, nodes []subscriptions.Parse
 			continue
 		}
 		score, ok := scores[n.Name]
-		if !ok || score.Binding == "" || score.RunID != runs[0].ID || score.Binding != store.Binding(quality.FeedNode{SourceID: n.SourceID, URI: n.OriginalURI, Proto: n.Proto, Server: n.Server, Port: n.Port, Raw: n.ClashMap}) {
+		if !ok || score.Binding == "" || (requireSucceededRun && score.RunID != currentRunID) || score.Binding != store.Binding(quality.FeedNode{SourceID: n.SourceID, URI: n.OriginalURI, Proto: n.Proto, Server: n.Server, Port: n.Port, Raw: n.ClashMap}) {
 			continue
 		}
 		at, err := time.Parse(time.RFC3339, score.LastCheckedAt)
@@ -144,7 +165,7 @@ func mappedScores(store *quality.Store, live string, nodes []subscriptions.Parse
 			score.Identity = "tcp"
 		}
 		score.Name = a[0]
-		score.RefreshEvidenceWithPolicy(now, store.Policy())
+		prepared.RefreshEvidence(&score, now)
 		score.BusinessReady = score.BusinessReady && score.AIRepeat == "passed"
 		result = append(result, score)
 	}
@@ -156,6 +177,7 @@ func (s *Service) managedCandidate(live string, scores []quality.NodeScore, outp
 		return live, nil, nil
 	}
 	pol := s.quality.Store().Policy()
+	polTier, _ := quality.ResolveEvidenceTier(pol)
 	certState := s.trojanCertState(live)
 	setDiffCert := func(d *GroupDiff, alias string, score quality.NodeScore) {
 		if mode, ok := certState.certModeFor(alias, score); ok {
@@ -170,6 +192,7 @@ func (s *Service) managedCandidate(live string, scores []quality.NodeScore, outp
 	groups := map[string][]string{}
 	var diffs []GroupDiff
 	runtime := s.quality.LiveGroupMembers()
+	s.rememberReadiness(live, runtime, certState, s.currentTime())
 	review := reviewAI(scores, runtime["ai_service"], pol, s.household)
 	if len(output) > 0 {
 		*output[0] = review
@@ -231,6 +254,12 @@ func (s *Service) managedCandidate(live string, scores []quality.NodeScore, outp
 			diffs = append(diffs, d)
 			continue
 		}
+		if r.Group == "ai_service" && polTier == quality.EvidenceTierBuiltinReachability && !fiveServiceBuiltinReachability(n) {
+			d := GroupDiff{Group: r.Group, Skipped: r.Added, Reason: fmt.Sprintf("保留原组 · 5 项匿名可达性未在同轮全部通过并复核（evidence_tier=%s；仅证明匿名可达，不代表登录/模型调用/流式，StreamDone=false），需人工复核 · %s", quality.EvidenceTierBuiltinReachability, detail)}
+			setDiffCert(&d, r.Added[0], n)
+			diffs = append(diffs, d)
+			continue
+		}
 		if pol.PublishMode == "auto_safe" {
 			if blocked, reason := autoSafeBlocked([]quality.GroupRecommendation{r}, certState, byAlias); blocked {
 				d := GroupDiff{Group: r.Group, Skipped: r.Added, Reason: reason}
@@ -240,14 +269,17 @@ func (s *Service) managedCandidate(live string, scores []quality.NodeScore, outp
 			}
 		}
 		if r.Group == "ai_service" {
-			if fiveServiceStreamDone(n) {
+			switch {
+			case fiveServiceStreamDone(n):
 				detail += fmt.Sprintf(" · %d 个初筛窗口 · 5 项 StreamDone 业务验证通过（evidence_tier=%s）", n.AIStreak, quality.EvidenceTierMonitorStreaming)
-			} else {
+			case n.EvidenceTier == quality.EvidenceTierBuiltinReachability && fiveServiceBuiltinReachability(n):
+				detail += fmt.Sprintf(" · %d 个初筛窗口 · 5 项匿名可达性验证通过（evidence_tier=%s；仅证明匿名可达，不代表登录、模型调用或流式，StreamDone=false）", n.AIStreak, quality.EvidenceTierBuiltinReachability)
+			default:
 				tier := n.EvidenceTier
 				if tier == "" {
 					tier = "unverified"
 				}
-				detail += fmt.Sprintf(" · %d 个初筛窗口 · 业务验证未通过（evidence_tier=%s；需 5 项 StreamDone）", n.AIStreak, tier)
+				detail += fmt.Sprintf(" · %d 个初筛窗口 · 业务验证未通过（evidence_tier=%s；需 5 项 StreamDone 或已确认的 5 项同轮匿名可达性复核）", n.AIStreak, tier)
 			}
 		}
 		patched, ds, err := PatchManagedGroups(next, []quality.GroupRecommendation{r}, pol.PinnedAINodes)
@@ -289,6 +321,26 @@ func fiveServiceStreamDone(n quality.NodeScore) bool {
 		return false
 	}
 	if !n.CurrentBusinessObserved || !n.BusinessReady || !n.AIReady || n.AIStreak < 3 || n.AIRepeat != "passed" {
+		return false
+	}
+	a, ok := n.Evidence["ai_service"]
+	return ok && a.Ready && a.Windows >= 3 && a.Peak
+}
+
+// fiveServiceBuiltinReachability is the strict builtin_reachability gate. It
+// never accepts monitor_streaming flags and requires all five anonymous
+// services to pass in the initial round and again in the same-run recheck.
+func fiveServiceBuiltinReachability(n quality.NodeScore) bool {
+	if n.EvidenceTier != quality.EvidenceTierBuiltinReachability {
+		return false
+	}
+	if !n.CurrentBusinessObserved || !n.BusinessReady || !n.AIReady || n.AIStreak < 3 || n.AIRepeat != "passed" {
+		return false
+	}
+	if n.BuiltinReachability == nil || !n.BuiltinReachability.AllReachable || n.BuiltinReachability.StreamDone {
+		return false
+	}
+	if !quality.BuiltinReachabilityAllPassing(n.Checks) || !quality.BuiltinReachabilityAllPassing(n.BuiltinRepeatChecks) {
 		return false
 	}
 	a, ok := n.Evidence["ai_service"]

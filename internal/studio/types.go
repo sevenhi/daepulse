@@ -59,7 +59,8 @@ type DeployPayload struct {
 	// FinalCommitCheck, when set, runs in the local path after the final target
 	// existence/SHA-256 re-read and immediately before backup/rename. It must be
 	// pure in-memory (no slow callbacks or live-group provider queries). A
-	// non-empty return defers cleanly with zero writes and zero reloads.
+	// non-empty return defers cleanly without backup/rename/reload; pre-commit
+	// temp validation writes may already have occurred before this final check.
 	FinalCommitCheck func() string `json:"-"`
 }
 

@@ -344,6 +344,12 @@ export interface QualityStatus {
   schedule_weekdays: number[];
   schedule_time_hhmm: string;
   schedule_interval_h: number;
+  schedule_anchor_hhmm?: string;
+  timezone?: string;
+  evidence_tier?: string;
+  evidence_tier_confirmed?: boolean;
+  evidence_capability_note?: string;
+  warnings?: string[];
   blackout_windows: string[];
   in_blackout_now: boolean;
   publish_mode: 'auto_safe' | 'manual';
@@ -367,6 +373,14 @@ export interface QualityPolicy {
   schedule_weekdays: number[];
   schedule_time_hhmm: string;
   schedule_interval_h: number;
+  schedule_anchor_hhmm?: string;
+  timezone?: string;
+  evidence_generation?: number;
+  auth_revision?: number;
+  evidence_tier?: string;
+  evidence_tier_confirmed?: boolean;
+  evidence_capability_note?: string;
+  warnings?: string[];
   blackout_windows: string[];
   publish_mode: 'auto_safe' | 'manual';
   excluded_ai_countries: string[];
@@ -375,6 +389,45 @@ export interface QualityPolicy {
   replace_after_fails: number;
   max_runs_retained: number;
   enable_speed_test: boolean;
+}
+
+export type AutoSafeReadinessStatus =
+  | 'pass'
+  | 'pending'
+  | 'warn'
+  | 'block'
+  | 'unknown'
+  | 'no_data'
+  | 'not_applicable'
+  | 'pending_commit_recheck';
+
+export interface AutoSafeReadinessItem {
+  id: string;
+  title: string;
+  status: AutoSafeReadinessStatus;
+  detail: string;
+  current_windows?: number;
+  required_windows?: number;
+  next_run_at?: string;
+}
+
+export interface AutoSafeReadiness {
+  generated_at: string;
+  read_only: boolean;
+  summary_only: boolean;
+  authorizes_publish: boolean;
+  notice: string;
+  publish_mode: string;
+  auto_paused: boolean;
+  auto_pause_reason?: string;
+  evidence_tier: string;
+  raw_evidence_tier?: string;
+  evidence_tier_confirmed: boolean;
+  evidence_capability_note: string;
+  timezone?: string;
+  schedule_mode: string;
+  items: AutoSafeReadinessItem[];
+  status_counts: Record<string, number>;
 }
 
 export interface SubscriptionPublicNode {

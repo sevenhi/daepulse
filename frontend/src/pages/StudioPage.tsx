@@ -23,10 +23,14 @@ import { apiFetch, formatTime } from '../api/client';
 import { StatusBadge } from '../components/StatusBadge';
 
 import { NodeScoresTab } from '../components/studio/NodeScoresTab';
+import { AutoSafeReadinessCard } from '../components/studio/AutoSafeReadinessCard';
+import { modePayload, loadAutoSafeData, policyRequestSequence, refreshAfterCandidate } from '../components/studio/autosafeData';
 
 import type {
+  AutoSafeReadiness,
   NodeScore,
   QualityCoreStatus,
+  QualityPolicy,
   QualityStatus,
   StudioCandidateReport,
   StudioPublishResult,
@@ -75,6 +79,11 @@ export function StudioPage({
   const [tab, setTab] = useState<StudioTab>('diff');
   const [report, setReport] = useState<StudioCandidateReport | null>(null);
   const [qStatus, setQStatus] = useState<QualityStatus | null>(null);
+  const [policy, setPolicy] = useState<QualityPolicy | null>(null);
+  const [policyLoaded, setPolicyLoaded] = useState(false);
+  const [policyError, setPolicyError] = useState<string | null>(null);
+  const [readiness, setReadiness] = useState<AutoSafeReadiness | null>(null);
+  const [readinessStale, setReadinessStale] = useState(false);
   const [core, setCore] = useState<QualityCoreStatus | null>(null);
   const [household, setHousehold] = useState<Record<string, number>>({});
   const [scores, setScores] = useState<NodeScore[]>([]);
@@ -89,6 +98,7 @@ export function StudioPage({
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [switchingMode, setSwitchingMode] = useState(false);
+  const [savingPolicy, setSavingPolicy] = useState(false);
   const [verifying, setVerifying] = useState(false);
   const [verifySteps, setVerifySteps] = useState<StudioStepResult[] | null>(null);
   const [showDiagnostics, setShowDiagnostics] = useState(false);
@@ -137,10 +147,48 @@ export function StudioPage({
     }
   }, [groupTab, query, aliveOnly, liveOnly]);
 
+  const beginPolicyRequest = useRef(policyRequestSequence());
+  const loadAutoSafe = useCallback(async (keepPolicyOnError = false) => {
+    const current = await beginPolicyRequest.current.read();
+    if (!current()) return;
+    const result = await loadAutoSafeData(
+      () => apiFetch<QualityPolicy>('/api/quality/policy'),
+      () => apiFetch<AutoSafeReadiness>('/api/studio/auto-safe/readiness'),
+    );
+    if (!current()) return;
+    if (result.readinessOk && result.readiness) {
+      setReadiness(result.readiness);
+      setReadinessStale(false);
+    } else {
+      // Keep the last known readiness summary for context, but mark it stale so
+      // the UI never presents cached values as the current server state.
+      setReadinessStale(true);
+    }
+    if (result.policyOk && result.policy) {
+      setPolicy(result.policy);
+      setPolicyLoaded(true);
+      setPolicyError(null);
+    } else if (keepPolicyOnError) {
+      // The PUT response already provided the authoritative saved policy; a
+      // failed follow-up GET must not erase or invalidate that displayed state.
+      setReadinessStale(true);
+    } else {
+      // Admin policy failed (for example 403 for a viewer). Disable saving until a
+      // policy is loaded again, but keep the independently fetched readiness summary.
+      setPolicy(null);
+      setPolicyLoaded(false);
+      setPolicyError(result.policyError || 'policy request failed');
+    }
+  }, []);
+
+  const loadCandidateAndReadiness = useCallback((keepPolicy = false) =>
+    refreshAfterCandidate(loadCandidate, () => loadAutoSafe(keepPolicy)),
+    [loadCandidate, loadAutoSafe]);
+
   const loadAll = useCallback(async () => {
-    await Promise.all([loadCandidate(), loadQualityAndScores()]);
+    await Promise.all([loadCandidateAndReadiness(), loadQualityAndScores()]);
     setLoading(false);
-  }, [loadCandidate, loadQualityAndScores]);
+  }, [loadCandidateAndReadiness, loadQualityAndScores]);
 
   useEffect(() => {
     loadAll();
@@ -157,14 +205,14 @@ export function StudioPage({
   useEffect(() => {
     const runningNow = Boolean(qStatus?.running);
     if (prevRunningRef.current && !runningNow) {
-      loadCandidate();
+      void loadCandidateAndReadiness();
       loadQualityAndScores();
     }
     prevRunningRef.current = runningNow;
-  }, [qStatus?.running, loadCandidate, loadQualityAndScores]);
+  }, [qStatus?.running, loadCandidateAndReadiness, loadQualityAndScores]);
 
   const currentMode: 'manual' | 'auto_safe' =
-    report?.publish_mode === 'auto_safe' ? 'auto_safe' : 'manual';
+    (policyLoaded && policy ? policy.publish_mode : report?.publish_mode) === 'auto_safe' ? 'auto_safe' : 'manual';
 
   const handleModeChange = async (mode: 'manual' | 'auto_safe') => {
     if (!adminUnlocked) {
@@ -181,17 +229,86 @@ export function StudioPage({
       return;
     }
     setSwitchingMode(true);
+    const { current, finish } = beginPolicyRequest.current.write();
     try {
-      await apiFetch('/api/quality/policy', {
+      const loaded = policyLoaded ? policy : null;
+      const storedTier = loaded?.evidence_tier;
+      let confirmed = false;
+      if (mode === 'auto_safe' && storedTier === 'builtin_reachability') {
+        if (
+          !window.confirm(
+            '当前证据等级为 builtin_reachability：仅证明 5 项服务匿名可达，不代表登录、模型调用或流式响应，StreamDone 恒为 false。确认使用该较弱证据等级启用自动托管？',
+          )
+        ) {
+          finish();
+          setSwitchingMode(false);
+          return;
+        }
+        confirmed = true;
+      }
+      const body = modePayload(mode, loaded, confirmed);
+      const saved = await apiFetch<QualityPolicy>('/api/quality/policy', {
         method: 'PUT',
-        body: JSON.stringify({ publish_mode: mode }),
+        body: JSON.stringify(body),
       });
+      finish();
+      if (!current()) return;
+      if (saved && typeof saved === 'object' && ('evidence_tier' in saved || 'publish_mode' in saved)) {
+        setPolicy(saved);
+        setPolicyLoaded(true);
+        setPolicyError(null);
+      }
       notify('good', mode === 'auto_safe' ? '已切换为「自动托管」模式' : '已切换为「手动管理」模式');
-      await Promise.all([loadCandidate(), loadQualityAndScores()]);
+      await Promise.all([loadCandidateAndReadiness(true), loadQualityAndScores()]);
     } catch (err) {
+      finish();
+      if (current() && (err as { status?: number })?.status === 409) await loadAutoSafe();
       notify('bad', err instanceof Error ? err.message : '切换模式失败');
     } finally {
       setSwitchingMode(false);
+    }
+  };
+
+  const handleSaveAutoPolicy = async (payload: Record<string, unknown>) => {
+    if (!adminUnlocked) {
+      notify('bad', '请先解锁管理模式');
+      throw new Error('admin required');
+    }
+    if (!policyLoaded || !policy) {
+      notify('bad', '策略尚未加载成功，无法保存');
+      throw new Error('policy not loaded');
+    }
+    setSavingPolicy(true);
+    const { current, finish } = beginPolicyRequest.current.write();
+    try {
+      const saved = await apiFetch<QualityPolicy>('/api/quality/policy', {
+        method: 'PUT',
+        body: JSON.stringify(payload),
+      });
+      finish();
+      if (!current()) return;
+      const savedPolicy =
+        saved && typeof saved === 'object' && ('evidence_tier' in saved || 'schedule_mode' in saved)
+          ? saved
+          : null;
+      if (savedPolicy) {
+        // Use the authoritative PUT response immediately; the follow-up reload
+        // only refreshes advisory readiness/candidate data.
+        setPolicy(savedPolicy);
+        setPolicyLoaded(true);
+        setPolicyError(null);
+      }
+      notify('good', '证据等级与调度策略已保存');
+      void Promise.all([loadCandidateAndReadiness(true), loadQualityAndScores()])
+        .catch(() => notify('bad', '策略已保存，刷新失败'));
+      return savedPolicy ?? undefined;
+    } catch (err) {
+      finish();
+      if (current() && (err as { status?: number })?.status === 409) await loadAutoSafe();
+      notify('bad', err instanceof Error ? err.message : '保存失败');
+      throw err;
+    } finally {
+      setSavingPolicy(false);
     }
   };
 
@@ -268,7 +385,7 @@ export function StudioPage({
     try {
       await apiFetch('/api/studio/auto/resume', { method: 'POST' });
       notify('good', '已恢复自动托管');
-      await loadCandidate();
+      await loadCandidateAndReadiness();
     } catch (err) {
       notify('bad', err instanceof Error ? err.message : '恢复失败');
     }
@@ -288,10 +405,10 @@ export function StudioPage({
     try {
       const res = await apiFetch<StudioPublishResult>('/api/studio/publish', { method: 'POST',body:JSON.stringify({revision:report?.revision}) });
       notify('good', res.message || '更新成功');
-      await loadCandidate();
+      await loadCandidateAndReadiness();
     } catch (err) {
       notify('bad', err instanceof Error ? err.message : '更新已拦截或自动回滚');
-      await loadCandidate();
+      await loadCandidateAndReadiness();
     } finally {
       setBusy(false);
     }
@@ -307,10 +424,10 @@ export function StudioPage({
     try {
       const res = await apiFetch<StudioPublishResult>('/api/studio/rollback', { method: 'POST' });
       notify('good', res.message || '回滚完成');
-      await loadCandidate();
+      await loadCandidateAndReadiness();
     } catch (err) {
       notify('bad', err instanceof Error ? err.message : '回滚已拦截');
-      await loadCandidate();
+      await loadCandidateAndReadiness();
     } finally {
       setBusy(false);
     }
@@ -502,7 +619,11 @@ export function StudioPage({
         <div className="flex flex-wrap items-center justify-between gap-2 text-xs muted-text pt-1 border-t border-[var(--border)]">
           <div className="flex flex-wrap items-center gap-1.5">
             <Clock className="h-3.5 w-3.5" />
-            <span>计划：{scheduleSummary}</span>
+            <span>
+              计划：{scheduleSummary}
+              {qStatus?.schedule_anchor_hhmm ? ` · 锚点 ${qStatus.schedule_anchor_hhmm}` : ''}
+              {qStatus?.timezone ? ` · 时区 ${qStatus.timezone}` : ''}
+            </span>
             {qStatus?.next_run_at && <span>· 下次：{formatTime(qStatus.next_run_at, true)}</span>}
           </div>
           <div>
@@ -512,6 +633,18 @@ export function StudioPage({
           </div>
         </div>
       </div>
+
+      <AutoSafeReadinessCard
+        readiness={readiness}
+        policy={policy}
+        policyLoaded={policyLoaded}
+        policyError={policyError}
+        readinessStale={readinessStale}
+        adminUnlocked={adminUnlocked}
+        saving={savingPolicy}
+        onSave={handleSaveAutoPolicy}
+        onReload={() => { void loadAutoSafe(); }}
+      />
 
       {/* Onboarding banner when core not ready */}
       {adminUnlocked && qStatus && !coreReady && (

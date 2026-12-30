@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/netip"
 	"os"
@@ -16,6 +17,10 @@ import (
 
 	"github.com/sevenhi/daepulse/internal/config"
 )
+
+// ErrEvidenceGenerationChanged is returned when an in-flight evaluation round
+// captured an older evidence_tier generation than the store's current policy.
+var ErrEvidenceGenerationChanged = errors.New("evidence tier generation changed")
 
 // StoreRevision is a monotonic process-local revision for each persisted
 // decision input. Publish gates compare revisions before and after slow work
@@ -43,6 +48,10 @@ type Store struct {
 	policyRev    uint64
 	scoresRev    uint64
 	runsRev      uint64
+	// legacyGenerationReset is set when policy.json had no provable
+	// evidence_generation. Stored business windows are then discarded on load
+	// instead of being reinterpreted under generation 1.
+	legacyGenerationReset bool
 }
 
 func OpenStore(dataDir string, defaults config.QualityConfig) (*Store, error) {
@@ -102,6 +111,12 @@ func (s *Store) Revision() StoreRevision {
 // TryRevision returns the current revision without waiting for any writer.
 // ok is false while a policy/evidence/run mutation holds the store lock, so
 // final commit checks can defer immediately instead of blocking.
+// LockWriteForTest / UnlockWriteForTest let lock-contention tests hold the
+// real quality store write lock across a non-blocking final commit check.
+// Production code must not use these seams.
+func (s *Store) LockWriteForTest()   { s.mu.Lock() }
+func (s *Store) UnlockWriteForTest() { s.mu.Unlock() }
+
 func (s *Store) TryRevision() (StoreRevision, bool) {
 	if !s.mu.TryRLock() {
 		return StoreRevision{}, false
@@ -216,29 +231,76 @@ func (s *Store) loadPolicy() {
 	var p Policy
 	if json.Unmarshal(raw, &p) == nil {
 		p.Normalize()
+		if p.EvidenceGeneration == 0 {
+			p.EvidenceGeneration = 1
+			s.legacyGenerationReset = true
+		}
 		s.policy = p
 	}
+}
+
+func clonePolicy(p Policy) Policy {
+	cp := p
+	cp.ScheduleWeekdays = append([]int(nil), p.ScheduleWeekdays...)
+	cp.BlackoutWindows = append([]string(nil), p.BlackoutWindows...)
+	cp.ExcludedAICountries = append([]string(nil), p.ExcludedAICountries...)
+	cp.PinnedAINodes = append([]string(nil), p.PinnedAINodes...)
+	return cp
 }
 
 func (s *Store) Policy() Policy {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	cp := s.policy
-	cp.ScheduleWeekdays = append([]int(nil), s.policy.ScheduleWeekdays...)
-	cp.BlackoutWindows = append([]string(nil), s.policy.BlackoutWindows...)
-	cp.ExcludedAICountries = append([]string(nil), s.policy.ExcludedAICountries...)
-	cp.PinnedAINodes = append([]string(nil), s.policy.PinnedAINodes...)
-	return cp
+	return clonePolicy(s.policy)
+}
+
+// UpdatePolicy atomically reads the latest policy under the store write lock,
+// applies fn to a private copy, normalizes and advances EvidenceGeneration from
+// the latest persisted generation, then writes and publishes the result. If fn
+// returns an error (validation rejection), nothing is written or published.
+func (s *Store) UpdatePolicy(fn func(*Policy) error) (Policy, error) {
+	if fn == nil {
+		return Policy{}, errors.New("nil policy update")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p := clonePolicy(s.policy)
+	if err := fn(&p); err != nil {
+		return Policy{}, err
+	}
+	if err := s.savePolicyLocked(p); err != nil {
+		return Policy{}, err
+	}
+	return clonePolicy(s.policy), nil
 }
 
 func (s *Store) SavePolicy(p Policy) error {
-	p.Normalize()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.savePolicyLocked(p)
+}
+
+// Both write paths derive counters from the locked state. Only a tier
+// change invalidates sampled history, while any consent change fences replays.
+func (s *Store) savePolicyLocked(p Policy) error {
+	p.Normalize()
+	old := s.policy
+	p.EvidenceGeneration = evidenceGenerationForPolicy(old)
+	p.AuthRevision = max(old.AuthRevision, 1)
+	tierChanged := strings.TrimSpace(p.EvidenceTier) != strings.TrimSpace(old.EvidenceTier)
+	if tierChanged || p.PublishMode != old.PublishMode || p.EvidenceTierConfirmed != old.EvidenceTierConfirmed {
+		if p.AuthRevision == ^uint64(0) {
+			return errors.New("authorization revision exhausted")
+		}
+		p.AuthRevision++
+	}
+	if tierChanged {
+		p.EvidenceGeneration++
+	}
 	if err := writeJSONAtomic(s.policyPath, p); err != nil {
 		return err
 	}
-	s.policy = p
+	s.policy = clonePolicy(p)
 	s.policyRev++
 	return nil
 }
@@ -274,6 +336,9 @@ func (s *Store) loadScores() {
 		m := make(map[string]NodeScore, len(list))
 		for _, n := range list {
 			n.Binding = n.Key
+			if s.legacyGenerationReset {
+				n.Windows = nil
+			}
 			n.Business = n.Windows
 			n.HistoryBinding = ""
 			n.CurrentBusinessObserved = false
@@ -300,6 +365,18 @@ func (s *Store) Scores() []NodeScore {
 	return out
 }
 
+// EvidenceSnapshot reads all scoring inputs under one lock. Scores are replaced
+// on update. Callers refresh assessment fields only on their private copies.
+func (s *Store) EvidenceSnapshot() (Policy, []QualityRun, map[string]NodeScore, string) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	scores := make(map[string]NodeScore, len(s.scores))
+	for k, v := range s.scores {
+		scores[k] = v
+	}
+	return clonePolicy(s.policy), append([]QualityRun(nil), s.runIndex...), scores, s.historyToken
+}
+
 func (s *Store) ScoresMap() map[string]NodeScore {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -310,14 +387,38 @@ func (s *Store) ScoresMap() map[string]NodeScore {
 	return cp
 }
 
-func (s *Store) SaveScores(m map[string]NodeScore) error {
+func storedScoreList(m map[string]NodeScore) []storedScore {
 	list := make([]storedScore, 0, len(m))
 	for _, n := range m {
 		list = append(list, storedScore{n, n.Binding, n.Business})
 	}
 	sort.Slice(list, func(i, j int) bool { return list[i].Name < list[j].Name })
+	return list
+}
+
+func (s *Store) SaveScores(m map[string]NodeScore) error {
+	list := storedScoreList(m)
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := writeJSONAtomic(s.scoresPath, list); err != nil {
+		return err
+	}
+	s.scores = m
+	s.scoresRev++
+	return nil
+}
+
+// SaveScoresIfGeneration atomically persists a completed evaluation round only
+// when the store's current evidence_tier generation still matches the
+// generation captured by the in-flight round. A tier switch makes stale rounds
+// discard without writing old-tier windows back.
+func (s *Store) SaveScoresIfGeneration(m map[string]NodeScore, generation uint64) error {
+	list := storedScoreList(m)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if generation == 0 || evidenceGenerationForPolicy(s.policy) != generation {
+		return ErrEvidenceGenerationChanged
+	}
 	if err := writeJSONAtomic(s.scoresPath, list); err != nil {
 		return err
 	}

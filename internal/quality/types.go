@@ -4,30 +4,33 @@ import "github.com/sevenhi/daepulse/internal/config"
 
 // Policy stores user-configurable quality monitoring settings in data/quality/policy.json.
 type Policy struct {
-	Enabled             bool     `json:"enabled"`
-	SubStoreURL         string   `json:"substore_url"`
-	CoreType            string   `json:"core_type"`
-	CorePath            string   `json:"core_path"`
-	CoreSHA256          string   `json:"core_sha256"`
-	DownloadMirror      string   `json:"download_mirror"`
-	DownloadProxy       string   `json:"download_proxy"`
-	BypassDSCP          int      `json:"bypass_dscp"`
-	BatchSize           int      `json:"batch_size"`
-	ScheduleMode        string   `json:"schedule_mode"`                  // "weekly" | "interval" | "manual"
-	ScheduleWeekdays    []int    `json:"schedule_weekdays"`              // 0=Sun..6=Sat, default [6]
-	ScheduleTimeHHMM    string   `json:"schedule_time_hhmm"`             // default "03:00"
-	ScheduleIntervalH   int      `json:"schedule_interval_h"`            // default 6 for new policy (legacy normalized to 168 only when <1)
-	ScheduleAnchorHHMM  string   `json:"schedule_anchor_hhmm,omitempty"` // peak-covering interval anchor e.g. "02:30"; empty keeps legacy relative phase
-	Timezone            string   `json:"timezone,omitempty"`             // IANA timezone; default "Asia/Shanghai"; empty = legacy local
-	EvidenceTier        string   `json:"evidence_tier,omitempty"`        // "monitor_streaming" | "builtin_reachability"
-	BlackoutWindows     []string `json:"blackout_windows"`               // default ["19:30-23:30"]
-	PublishMode         string   `json:"publish_mode"`                   // "auto_safe" | "manual"
-	ExcludedAICountries []string `json:"excluded_ai_countries"`          // default ["HK","CN","RU","MO"]
-	PinnedAINodes       []string `json:"pinned_ai_nodes"`                // default []
-	MinScoreDelta       float64  `json:"min_score_delta"`                // default 15
-	ReplaceAfterFails   int      `json:"replace_after_fails"`            // default 2
-	MaxRunsRetained     int      `json:"max_runs_retained"`              // default 30
-	EnableSpeedTest     bool     `json:"enable_speed_test"`              // default false
+	Enabled               bool     `json:"enabled"`
+	SubStoreURL           string   `json:"substore_url"`
+	CoreType              string   `json:"core_type"`
+	CorePath              string   `json:"core_path"`
+	CoreSHA256            string   `json:"core_sha256"`
+	DownloadMirror        string   `json:"download_mirror"`
+	DownloadProxy         string   `json:"download_proxy"`
+	BypassDSCP            int      `json:"bypass_dscp"`
+	BatchSize             int      `json:"batch_size"`
+	ScheduleMode          string   `json:"schedule_mode"`                     // "weekly" | "interval" | "manual"
+	ScheduleWeekdays      []int    `json:"schedule_weekdays"`                 // 0=Sun..6=Sat, default [6]
+	ScheduleTimeHHMM      string   `json:"schedule_time_hhmm"`                // default "03:00"
+	ScheduleIntervalH     int      `json:"schedule_interval_h"`               // default 6 for new policy (legacy normalized to 168 only when <1)
+	ScheduleAnchorHHMM    string   `json:"schedule_anchor_hhmm,omitempty"`    // peak-covering interval anchor e.g. "02:30"; empty keeps legacy relative phase
+	Timezone              string   `json:"timezone,omitempty"`                // IANA timezone; default "Asia/Shanghai"; empty = legacy local
+	EvidenceTier          string   `json:"evidence_tier,omitempty"`           // "monitor_streaming" | "builtin_reachability"
+	EvidenceTierConfirmed bool     `json:"evidence_tier_confirmed,omitempty"` // explicit admin confirmation of weaker builtin_reachability disclosure
+	AuthRevision          uint64   `json:"auth_revision"`
+	EvidenceGeneration    uint64   `json:"evidence_generation,omitempty"` // monotonic counter incremented on every evidence_tier change; binds windows and in-flight rounds
+	BlackoutWindows       []string `json:"blackout_windows"`              // default ["19:30-23:30"]
+	PublishMode           string   `json:"publish_mode"`                  // "auto_safe" | "manual"
+	ExcludedAICountries   []string `json:"excluded_ai_countries"`         // default ["HK","CN","RU","MO"]
+	PinnedAINodes         []string `json:"pinned_ai_nodes"`               // default []
+	MinScoreDelta         float64  `json:"min_score_delta"`               // default 15
+	ReplaceAfterFails     int      `json:"replace_after_fails"`           // default 2
+	MaxRunsRetained       int      `json:"max_runs_retained"`             // default 30
+	EnableSpeedTest       bool     `json:"enable_speed_test"`             // default false
 }
 
 func DefaultPolicy(cfg config.QualityConfig) Policy {
@@ -60,6 +63,8 @@ func DefaultPolicy(cfg config.QualityConfig) Policy {
 		ScheduleAnchorHHMM:  "02:30",
 		Timezone:            "Asia/Shanghai",
 		EvidenceTier:        EvidenceTierMonitorStreaming,
+		EvidenceGeneration:  1,
+		AuthRevision:        1,
 		BlackoutWindows:     []string{"19:30-23:30"},
 		PublishMode:         "manual",
 		ExcludedAICountries: []string{"HK", "CN", "RU", "MO"},
@@ -72,6 +77,9 @@ func DefaultPolicy(cfg config.QualityConfig) Policy {
 }
 
 func (p *Policy) Normalize() {
+	if p.AuthRevision == 0 {
+		p.AuthRevision = 1
+	}
 	if p.CoreType == "" {
 		p.CoreType = "mihomo"
 	}
@@ -124,29 +132,33 @@ func (p *Policy) Normalize() {
 
 // PublicPolicy masks sensitive subscription URL details for read-only display.
 type PublicPolicy struct {
-	Enabled             bool     `json:"enabled"`
-	SubStoreConfigured  bool     `json:"substore_configured"`
-	SubscriptionCount   int      `json:"subscription_count"`
-	CoreType            string   `json:"core_type"`
-	DownloadMirror      string   `json:"download_mirror"`
-	BypassDSCP          int      `json:"bypass_dscp"`
-	BatchSize           int      `json:"batch_size"`
-	ScheduleMode        string   `json:"schedule_mode"`
-	ScheduleWeekdays    []int    `json:"schedule_weekdays"`
-	ScheduleTimeHHMM    string   `json:"schedule_time_hhmm"`
-	ScheduleIntervalH   int      `json:"schedule_interval_h"`
-	ScheduleAnchorHHMM  string   `json:"schedule_anchor_hhmm,omitempty"`
-	Timezone            string   `json:"timezone,omitempty"`
-	EvidenceTier        string   `json:"evidence_tier,omitempty"`
-	BlackoutWindows     []string `json:"blackout_windows"`
-	PublishMode         string   `json:"publish_mode"`
-	ExcludedAICountries []string `json:"excluded_ai_countries"`
-	PinnedAINodes       []string `json:"pinned_ai_nodes"`
-	MinScoreDelta       float64  `json:"min_score_delta"`
-	ReplaceAfterFails   int      `json:"replace_after_fails"`
-	MaxRunsRetained     int      `json:"max_runs_retained"`
-	EnableSpeedTest     bool     `json:"enable_speed_test"`
-	Warnings            []string `json:"warnings,omitempty"`
+	Enabled                bool     `json:"enabled"`
+	SubStoreConfigured     bool     `json:"substore_configured"`
+	SubscriptionCount      int      `json:"subscription_count"`
+	CoreType               string   `json:"core_type"`
+	DownloadMirror         string   `json:"download_mirror"`
+	BypassDSCP             int      `json:"bypass_dscp"`
+	BatchSize              int      `json:"batch_size"`
+	ScheduleMode           string   `json:"schedule_mode"`
+	ScheduleWeekdays       []int    `json:"schedule_weekdays"`
+	ScheduleTimeHHMM       string   `json:"schedule_time_hhmm"`
+	ScheduleIntervalH      int      `json:"schedule_interval_h"`
+	ScheduleAnchorHHMM     string   `json:"schedule_anchor_hhmm,omitempty"`
+	Timezone               string   `json:"timezone,omitempty"`
+	EvidenceTier           string   `json:"evidence_tier,omitempty"`
+	AuthRevision           uint64   `json:"auth_revision"`
+	EvidenceGeneration     uint64   `json:"evidence_generation"`
+	EvidenceTierConfirmed  bool     `json:"evidence_tier_confirmed"`
+	EvidenceCapabilityNote string   `json:"evidence_capability_note,omitempty"`
+	BlackoutWindows        []string `json:"blackout_windows"`
+	PublishMode            string   `json:"publish_mode"`
+	ExcludedAICountries    []string `json:"excluded_ai_countries"`
+	PinnedAINodes          []string `json:"pinned_ai_nodes"`
+	MinScoreDelta          float64  `json:"min_score_delta"`
+	ReplaceAfterFails      int      `json:"replace_after_fails"`
+	MaxRunsRetained        int      `json:"max_runs_retained"`
+	EnableSpeedTest        bool     `json:"enable_speed_test"`
+	Warnings               []string `json:"warnings,omitempty"`
 }
 
 type HostResources struct {
@@ -212,15 +224,17 @@ type InstallCoreRequest struct {
 }
 
 type NodeScore struct {
-	AIRepeat      string                 `json:"ai_repeat,omitempty"`
-	RepeatP95     int                    `json:"repeat_p95,omitempty"`
-	Identity      string                 `json:"identity,omitempty"`
-	ObservedAlias string                 `json:"observed_alias,omitempty"`
-	Details       map[string]ProbeDetail `json:"probe_details,omitempty"`
-	Business      BusinessHistory        `json:"-"`
-	Evidence      map[string]Assessment  `json:"evidence,omitempty"`
-	FailureWindow string                 `json:"failure_window,omitempty"`
-	EvidenceTier  string                 `json:"evidence_tier,omitempty"`
+	AIRepeat            string                     `json:"ai_repeat,omitempty"`
+	RepeatP95           int                        `json:"repeat_p95,omitempty"`
+	Identity            string                     `json:"identity,omitempty"`
+	ObservedAlias       string                     `json:"observed_alias,omitempty"`
+	Details             map[string]ProbeDetail     `json:"probe_details,omitempty"`
+	Business            BusinessHistory            `json:"-"`
+	Evidence            map[string]Assessment      `json:"evidence,omitempty"`
+	FailureWindow       string                     `json:"failure_window,omitempty"`
+	EvidenceTier        string                     `json:"evidence_tier,omitempty"`
+	BuiltinReachability *BuiltinReachabilityReport `json:"builtin_reachability,omitempty"`
+	BuiltinRepeatChecks map[string]bool            `json:"-"`
 
 	Alias                   string `json:"alias,omitempty"`
 	VerifiedAI              bool   `json:"verified_ai,omitempty"`
@@ -286,29 +300,31 @@ type GroupRecommendation struct {
 }
 
 type StatusResponse struct {
-	Enabled            bool                  `json:"enabled"`
-	Mode               string                `json:"mode"` // "dae_native" | "full"
-	CoreReady          bool                  `json:"core_ready"`
-	CoreType           string                `json:"core_type"`
-	Running            bool                  `json:"running"`
-	CurrentRun         *QualityRun           `json:"current_run,omitempty"`
-	LastRun            *QualityRun           `json:"last_run,omitempty"`
-	NextRunAt          string                `json:"next_run_at,omitempty"`
-	ScheduleMode       string                `json:"schedule_mode"`
-	ScheduleWeekdays   []int                 `json:"schedule_weekdays"`
-	ScheduleTimeHHMM   string                `json:"schedule_time_hhmm"`
-	ScheduleIntervalH  int                   `json:"schedule_interval_h"`
-	ScheduleAnchorHHMM string                `json:"schedule_anchor_hhmm,omitempty"`
-	Timezone           string                `json:"timezone,omitempty"`
-	EvidenceTier       string                `json:"evidence_tier,omitempty"`
-	Warnings           []string              `json:"warnings,omitempty"`
-	BlackoutWindows    []string              `json:"blackout_windows"`
-	InBlackoutNow      bool                  `json:"in_blackout_now"`
-	PublishMode        string                `json:"publish_mode"`
-	SubStoreConfigured bool                  `json:"substore_configured"`
-	SubscriptionCount  int                   `json:"subscription_count"`
-	TotalScored        int                   `json:"total_scored"`
-	AliveCount         int                   `json:"alive_count"`
-	AIReadyCount       int                   `json:"ai_ready_count"`
-	Recommendations    []GroupRecommendation `json:"recommendations,omitempty"`
+	Enabled                bool                  `json:"enabled"`
+	Mode                   string                `json:"mode"` // "dae_native" | "full"
+	CoreReady              bool                  `json:"core_ready"`
+	CoreType               string                `json:"core_type"`
+	Running                bool                  `json:"running"`
+	CurrentRun             *QualityRun           `json:"current_run,omitempty"`
+	LastRun                *QualityRun           `json:"last_run,omitempty"`
+	NextRunAt              string                `json:"next_run_at,omitempty"`
+	ScheduleMode           string                `json:"schedule_mode"`
+	ScheduleWeekdays       []int                 `json:"schedule_weekdays"`
+	ScheduleTimeHHMM       string                `json:"schedule_time_hhmm"`
+	ScheduleIntervalH      int                   `json:"schedule_interval_h"`
+	ScheduleAnchorHHMM     string                `json:"schedule_anchor_hhmm,omitempty"`
+	Timezone               string                `json:"timezone,omitempty"`
+	EvidenceTier           string                `json:"evidence_tier,omitempty"`
+	EvidenceTierConfirmed  bool                  `json:"evidence_tier_confirmed"`
+	EvidenceCapabilityNote string                `json:"evidence_capability_note,omitempty"`
+	Warnings               []string              `json:"warnings,omitempty"`
+	BlackoutWindows        []string              `json:"blackout_windows"`
+	InBlackoutNow          bool                  `json:"in_blackout_now"`
+	PublishMode            string                `json:"publish_mode"`
+	SubStoreConfigured     bool                  `json:"substore_configured"`
+	SubscriptionCount      int                   `json:"subscription_count"`
+	TotalScored            int                   `json:"total_scored"`
+	AliveCount             int                   `json:"alive_count"`
+	AIReadyCount           int                   `json:"ai_ready_count"`
+	Recommendations        []GroupRecommendation `json:"recommendations,omitempty"`
 }

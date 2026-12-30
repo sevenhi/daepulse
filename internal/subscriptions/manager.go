@@ -113,6 +113,13 @@ func (m *Manager) SetConfigMode(mode string) error {
 	}
 }
 
+// SummaryWithGeneration pairs cached counts with the source revision they describe.
+func (m *Manager) SummaryWithGeneration() (Summary, uint64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.Summary(), m.generation
+}
+
 func (m *Manager) Summary() Summary {
 	sources := m.store.Sources()
 	cache := m.store.NodesCacheSnapshot()
@@ -505,6 +512,12 @@ func (m *Manager) Generation() uint64 {
 	defer m.mu.Unlock()
 	return m.generation
 }
+
+// LockForTest / UnlockForTest let lock-contention tests hold the real
+// subscription manager lock across a non-blocking final commit check.
+// Production code must not use these seams.
+func (m *Manager) LockForTest()   { m.mu.Lock() }
+func (m *Manager) UnlockForTest() { m.mu.Unlock() }
 
 // TryGeneration returns the current source generation without waiting for a
 // concurrent mutation. ok is false while a subscription mutation holds the

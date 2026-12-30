@@ -28,7 +28,7 @@ import (
 	"github.com/sevenhi/daepulse/internal/telemetry"
 )
 
-const Version = "0.2.5"
+const Version = "0.3.0"
 
 type Server struct {
 	cfg       *config.Config
@@ -260,6 +260,7 @@ func (s *Server) routes() {
 
 	// Studio Config Workbench (Step 2)
 	m.HandleFunc("GET /api/studio/candidate", s.requireRead(s.handleStudioCandidate))
+	m.HandleFunc("GET /api/studio/auto-safe/readiness", s.requireRead(s.handleStudioAutoSafeReadiness))
 	m.HandleFunc("POST /api/studio/candidate/rebuild", s.requireAdmin(s.handleStudioRebuild))
 	m.HandleFunc("GET /api/studio/routing/status", s.requireAdmin(s.handleRoutingChange))
 	for _, action := range []string{"preview", "publish", "rollback"} {
