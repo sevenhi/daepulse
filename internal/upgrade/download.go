@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"runtime"
+	"strings"
 	"time"
 )
 
@@ -22,13 +23,40 @@ func allowed(u *url.URL) bool {
 	}
 	return false
 }
-func redirect(r *http.Request, via []*http.Request) error {
-	r.Header.Del("Authorization")
-	r.Header.Del("Cookie")
-	if len(via) > 3 || !allowed(r.URL) {
-		return errors.New("release redirect denied")
+func releasePath(tag, name string) string {
+	return "/" + repo + "/releases/download/" + tag + "/" + name
+}
+
+// Fail closed for opaque CDN IDs without an independently pinned mapping.
+// Query parameters are transport credentials, never evidence of asset identity.
+func redirect(tag, name string) func(*http.Request, []*http.Request) error {
+	path := releasePath(tag, name)
+	return func(r *http.Request, via []*http.Request) error {
+		r.Header.Del("Authorization")
+		r.Header.Del("Cookie")
+		r.Header.Del("Referer")
+		bad := errors.New("release redirect denied")
+		if len(via) == 0 || len(via) > 3 || r.Response == nil || via[0].URL.Hostname() != "github.com" || via[0].URL.Path != path || !allowed(via[0].URL) || !allowed(r.URL) {
+			return bad
+		}
+		locations := r.Response.Header.Values("Location")
+		if len(locations) != 1 {
+			return bad
+		}
+		// Inspect Location before net/url resolution can erase dot segments.
+		raw, _, _ := strings.Cut(locations[0], "?")
+		expected := path
+		if r.URL.Hostname() == "api.github.com" {
+			expected = "/repos" + path
+		}
+		if raw != "https://"+r.URL.Host+expected || r.URL.Path != expected || r.URL.RawPath != "" || strings.Contains(locations[0], "#") {
+			return bad
+		}
+		if (r.URL.Hostname() == "github.com" || r.URL.Hostname() == "api.github.com") && (r.URL.RawQuery != "" || r.URL.ForceQuery) {
+			return bad
+		}
+		return nil
 	}
-	return nil
 }
 
 // Fetch returns only an in-memory bundle. No installation or recovery actions.
@@ -46,7 +74,7 @@ func fetch(ctx context.Context, tr http.RoundTripper, keys []ed25519.PublicKey, 
 	}
 	ctx, cancel := context.WithTimeout(ctx, 120*time.Second)
 	defer cancel()
-	client := http.Client{Transport: tr, CheckRedirect: redirect}
+
 	get := func(name string, limit int64, timeout time.Duration) ([]byte, error) {
 		ctx, cancel := context.WithTimeout(ctx, timeout)
 		defer cancel()
@@ -54,9 +82,10 @@ func fetch(ctx context.Context, tr http.RoundTripper, keys []ed25519.PublicKey, 
 		if e != nil || !allowed(r.URL) {
 			return nil, errors.New("invalid release URL")
 		}
+		client := http.Client{Transport: tr, CheckRedirect: redirect(tag, name)}
 		resp, e := client.Do(r)
 		if e != nil {
-			return nil, e
+			return nil, errors.New("release request failed")
 		}
 		defer resp.Body.Close()
 		enc := resp.Header.Values("Content-Encoding")

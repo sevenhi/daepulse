@@ -76,9 +76,14 @@ func response(data []byte) *http.Response {
 
 func TestBoundary(t *testing.T) {
 	for _, host := range []string{"https://github.com.evil", "http://github.com", "https://github.com:444", "https://user@github.com", "https://github.com:443"} {
-		u, _ := url.Parse(host)
+		path := releasePath(tag, "app")
+		u, _ := url.Parse(host + path)
+		start, _ := http.NewRequest("GET", "https://github.com"+path, nil)
+		check := redirect(tag, "app")
 		r := &http.Request{URL: u, Header: http.Header{"Authorization": {"secret"}, "Cookie": {"secret"}}}
-		if (redirect(r, nil) == nil) != (host == "https://github.com:443") || len(r.Header) != 0 || redirect(r, make([]*http.Request, 4)) == nil {
+		r.Response = response(nil)
+		r.Response.Header.Set("Location", host+path)
+		if (check(r, []*http.Request{start}) == nil) != (host == "https://github.com:443") || len(r.Header) != 0 || check(r, make([]*http.Request, 4)) == nil {
 			t.Fatal(host)
 		}
 	}
@@ -104,7 +109,7 @@ func TestBoundary(t *testing.T) {
 				resp.StatusCode = 302
 				resp.Header.Set("Location", "https://evil.example/")
 				if mode == "loop" {
-					resp.Header.Set("Location", "https://github.com/next")
+					resp.Header.Set("Location", r.URL.String())
 				}
 			}
 			return resp, nil
@@ -125,10 +130,11 @@ func TestBoundary(t *testing.T) {
 
 func TestStatic(t *testing.T) {
 	dir := t.TempDir()
+	arch := "amd64"
 	run := func(args ...string) string {
 		c := exec.Command(args[0], args[1:]...)
 		c.Dir = dir
-		c.Env = append(os.Environ(), "CGO_ENABLED=0", "GOOS=linux", "GOARCH=amd64", "GOWORK=off", "GOPROXY=off", "GOTOOLCHAIN=local", "GOSUMDB=off", "GOTELEMETRY=off", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1")
+		c.Env = append(os.Environ(), "CGO_ENABLED=0", "GOOS=linux", "GOARCH="+arch, "GOWORK=off", "GOPROXY=off", "GOTOOLCHAIN=local", "GOSUMDB=off", "GOTELEMETRY=off", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1")
 		out, e := c.CombinedOutput()
 		if e != nil {
 			t.Fatalf("%v %s", e, out)
@@ -159,6 +165,16 @@ func TestStatic(t *testing.T) {
 			t.Fatal(e)
 		}
 		return data
+	}
+	arch = "arm64"
+	arm := build()
+	if e := inspect(arm, arch, commit); e != nil {
+		t.Fatal(e)
+	}
+	arch = "amd64"
+
+	if e := os.Remove(dir + "/app"); e != nil {
+		t.Fatal(e)
 	}
 	data := build()
 	pub, key, _ := ed25519.GenerateKey(nil)

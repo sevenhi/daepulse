@@ -70,9 +70,9 @@ func inspect(data []byte, arch, commit string) error {
 	if e != nil {
 		return e
 	}
-	return checkBuild(info, commit)
+	return checkBuild(info, commit, arch)
 }
-func checkBuild(info *debug.BuildInfo, commit string) error {
+func checkBuild(info *debug.BuildInfo, commit, arch string) error {
 	settings := map[string]string{}
 	for _, s := range info.Settings {
 		if _, ok := settings[s.Key]; ok {
@@ -80,7 +80,7 @@ func checkBuild(info *debug.BuildInfo, commit string) error {
 		}
 		settings[s.Key] = s.Value
 	}
-	if info.Main.Path != "github.com/"+repo || info.Path != info.Main.Path+"/cmd/daepulse" || settings["vcs.revision"] != commit || settings["vcs.modified"] != "false" {
+	if settings["GOARCH"] != arch || settings["GOOS"] != "linux" || info.Main.Path != "github.com/"+repo || info.Path != info.Main.Path+"/cmd/daepulse" || settings["vcs.revision"] != commit || settings["vcs.modified"] != "false" {
 		return errors.New("build provenance mismatch")
 	}
 	return nil
