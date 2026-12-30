@@ -33,15 +33,64 @@ func isExcludedCountry(cc string, excluded map[string]bool) bool {
 
 // ApplyObservation updates a NodeScore using EWMA smoothing so single blips don't churn rankings.
 func ApplyObservation(prev *NodeScore, obs NodeObservation, policy Policy) NodeScore {
+	ctx := businessContextForPolicy(policy)
+	binding := obs.Binding
+	if binding == "" && prev != nil {
+		binding = prev.Binding
+	}
+	token := obs.HistoryBinding
+	if token == "" && prev != nil {
+		token = prev.HistoryBinding
+	}
+	observed := obs.BusinessObserved || len(obs.Business) > 0
+	if !obs.Alive {
+		observed = false
+	}
+	certMode := strings.TrimSpace(obs.CertMode)
+	certSource := strings.TrimSpace(obs.CertModeSource)
+	trojan := strings.EqualFold(strings.TrimSpace(obs.Proto), "trojan") || (prev != nil && strings.EqualFold(strings.TrimSpace(prev.Proto), "trojan"))
+	trojanUnverified := trojan && !certModeVerifiable("trojan", certMode, certSource)
+	if trojanUnverified {
+		certMode = ""
+		certSource = ""
+		obs.Business = nil
+		obs.BusinessObserved = false
+		observed = false
+	}
+	mergePrev := prev
+	if trojan {
+		// Certificate-bearing Trojan history is inherited only when both the
+		// previous in-memory score and the current observation carry verifiable
+		// sampling provenance for the same mode. Persisted scores have no
+		// provenance (json:"-"), so old windows are never backfilled from the
+		// current mode. An unverifiable pin/mismatch round counts no business
+		// window and never inherits prior history.
+		mergePrev = nil
+		if !trojanUnverified && prev != nil && certSource != "" && strings.TrimSpace(prev.CertModeSource) != "" && strings.TrimSpace(prev.CertMode) == certMode {
+			mergePrev = prev
+		}
+	} else if prev != nil && prev.CertMode != "" && certMode != "" && prev.CertMode != certMode {
+		cp := *prev
+		cp.Business = nil
+		mergePrev = &cp
+	}
 	ns := NodeScore{
-		Name:          obs.Name,
-		Provider:      obs.Provider,
-		Proto:         obs.Proto,
-		LastCheckedAt: obs.CheckedAt,
-		GroupScores:   map[string]float64{},
+		Name:                    obs.Name,
+		Provider:                obs.Provider,
+		Proto:                   obs.Proto,
+		LastCheckedAt:           obs.CheckedAt,
+		GroupScores:             map[string]float64{},
+		Binding:                 binding,
+		HistoryBinding:          token,
+		EvidenceTier:            ctx.EvidenceTier,
+		CurrentBusinessObserved: observed,
+		CertMode:                certMode,
+		CertModeSource:          certSource,
+		InsecureTLS:             certMode == CertModeInsecure,
+		businessContext:         &ctx,
 	}
 	hasPrev := prev != nil && prev.LastCheckedAt != ""
-	ns.Business = mergeBusiness(prev, obs)
+	ns.Business = mergeBusinessWithContextAt(mergePrev, obs, ctx, binding, token, observed, parseObservationTime(obs))
 	if hasPrev {
 		ns.InLiveGroups = append([]string(nil), prev.InLiveGroups...)
 		ns.SpeedMbps = prev.SpeedMbps

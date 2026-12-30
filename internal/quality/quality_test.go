@@ -167,6 +167,10 @@ func TestNextScheduledRunAndBlackout(t *testing.T) {
 	loc := time.FixedZone("CST", 8*3600)
 	pol := DefaultPolicy(config.QualityConfig{})
 	pol.Enabled = true
+	pol.ScheduleMode = "weekly"
+	pol.ScheduleTimeHHMM = "03:00"
+	pol.ScheduleWeekdays = []int{6}
+	pol.ScheduleAnchorHHMM = ""
 
 	// Thursday 10:00 -> next Saturday 03:00
 	now := time.Date(2026, 12, 24, 10, 0, 0, 0, loc)

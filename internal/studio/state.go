@@ -8,10 +8,11 @@ import (
 )
 
 type StateStore struct {
-	mu    sync.RWMutex
-	dir   string
-	path  string
-	state StudioState
+	mu      sync.RWMutex
+	dir     string
+	path    string
+	state   StudioState
+	version uint64
 }
 
 func OpenStateStore(dataDir string) *StateStore {
@@ -28,9 +29,7 @@ func OpenStateStore(dataDir string) *StateStore {
 	return s
 }
 
-func (s *StateStore) Get() StudioState {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+func (s *StateStore) copyStateLocked() StudioState {
 	cp := s.state
 	if s.state.LastDeploy != nil {
 		ld := *s.state.LastDeploy
@@ -42,10 +41,41 @@ func (s *StateStore) Get() StudioState {
 	return cp
 }
 
+func (s *StateStore) Get() StudioState {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.copyStateLocked()
+}
+
+// Snapshot returns a coherent deep copy of the state together with its
+// mutation version under one read lock. The version changes on every Update.
+func (s *StateStore) Snapshot() (StudioState, uint64) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.copyStateLocked(), s.version
+}
+
+// TryVersion returns the current mutation version without waiting for any
+// writer. ok is false when a writer holds the state lock (for example an
+// in-flight Update/ResumeAuto persisting state.json), allowing callers to
+// defer immediately instead of blocking or acting on a stale snapshot.
+func (s *StateStore) TryVersion() (uint64, bool) {
+	if !s.mu.TryRLock() {
+		return 0, false
+	}
+	defer s.mu.RUnlock()
+	return s.version, true
+}
+
 func (s *StateStore) Update(fn func(st *StudioState)) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	beforePaused, beforeReason := s.state.AutoPaused, s.state.AutoPauseReason
 	fn(&s.state)
+	if s.state.AutoPaused != beforePaused || s.state.AutoPauseReason != beforeReason {
+		s.state.AutoPauseEpoch++
+	}
+	s.version++
 	if s.dir == "" {
 		return nil
 	}

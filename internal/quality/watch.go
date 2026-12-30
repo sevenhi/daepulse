@@ -17,7 +17,10 @@ func (m *Manager) SetWatchProvider(fn func() ([]FeedNode, error)) {
 	m.watchProvider = fn
 }
 
-func watchDue(path string, now time.Time) bool {
+func watchDueIn(path string, now time.Time, loc *time.Location) bool {
+	if loc == nil {
+		return false
+	}
 	st, e := os.Lstat(path)
 	if e != nil || !st.Mode().IsRegular() || st.Mode().Perm()&0077 != 0 || st.Size() > 4096 {
 		return false
@@ -28,11 +31,15 @@ func watchDue(path string, now time.Time) bool {
 		return false
 	}
 	for _, slot := range times {
-		if now.UTC().Add(8*time.Hour).Format("15:04") == slot {
+		if now.In(loc).Format("15:04") == slot {
 			return true
 		}
 	}
 	return false
+}
+
+func watchDue(path string, now time.Time) bool {
+	return watchDueIn(path, now, time.FixedZone("legacy-utc8", LegacyPeakOffsetSeconds))
 }
 
 func (m *Manager) watchLoop() {
@@ -44,7 +51,13 @@ func (m *Manager) watchLoop() {
 		case <-m.stopCh:
 			return
 		case now := <-ticker.C:
-			if watchDue(filepath.Join(m.store.Dir(), "watch.json"), now) {
+			pol := m.store.Policy()
+			res := ResolvePolicyLocation(pol)
+			loc := res.Location
+			if res.Legacy {
+				loc = res.PeakLocation
+			}
+			if loc != nil && watchDueIn(filepath.Join(m.store.Dir(), "watch.json"), now, loc) {
 				m.watchOnce()
 			}
 		}
@@ -114,8 +127,13 @@ func (m *Manager) watchOnce() {
 		if p, ok := previous[o.Name]; ok && p.Binding == keys[o.Name] {
 			prev = &p
 		}
+		o.Binding = keys[o.Name]
+		if o.HistoryBinding == "" {
+			o.HistoryBinding = m.store.HistoryBinding()
+		}
 		n := ApplyObservation(prev, o, pol)
 		n.Binding = keys[o.Name]
+		n.HistoryBinding = m.store.HistoryBinding()
 		m.watch[n.Name] = n
 	}
 	log.Printf("quality: sampled %d enrolled nodes without publishing", len(results))

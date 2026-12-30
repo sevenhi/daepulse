@@ -13,18 +13,21 @@ type Policy struct {
 	DownloadProxy       string   `json:"download_proxy"`
 	BypassDSCP          int      `json:"bypass_dscp"`
 	BatchSize           int      `json:"batch_size"`
-	ScheduleMode        string   `json:"schedule_mode"`         // "weekly" | "interval" | "manual"
-	ScheduleWeekdays    []int    `json:"schedule_weekdays"`     // 0=Sun..6=Sat, default [6]
-	ScheduleTimeHHMM    string   `json:"schedule_time_hhmm"`    // default "03:00"
-	ScheduleIntervalH   int      `json:"schedule_interval_h"`   // default 168
-	BlackoutWindows     []string `json:"blackout_windows"`      // default ["19:30-23:30"]
-	PublishMode         string   `json:"publish_mode"`          // "auto_safe" | "manual"
-	ExcludedAICountries []string `json:"excluded_ai_countries"` // default ["HK","CN","RU","MO"]
-	PinnedAINodes       []string `json:"pinned_ai_nodes"`       // default []
-	MinScoreDelta       float64  `json:"min_score_delta"`       // default 15
-	ReplaceAfterFails   int      `json:"replace_after_fails"`   // default 2
-	MaxRunsRetained     int      `json:"max_runs_retained"`     // default 30
-	EnableSpeedTest     bool     `json:"enable_speed_test"`     // default false
+	ScheduleMode        string   `json:"schedule_mode"`                  // "weekly" | "interval" | "manual"
+	ScheduleWeekdays    []int    `json:"schedule_weekdays"`              // 0=Sun..6=Sat, default [6]
+	ScheduleTimeHHMM    string   `json:"schedule_time_hhmm"`             // default "03:00"
+	ScheduleIntervalH   int      `json:"schedule_interval_h"`            // default 6 for new policy (legacy normalized to 168 only when <1)
+	ScheduleAnchorHHMM  string   `json:"schedule_anchor_hhmm,omitempty"` // peak-covering interval anchor e.g. "02:30"; empty keeps legacy relative phase
+	Timezone            string   `json:"timezone,omitempty"`             // IANA timezone; default "Asia/Shanghai"; empty = legacy local
+	EvidenceTier        string   `json:"evidence_tier,omitempty"`        // "monitor_streaming" | "builtin_reachability"
+	BlackoutWindows     []string `json:"blackout_windows"`               // default ["19:30-23:30"]
+	PublishMode         string   `json:"publish_mode"`                   // "auto_safe" | "manual"
+	ExcludedAICountries []string `json:"excluded_ai_countries"`          // default ["HK","CN","RU","MO"]
+	PinnedAINodes       []string `json:"pinned_ai_nodes"`                // default []
+	MinScoreDelta       float64  `json:"min_score_delta"`                // default 15
+	ReplaceAfterFails   int      `json:"replace_after_fails"`            // default 2
+	MaxRunsRetained     int      `json:"max_runs_retained"`              // default 30
+	EnableSpeedTest     bool     `json:"enable_speed_test"`              // default false
 }
 
 func DefaultPolicy(cfg config.QualityConfig) Policy {
@@ -50,10 +53,13 @@ func DefaultPolicy(cfg config.QualityConfig) Policy {
 		DownloadProxy:       cfg.DownloadProxy,
 		BypassDSCP:          dscp,
 		BatchSize:           batch,
-		ScheduleMode:        "weekly",
-		ScheduleWeekdays:    []int{6}, // Saturday
-		ScheduleTimeHHMM:    "03:00",
-		ScheduleIntervalH:   168,
+		ScheduleMode:        "interval",
+		ScheduleWeekdays:    []int{6}, // preserved for weekly compatibility
+		ScheduleTimeHHMM:    "03:00",  // preserved for weekly compatibility
+		ScheduleIntervalH:   6,
+		ScheduleAnchorHHMM:  "02:30",
+		Timezone:            "Asia/Shanghai",
+		EvidenceTier:        EvidenceTierMonitorStreaming,
 		BlackoutWindows:     []string{"19:30-23:30"},
 		PublishMode:         "manual",
 		ExcludedAICountries: []string{"HK", "CN", "RU", "MO"},
@@ -129,6 +135,9 @@ type PublicPolicy struct {
 	ScheduleWeekdays    []int    `json:"schedule_weekdays"`
 	ScheduleTimeHHMM    string   `json:"schedule_time_hhmm"`
 	ScheduleIntervalH   int      `json:"schedule_interval_h"`
+	ScheduleAnchorHHMM  string   `json:"schedule_anchor_hhmm,omitempty"`
+	Timezone            string   `json:"timezone,omitempty"`
+	EvidenceTier        string   `json:"evidence_tier,omitempty"`
 	BlackoutWindows     []string `json:"blackout_windows"`
 	PublishMode         string   `json:"publish_mode"`
 	ExcludedAICountries []string `json:"excluded_ai_countries"`
@@ -137,6 +146,7 @@ type PublicPolicy struct {
 	ReplaceAfterFails   int      `json:"replace_after_fails"`
 	MaxRunsRetained     int      `json:"max_runs_retained"`
 	EnableSpeedTest     bool     `json:"enable_speed_test"`
+	Warnings            []string `json:"warnings,omitempty"`
 }
 
 type HostResources struct {
@@ -210,38 +220,43 @@ type NodeScore struct {
 	Business      BusinessHistory        `json:"-"`
 	Evidence      map[string]Assessment  `json:"evidence,omitempty"`
 	FailureWindow string                 `json:"failure_window,omitempty"`
+	EvidenceTier  string                 `json:"evidence_tier,omitempty"`
 
-	Alias         string             `json:"alias,omitempty"`
-	VerifiedAI    bool               `json:"verified_ai,omitempty"`
-	Binding       string             `json:"-"`
-	CertMode      string             `json:"-"`
-	InsecureTLS   bool               `json:"-"`
-	RunID         string             `json:"run_id,omitempty"`
-	AIFailures    int                `json:"ai_failures,omitempty"`
-	AIStreak      int                `json:"ai_streak,omitempty"`
-	AIWindow      string             `json:"ai_window,omitempty"`
-	Checks        map[string]bool    `json:"checks,omitempty"`
-	BusinessReady bool               `json:"-"`
-	Name          string             `json:"name"`
-	Provider      string             `json:"provider,omitempty"`
-	Proto         string             `json:"proto"`
-	CountryCF     string             `json:"country_cf,omitempty"`
-	CountryIPInfo string             `json:"country_ipinfo,omitempty"`
-	ASN           string             `json:"asn,omitempty"`
-	ExitHash      string             `json:"exit_hash,omitempty"`
-	Alive         bool               `json:"alive"`
-	ConsecFails   int                `json:"consec_fails"`
-	UptimeEWMA    float64            `json:"uptime_ewma"`
-	P50MS         int                `json:"p50_ms"`
-	P95MS         int                `json:"p95_ms"`
-	SpeedMbps     float64            `json:"speed_mbps,omitempty"`
-	AIReady       bool               `json:"ai_ready"`
-	StreamReady   bool               `json:"stream_ready"`
-	Tags          []string           `json:"tags,omitempty"`
-	GroupScores   map[string]float64 `json:"group_scores"`
-	InLiveGroups  []string           `json:"in_live_groups,omitempty"`
-	LastCheckedAt string             `json:"last_checked_at"`
-	ErrorKind     string             `json:"error_kind,omitempty"`
+	Alias                   string `json:"alias,omitempty"`
+	VerifiedAI              bool   `json:"verified_ai,omitempty"`
+	Binding                 string `json:"-"`
+	HistoryBinding          string `json:"-"`
+	CurrentBusinessObserved bool   `json:"-"`
+	CertMode                string `json:"-"`
+	CertModeSource          string `json:"-"`
+	InsecureTLS             bool   `json:"-"`
+	businessContext         *businessContext
+	RunID                   string             `json:"run_id,omitempty"`
+	AIFailures              int                `json:"ai_failures,omitempty"`
+	AIStreak                int                `json:"ai_streak,omitempty"`
+	AIWindow                string             `json:"ai_window,omitempty"`
+	Checks                  map[string]bool    `json:"checks,omitempty"`
+	BusinessReady           bool               `json:"-"`
+	Name                    string             `json:"name"`
+	Provider                string             `json:"provider,omitempty"`
+	Proto                   string             `json:"proto"`
+	CountryCF               string             `json:"country_cf,omitempty"`
+	CountryIPInfo           string             `json:"country_ipinfo,omitempty"`
+	ASN                     string             `json:"asn,omitempty"`
+	ExitHash                string             `json:"exit_hash,omitempty"`
+	Alive                   bool               `json:"alive"`
+	ConsecFails             int                `json:"consec_fails"`
+	UptimeEWMA              float64            `json:"uptime_ewma"`
+	P50MS                   int                `json:"p50_ms"`
+	P95MS                   int                `json:"p95_ms"`
+	SpeedMbps               float64            `json:"speed_mbps,omitempty"`
+	AIReady                 bool               `json:"ai_ready"`
+	StreamReady             bool               `json:"stream_ready"`
+	Tags                    []string           `json:"tags,omitempty"`
+	GroupScores             map[string]float64 `json:"group_scores"`
+	InLiveGroups            []string           `json:"in_live_groups,omitempty"`
+	LastCheckedAt           string             `json:"last_checked_at"`
+	ErrorKind               string             `json:"error_kind,omitempty"`
 }
 
 type QualityRun struct {
@@ -283,6 +298,10 @@ type StatusResponse struct {
 	ScheduleWeekdays   []int                 `json:"schedule_weekdays"`
 	ScheduleTimeHHMM   string                `json:"schedule_time_hhmm"`
 	ScheduleIntervalH  int                   `json:"schedule_interval_h"`
+	ScheduleAnchorHHMM string                `json:"schedule_anchor_hhmm,omitempty"`
+	Timezone           string                `json:"timezone,omitempty"`
+	EvidenceTier       string                `json:"evidence_tier,omitempty"`
+	Warnings           []string              `json:"warnings,omitempty"`
 	BlackoutWindows    []string              `json:"blackout_windows"`
 	InBlackoutNow      bool                  `json:"in_blackout_now"`
 	PublishMode        string                `json:"publish_mode"`

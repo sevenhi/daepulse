@@ -278,7 +278,10 @@ func (m *Manager) schedLoop() {
 			continue
 		case <-timer.C:
 			curPol := m.store.Policy()
-			if curPol.Enabled && !InBlackoutWindow(time.Now(), curPol.BlackoutWindows) {
+			res := ResolvePolicyLocation(curPol)
+			// Read-only collection is allowed inside the blackout window so peak
+			// evidence can be gathered; Studio enforces blackout on auto-publish.
+			if curPol.Enabled && res.Location != nil {
 				if _, err := m.TriggerRun("schedule"); err != nil {
 					log.Printf("quality scheduled run skipped: %v", err)
 				}
@@ -310,10 +313,18 @@ func (m *Manager) Status() StatusResponse {
 	if cs.Installed {
 		mode = "full"
 	}
+	now := time.Now()
 	nextStr := ""
-	if nt, ok := NextScheduledRun(pol, time.Now()); ok {
+	if nt, ok := NextScheduledRun(pol, now); ok {
 		nextStr = nt.Format(time.RFC3339)
 	}
+	locRes := ResolvePolicyLocation(pol)
+	inBlackout := false
+	if locRes.Location != nil {
+		inBlackout = InBlackoutWindow(now.In(locRes.Location), pol.BlackoutWindows)
+	}
+	tier, _ := ResolveEvidenceTier(pol)
+	warnings := PolicyWarnings(pol, now)
 	m.mu.RLock()
 	running := m.running
 	var curCopy *QualityRun
@@ -340,8 +351,12 @@ func (m *Manager) Status() StatusResponse {
 		ScheduleWeekdays:   pol.ScheduleWeekdays,
 		ScheduleTimeHHMM:   pol.ScheduleTimeHHMM,
 		ScheduleIntervalH:  pol.ScheduleIntervalH,
+		ScheduleAnchorHHMM: pol.ScheduleAnchorHHMM,
+		Timezone:           pol.Timezone,
+		EvidenceTier:       tier,
+		Warnings:           warnings,
 		BlackoutWindows:    pol.BlackoutWindows,
-		InBlackoutNow:      InBlackoutWindow(time.Now(), pol.BlackoutWindows),
+		InBlackoutNow:      inBlackout,
 		PublishMode:        pol.PublishMode,
 		SubStoreConfigured: pol.SubStoreURL != "" || subCount > 0,
 		SubscriptionCount:  subCount,
@@ -355,6 +370,7 @@ func (m *Manager) Status() StatusResponse {
 func (m *Manager) PublicPolicy() PublicPolicy {
 	p := m.store.Policy()
 	subCount := m.subscriptionCount()
+	tier, _ := ResolveEvidenceTier(p)
 	return PublicPolicy{
 		Enabled:             p.Enabled,
 		SubStoreConfigured:  p.SubStoreURL != "" || subCount > 0,
@@ -367,6 +383,10 @@ func (m *Manager) PublicPolicy() PublicPolicy {
 		ScheduleWeekdays:    p.ScheduleWeekdays,
 		ScheduleTimeHHMM:    p.ScheduleTimeHHMM,
 		ScheduleIntervalH:   p.ScheduleIntervalH,
+		ScheduleAnchorHHMM:  p.ScheduleAnchorHHMM,
+		Timezone:            p.Timezone,
+		EvidenceTier:        tier,
+		Warnings:            PolicyWarnings(p, time.Now()),
 		BlackoutWindows:     p.BlackoutWindows,
 		PublishMode:         p.PublishMode,
 		ExcludedAICountries: p.ExcludedAICountries,
@@ -589,12 +609,14 @@ func (m *Manager) executeRun(ctx context.Context, run *QualityRun, pol Policy, c
 	previous := m.previousScores()
 	scoresMap := make(map[string]NodeScore, len(nodes))
 	keys := map[string]string{}
+	feedNodes := make(map[string]FeedNode, len(nodes))
 	for _, n := range nodes {
 		if _, exists := keys[n.Name]; exists {
 			finish("failed", "节点名称重复，未更新评分")
 			return
 		}
 		keys[n.Name] = m.store.Binding(n)
+		feedNodes[n.Name] = n
 	}
 	batchSize := pol.BatchSize
 	if batchSize < 1 {
@@ -618,7 +640,9 @@ func (m *Manager) executeRun(ctx context.Context, run *QualityRun, pol Policy, c
 		m.mu.Unlock()
 
 		var obsList []NodeObservation
+		probeCore := "mihomo"
 		if pol.CoreType == "sing-box" {
+			probeCore = "sing-box"
 			obsList, err = RunSingBoxBatch(ctx, corePath, pol.BypassDSCP, m.store, pol, batch)
 		} else {
 			obsList, err = RunMihomoBatch(ctx, corePath, pol.BypassDSCP, m.store, pol, batch)
@@ -642,8 +666,16 @@ func (m *Manager) executeRun(ctx context.Context, run *QualityRun, pol Policy, c
 				cp := p
 				prev = &cp
 			}
+			obs.Binding = keys[obs.Name]
+			if obs.HistoryBinding == "" {
+				obs.HistoryBinding = m.store.HistoryBinding()
+			}
+			if feedNode, ok := feedNodes[obs.Name]; ok {
+				obs.CertMode, obs.CertModeSource = sampleCertModeForCore(feedNode, probeCore)
+			}
 			ns := ApplyObservation(prev, obs, pol)
 			ns.Binding = keys[obs.Name]
+			ns.HistoryBinding = m.store.HistoryBinding()
 			ns.RunID = run.ID
 			scoresMap[ns.Name] = ns
 			allUpdated = append(allUpdated, ns)

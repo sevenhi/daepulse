@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -19,18 +20,23 @@ import (
 const defaultCooldownHours = 6
 
 type Service struct {
-	household Household
-	autoMu    sync.Mutex
-	mu        sync.RWMutex
-	cfg       config.StudioConfig
-	subs      *subscriptions.Manager
-	quality   *quality.Manager
-	dae       *dae.Client
-	deployer  Deployer
-	state     *StateStore
-	rules     *RulesStore
-	geo       *GeoDataManager
-	last      *CandidateReport
+	household  Household
+	autoMu     sync.Mutex
+	commitMu   sync.Mutex
+	histCertMu sync.Mutex
+	histCert   map[string]string
+	now        func() time.Time
+	autoNow    func() time.Time
+	mu         sync.RWMutex
+	cfg        config.StudioConfig
+	subs       *subscriptions.Manager
+	quality    *quality.Manager
+	dae        *dae.Client
+	deployer   Deployer
+	state      *StateStore
+	rules      *RulesStore
+	geo        *GeoDataManager
+	last       *CandidateReport
 	// Memory-only Trojan invalidation diagnostics (never persisted).
 	lastTrojanStale     []TrojanStaleBinding
 	trojanInvalidations int
@@ -248,14 +254,18 @@ func (s *Service) build(ctx context.Context) (CandidateReport, DeployPayload) {
 			livePatchedBase = liveText
 			fullConfig = liveText
 			if s.quality != nil {
+				now := s.currentTime()
 				certState := s.trojanCertState(liveText)
-				scores := verifiedScores(s.quality.Store(), liveText, nodes, time.Now())
+				scores := verifiedScores(s.quality.Store(), liveText, nodes, now)
+				// Compare prior in-memory cert provenance before attaching the
+				// current proof mode; enrich would otherwise hide a cert change.
+				s.bindHistoryCert(scores, certState)
 				enrichScoresCert(scores, certState)
 				review = &AIReview{}
 				fullConfig, groupDiffs, recs = s.managedCandidate(liveText, scores, review)
 				// Older results may only populate the historical retest list.
 				if len(scores) == 0 {
-					history := mappedScores(s.quality.Store(), liveText, nodes, time.Now(), 8*24*time.Hour, true)
+					history := mappedScores(s.quality.Store(), liveText, nodes, now, 8*24*time.Hour, true)
 					if len(history) > 0 {
 						past := reviewAI(history, s.quality.LiveGroupMembers()["ai_service"], s.quality.Store().Policy(), s.household)
 						past.Historical = true
@@ -369,12 +379,16 @@ func (s *Service) build(ctx context.Context) (CandidateReport, DeployPayload) {
 	}
 	var policy quality.Policy
 	var runID string
+	var policyRev, scoresRev, runsRev uint64
 	if s.quality != nil {
 		policy = s.quality.Store().Policy()
 		if runs := s.quality.Store().RunIndex(); len(runs) > 0 {
 			runID = runs[0].ID
 		}
+		rev := s.quality.Store().Revision()
+		policyRev, scoresRev, runsRev = rev.Policy, rev.Scores, rev.Runs
 	}
+	policyJSON, _ := json.Marshal(policy)
 
 	digest, _ := json.Marshal([]any{expectedSHA, reviewed, policy, runID, configMode, rb.LiveSHA})
 	report.Revision = sha256Short(digest)
@@ -382,7 +396,19 @@ func (s *Service) build(ctx context.Context) (CandidateReport, DeployPayload) {
 	cp := report
 	s.last = &cp
 	s.mu.Unlock()
-	return report, DeployPayload{ConfigMode: report.ConfigMode, FullConfig: fullConfig, RedactedPreview: report.StarterPreview, PinnedAINodes: report.PinnedAINodes, ExpectedLiveSHA: expectedSHA}
+	return report, DeployPayload{
+		ConfigMode:               report.ConfigMode,
+		FullConfig:               fullConfig,
+		RedactedPreview:          report.StarterPreview,
+		PinnedAINodes:            report.PinnedAINodes,
+		ExpectedLiveSHA:          expectedSHA,
+		ExpectedPolicyJSON:       string(policyJSON),
+		ExpectedRunID:            runID,
+		ExpectedPolicyRev:        policyRev,
+		ExpectedScoresRev:        scoresRev,
+		ExpectedRunsRev:          runsRev,
+		ExpectedSourceGeneration: s.sourceGeneration(),
+	}
 }
 
 func (s *Service) Publish(ctx context.Context) (PublishResult, error) {
@@ -433,18 +459,82 @@ func (s *Service) publish(ctx context.Context, trigger, revision string, reviewe
 	s.mu.RLock()
 	dep := s.deployer
 	s.mu.RUnlock()
+	s.commitMu.Lock()
+	if trigger == "auto_safe" && s.quality != nil {
+		if reason := s.autoPublishGate(s.quality.Store().Policy()); reason != "" {
+			s.commitMu.Unlock()
+			s.recordPublishDeferred(reason)
+			log.Printf("studio auto_safe: publish deferred right before commit (%s)", reason)
+			return PublishResult{
+				Mode:           s.cfg.DeployMode,
+				ConfigMode:     rep.ConfigMode,
+				Trigger:        trigger,
+				Message:        reason,
+				DeferredReason: reason,
+				At:             s.currentTime().Format(time.RFC3339),
+			}, nil
+		}
+	}
 	payload.Trigger = trigger
+	var gatePassed bool
+	var gatePauseEpoch uint64
+	var gatePausePinned bool
+	var finalGateCheck func(uint64) string
+	if trigger == "auto_safe" && s.quality != nil {
+		expected := payload
+		expectedRecs := rep.Recommendations
+		payload.PreCommitCheck = func() string {
+			reason, epoch, finalCheck := s.autoPublishCommitGate(ctx, dep, expected, expectedRecs)
+			if reason != "" {
+				return reason
+			}
+			if !gatePausePinned {
+				// Pin the pause epoch once for the entire publish attempt. Every
+				// later check must match this baseline; a pause+resume during a
+				// blocking precheck increments the epoch and is rejected here.
+				gatePauseEpoch = epoch
+				gatePausePinned = true
+			} else if epoch != gatePauseEpoch {
+				return "auto_state_changed"
+			}
+			finalGateCheck = finalCheck
+			gatePassed = true
+			return ""
+		}
+		payload.FinalCommitCheck = func() string {
+			if finalGateCheck == nil {
+				return "auto_state_changed"
+			}
+			return finalGateCheck(gatePauseEpoch)
+		}
+	}
 	res, err := dep.Publish(ctx, payload)
+	s.commitMu.Unlock()
 
+	if res.DeferredReason != "" {
+		s.recordPublishDeferred(res.DeferredReason)
+		if trigger == "auto_safe" {
+			return res, nil
+		}
+		if err == nil {
+			err = fmt.Errorf("%s", res.Message)
+		}
+		return res, err
+	}
 	_ = s.state.Update(func(st *StudioState) {
 		cp := res
 		st.LastDeploy = &cp
 		if trigger == "auto_safe" {
 			if err == nil && res.OK {
-				st.LastAutoPublishAt = time.Now().Format(time.RFC3339)
-				st.AutoPaused = false
-				st.AutoPauseReason = ""
-			} else {
+				st.LastAutoPublishAt = s.currentTime().Format(time.RFC3339)
+				// Only update pause fields when the exact approval epoch still
+				// matches; a concurrent AutoPaused=true must never be cleared.
+				if gatePassed && st.AutoPauseEpoch == gatePauseEpoch && !st.AutoPaused {
+					st.AutoPaused = false
+					st.AutoPauseReason = ""
+					st.PublishDeferredReason = ""
+				}
+			} else if !gatePassed || st.AutoPauseEpoch == gatePauseEpoch {
 				st.AutoPaused = true
 				st.AutoPauseReason = res.Message
 			}
@@ -558,7 +648,7 @@ func (s *Service) MaybeAutoPublish(ctx context.Context, run quality.QualityRun) 
 	if s.quality == nil {
 		return false, "quality manager unavailable"
 	}
-	pol := s.quality.PublicPolicy()
+	pol := s.quality.Store().Policy()
 	if !pol.Enabled || pol.PublishMode != "auto_safe" {
 		return false, "publish_mode!=" + "auto_safe"
 	}
@@ -566,12 +656,16 @@ func (s *Service) MaybeAutoPublish(ctx context.Context, run quality.QualityRun) 
 	if st.AutoPaused {
 		return false, "auto_paused: " + st.AutoPauseReason
 	}
-	if quality.InBlackoutWindow(time.Now(), pol.BlackoutWindows) {
-		return false, "in blackout window"
+	if reason := s.autoPublishGate(pol); reason != "" {
+		s.recordPublishDeferred(reason)
+		if reason == autoPublishDeferredBlackout {
+			log.Printf("studio auto_safe: publish deferred at entry (%s)", reason)
+		}
+		return false, reason
 	}
 	if st.LastAutoPublishAt != "" {
 		if t, err := time.Parse(time.RFC3339, st.LastAutoPublishAt); err == nil {
-			if time.Since(t) < defaultCooldownHours*time.Hour {
+			if s.currentTime().Sub(t) < defaultCooldownHours*time.Hour {
 				return false, "cooldown active"
 			}
 		}
@@ -602,11 +696,289 @@ func (s *Service) MaybeAutoPublish(ctx context.Context, run quality.QualityRun) 
 	}
 	log.Printf("studio auto_safe: triggering guarded publish (%s)", rep.ConfigMode)
 	res, err := s.publish(ctx, "auto_safe", rep.Revision, true)
+	if res.DeferredReason != "" {
+		return false, res.DeferredReason
+	}
 	if err != nil {
 		log.Printf("studio auto_safe publish failed (rolled_back=%v): %v", res.RolledBack, err)
 		return false, err.Error()
 	}
 	return true, res.Message
+}
+
+const autoPublishDeferredBlackout = "in_blackout_window"
+const autoPublishDeferredLiveConfigChanged = "live_config_changed"
+
+func (s *Service) currentTime() time.Time {
+	if s.now != nil {
+		return s.now()
+	}
+	return time.Now()
+}
+
+func (s *Service) autoCheckTime() time.Time {
+	if s.autoNow != nil {
+		return s.autoNow()
+	}
+	return s.currentTime()
+}
+
+func (s *Service) sourceGeneration() uint64 {
+	if s.subs == nil {
+		return 0
+	}
+	return s.subs.Generation()
+}
+
+func (s *Service) trySourceGeneration() (uint64, bool) {
+	if s.subs == nil {
+		return 0, true
+	}
+	return s.subs.TryGeneration()
+}
+
+func (s *Service) recordPublishDeferred(reason string) {
+	if s.state == nil {
+		return
+	}
+	_ = s.state.Update(func(st *StudioState) {
+		st.PublishDeferredReason = reason
+	})
+}
+
+func sameRecommendations(a, b []quality.GroupRecommendation) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].Group != b[i].Group || !slices.Equal(a[i].Added, b[i].Added) || !slices.Equal(a[i].Removed, b[i].Removed) || !slices.Equal(a[i].Current, b[i].Current) || !slices.Equal(a[i].Proposed, b[i].Proposed) {
+			return false
+		}
+	}
+	return true
+}
+
+// autoPublishCommitGate is the slow/blocking auto-publish gate. It is invoked
+// by the real deployer through DeployPayload.PreCommitCheck while the deployer
+// lock is held. Slow live-group recomputation and all blocking snapshot reads
+// complete here. It also returns a pure in-memory final gate closure which the
+// deployer invokes through DeployPayload.FinalCommitCheck after the final
+// target existence/SHA-256 re-read and immediately before backup/rename. Every
+// refusal returns a deferred reason and never trips AutoPaused.
+func (s *Service) autoPublishCommitGate(ctx context.Context, dep Deployer, expected DeployPayload, expectedRecs []quality.GroupRecommendation) (string, uint64, func(uint64) string) {
+	if s.quality == nil {
+		return "quality_unavailable", 0, nil
+	}
+	store := s.quality.Store()
+	st := s.state.Get()
+	if st.AutoPaused {
+		return "auto_paused", 0, nil
+	}
+	epoch := st.AutoPauseEpoch
+	pol, runs, revEntry := store.PolicyRuns()
+	if !pol.Enabled {
+		return "policy_disabled", 0, nil
+	}
+	if pol.PublishMode != "auto_safe" {
+		return "publish_mode_not_auto_safe", 0, nil
+	}
+	now := s.autoCheckTime()
+	if reason := s.autoPublishGateAt(pol, now); reason != "" {
+		return reason, 0, nil
+	}
+	policyJSON, _ := json.Marshal(pol)
+	if string(policyJSON) != expected.ExpectedPolicyJSON {
+		return "policy_version_changed", 0, nil
+	}
+	if revEntry.Policy != expected.ExpectedPolicyRev {
+		return "policy_version_changed", 0, nil
+	}
+	if revEntry.Scores != expected.ExpectedScoresRev || revEntry.Runs != expected.ExpectedRunsRev {
+		return "evidence_changed", 0, nil
+	}
+	sourceGen := s.sourceGeneration()
+	if sourceGen != expected.ExpectedSourceGeneration {
+		return "source_snapshot_changed", 0, nil
+	}
+	if len(runs) == 0 || runs[0].ID != expected.ExpectedRunID || runs[0].Status != "succeeded" {
+		return "evidence_run_changed", 0, nil
+	}
+	liveText, liveSHA, err := dep.ReadLiveConfig(ctx)
+	if err != nil || strings.TrimSpace(liveText) == "" {
+		return autoSafeLiveReadReason, 0, nil
+	}
+	if expected.ExpectedLiveSHA != "" && liveSHA != expected.ExpectedLiveSHA {
+		return autoPublishDeferredLiveConfigChanged, 0, nil
+	}
+	var nodes []subscriptions.ParsedNode
+	if s.subs != nil {
+		if mn, err := s.subs.CachedNodes(); err == nil {
+			nodes = mn
+		}
+	}
+	certState := s.trojanCertState(liveText)
+	scores := verifiedScores(store, liveText, nodes, now)
+	s.bindHistoryCert(scores, certState)
+	enrichScoresCert(scores, certState)
+	freshConfig, freshDiffs, freshRecs := s.managedCandidate(liveText, scores)
+	if reason := autoSafeDiffGuardReason(freshDiffs); reason != "" && len(freshRecs) == 0 {
+		return reason, 0, nil
+	}
+	if len(freshRecs) == 0 || !sameRecommendations(freshRecs, expectedRecs) || freshConfig != expected.FullConfig {
+		return "evidence_changed", 0, nil
+	}
+
+	// All slow queries and recomputation are complete. Capture every blocking
+	// snapshot now, before the deployer's final target existence/SHA-256 read.
+	// After this point FinalCommitCheck performs only non-blocking checks.
+	nowAfter := s.autoCheckTime()
+	stAfter, stateVersion := s.state.Snapshot()
+	if stAfter.AutoPaused {
+		return "auto_paused", 0, nil
+	}
+	if stAfter.AutoPauseEpoch != epoch {
+		return "auto_state_changed", 0, nil
+	}
+	polAfter, runsAfter, revAfter := store.PolicyRuns()
+	if !polAfter.Enabled {
+		return "policy_disabled", 0, nil
+	}
+	if polAfter.PublishMode != "auto_safe" {
+		return "publish_mode_not_auto_safe", 0, nil
+	}
+	if reason := s.autoPublishGateAt(polAfter, nowAfter); reason != "" {
+		return reason, 0, nil
+	}
+	policyAfterJSON, _ := json.Marshal(polAfter)
+	if string(policyAfterJSON) != expected.ExpectedPolicyJSON {
+		return "policy_version_changed", 0, nil
+	}
+	if len(runsAfter) == 0 || runsAfter[0].ID != expected.ExpectedRunID || runsAfter[0].Status != "succeeded" {
+		return "evidence_run_changed", 0, nil
+	}
+	if revAfter.Policy != revEntry.Policy || revAfter.Policy != expected.ExpectedPolicyRev {
+		return "policy_version_changed", 0, nil
+	}
+	if revAfter.Scores != revEntry.Scores || revAfter.Runs != revEntry.Runs ||
+		revAfter.Scores != expected.ExpectedScoresRev || revAfter.Runs != expected.ExpectedRunsRev {
+		return "evidence_changed", 0, nil
+	}
+	srcAfter := s.sourceGeneration()
+	if srcAfter != sourceGen || srcAfter != expected.ExpectedSourceGeneration {
+		return "source_snapshot_changed", 0, nil
+	}
+
+	// Capture the immutable in-memory review snapshot used by the pure final
+	// gate. No slow callbacks or LiveGroupProvider queries occur below.
+	policyFinalReason, finalLoc := s.autoPublishPolicyPrecheck(polAfter)
+	prepared := quality.PrepareEvidencePolicy(polAfter)
+	byName := make(map[string]quality.NodeScore, len(scores))
+	for _, sc := range scores {
+		byName[sc.Name] = sc
+	}
+	stateFinal := stAfter
+	revFinal := revAfter
+	srcFinal := srcAfter
+
+	// finalCheck is strictly non-blocking. It evaluates the synchronized
+	// snapshots captured above against a fresh review clock, and uses only
+	// non-blocking Try* contention checks (no state.Get, store.Revision,
+	// sourceGeneration, blocking mutex or I/O). A held writer lock immediately
+	// defers instead of waiting and risking a stale backup/overwrite.
+	finalCheck := func(safeEpoch uint64) string {
+		if ver, ok := s.state.TryVersion(); !ok || ver != stateVersion {
+			return "auto_state_changed"
+		}
+		revNow, ok := store.TryRevision()
+		if !ok {
+			return "evidence_changed"
+		}
+		srcNow, ok := s.trySourceGeneration()
+		if !ok {
+			return "source_snapshot_changed"
+		}
+		nowFinal := s.autoCheckTime()
+		if stateFinal.AutoPaused {
+			return "auto_paused"
+		}
+		if stateFinal.AutoPauseEpoch != safeEpoch {
+			return "auto_state_changed"
+		}
+		if policyFinalReason != "" {
+			return policyFinalReason
+		}
+		if revNow != revFinal {
+			if revNow.Policy != revFinal.Policy {
+				return "policy_version_changed"
+			}
+			return "evidence_changed"
+		}
+		if srcNow != srcFinal || srcFinal != expected.ExpectedSourceGeneration {
+			return "source_snapshot_changed"
+		}
+		if quality.InBlackoutWindow(nowFinal.In(finalLoc), polAfter.BlackoutWindows) {
+			return autoPublishDeferredBlackout
+		}
+		// Fresh 72h validity check for every winning candidate window against the
+		// final clock, using only the captured in-memory score snapshot.
+		for _, rec := range freshRecs {
+			for _, name := range rec.Added {
+				sc, ok := byName[name]
+				if !ok {
+					return "evidence_changed"
+				}
+				prepared.RefreshEvidence(&sc, nowFinal)
+				a := sc.Evidence[rec.Group]
+				if !a.Ready || (rec.Group == "ai_service" && !sc.BusinessReady) {
+					return "evidence_changed"
+				}
+			}
+		}
+		return ""
+	}
+	if reason := finalCheck(epoch); reason != "" {
+		return reason, 0, nil
+	}
+	return "", epoch, finalCheck
+}
+
+// autoPublishGate enforces timezone validity, fail-closed evidence tier and the
+// blackout window at MaybeAutoPublish entry and as a fast pre-lock check; the
+// complete final gate is autoPublishCommitGate inside the deployer lock.
+func (s *Service) autoPublishGate(policy quality.Policy) string {
+	return s.autoPublishGateAt(policy, s.autoCheckTime())
+}
+
+func (s *Service) autoPublishPolicyPrecheck(policy quality.Policy) (string, *time.Location) {
+	res := quality.ResolvePolicyLocation(policy)
+	if !res.Valid {
+		if res.Warning != "" {
+			log.Printf("studio auto_safe: %s", res.Warning)
+		}
+		if res.Legacy {
+			return "timezone_unset_legacy", nil
+		}
+		return "timezone_invalid", nil
+	}
+	tier, tierWarn := quality.ResolveEvidenceTier(policy)
+	if tierWarn != "" {
+		log.Printf("studio auto_safe: %s", tierWarn)
+	}
+	if tier != quality.EvidenceTierMonitorStreaming {
+		return "evidence_tier_not_publishable", nil
+	}
+	return "", res.Location
+}
+
+func (s *Service) autoPublishGateAt(policy quality.Policy, now time.Time) string {
+	reason, loc := s.autoPublishPolicyPrecheck(policy)
+	if reason != "" {
+		return reason
+	}
+	if quality.InBlackoutWindow(now.In(loc), policy.BlackoutWindows) {
+		return autoPublishDeferredBlackout
+	}
+	return ""
 }
 
 func (s *Service) hasLiveGroups(ctx context.Context) bool {

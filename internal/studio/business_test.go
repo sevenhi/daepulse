@@ -56,10 +56,12 @@ func TestBusinessRecommendationToExactDiff(t *testing.T) {
 		live += "    " + alias + ": '" + uri + "'\n"
 		n := subscriptions.ParsedNode{Name: fmt.Sprint("subscription-", i), Proto: "anytls", SourceID: "feed", OriginalURI: uri, ClashMap: map[string]any{"type": "anytls"}}
 		nodes = append(nodes, n)
-		score := quality.NodeScore{Name: n.Name, Binding: st.Binding(quality.FeedNode{SourceID: n.SourceID, URI: uri, Proto: n.Proto, Raw: n.ClashMap}), RunID: run.ID, LastCheckedAt: now.Format(time.RFC3339), Alive: true, CountryCF: "US", CountryIPInfo: "US", ExitHash: alias, ASN: alias, AIReady: true, AIRepeat: "passed", AIStreak: 3, GroupScores: map[string]float64{"ai_service": []float64{69, 85, 100, 94}[i]}, Business: quality.BusinessHistory{}}
+		binding := st.Binding(quality.FeedNode{SourceID: n.SourceID, URI: uri, Proto: n.Proto, Raw: n.ClashMap})
+		tier, definition, tag := quality.BusinessProvenance(policy, binding)
+		score := quality.NodeScore{Name: n.Name, Binding: binding, HistoryBinding: "test-session", EvidenceTier: tier, CurrentBusinessObserved: true, RunID: run.ID, LastCheckedAt: now.Format(time.RFC3339), Alive: true, CountryCF: "US", CountryIPInfo: "US", ExitHash: alias, ASN: alias, AIReady: true, AIRepeat: "passed", AIStreak: 3, GroupScores: map[string]float64{"ai_service": []float64{69, 85, 100, 94}[i]}, Business: quality.BusinessHistory{}}
 		if alias != "SYNTH_NODE_3" {
 			for j := 2; j >= 0; j-- {
-				score.Business["ai_service"] = append(score.Business["ai_service"], quality.BusinessWindow{At: now.Add(-time.Duration(j) * time.Hour).Unix(), Status: "ok", Target: "OpenAI", FirstMS: 900})
+				score.Business["ai_service"] = append(score.Business["ai_service"], quality.BusinessWindow{At: now.Add(-time.Duration(j) * time.Hour).Unix(), Status: "ok", Target: "OpenAI", FirstMS: 900, Schema: quality.BusinessWindowSchema, EvidenceTier: tier, ProbeRules: quality.BusinessProbeRules, WindowDefinition: definition, BindingTag: tag})
 			}
 		}
 		scores[n.Name] = score

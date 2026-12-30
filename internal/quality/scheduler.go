@@ -20,6 +20,7 @@ func parseHHMM(s string) (hour, min int, ok bool) {
 }
 
 // InBlackoutWindow returns true if t falls within any configured "HH:MM-HH:MM" window.
+// Callers must pass t already converted to the policy-resolved timezone.
 func InBlackoutWindow(t time.Time, windows []string) bool {
 	cur := t.Hour()*60 + t.Minute()
 	for _, w := range windows {
@@ -46,9 +47,15 @@ func InBlackoutWindow(t time.Time, windows []string) bool {
 	return false
 }
 
-// NextScheduledRun calculates the next automatic run time (default Saturday 03:00 local time).
+// NextScheduledRun calculates the next automatic read-only run time. Collection
+// is intentionally allowed inside the blackout window; the blackout is
+// enforced by Studio on auto-publish instead.
 func NextScheduledRun(policy Policy, now time.Time) (time.Time, bool) {
 	if !policy.Enabled || policy.ScheduleMode == "manual" {
+		return time.Time{}, false
+	}
+	loc := ResolvePolicyLocation(policy)
+	if loc.Location == nil {
 		return time.Time{}, false
 	}
 	if policy.ScheduleMode == "interval" {
@@ -56,11 +63,23 @@ func NextScheduledRun(policy Policy, now time.Time) (time.Time, bool) {
 		if h < 1 {
 			h = 168
 		}
-		cand := now.Add(time.Duration(h) * time.Hour)
-		for i := 0; i < 48 && InBlackoutWindow(cand, policy.BlackoutWindows); i++ {
-			cand = cand.Add(30 * time.Minute)
+		nowLoc := now.In(loc.Location)
+		if anchor := strings.TrimSpace(policy.ScheduleAnchorHHMM); anchor != "" {
+			hh, mm, ok := parseHHMM(anchor)
+			if !ok {
+				return time.Time{}, false
+			}
+			cand := time.Date(nowLoc.Year(), nowLoc.Month(), nowLoc.Day(), hh, mm, 0, 0, loc.Location)
+			for i := 0; i < 400 && !cand.After(nowLoc); i++ {
+				cand = cand.Add(time.Duration(h) * time.Hour)
+			}
+			if !cand.After(nowLoc) {
+				return time.Time{}, false
+			}
+			return cand, true
 		}
-		return cand, true
+		// Legacy interval policies without an anchor keep their relative phase.
+		return now.Add(time.Duration(h) * time.Hour), true
 	}
 
 	// weekly mode
@@ -77,16 +96,14 @@ func NextScheduledRun(policy Policy, now time.Time) (time.Time, bool) {
 	if len(days) == 0 {
 		days[time.Saturday] = true
 	}
+	nowLoc := now.In(loc.Location)
 	for offset := 0; offset <= 14; offset++ {
-		day := now.AddDate(0, 0, offset)
+		day := nowLoc.AddDate(0, 0, offset)
 		if !days[day.Weekday()] {
 			continue
 		}
-		cand := time.Date(day.Year(), day.Month(), day.Day(), hh, mm, 0, 0, now.Location())
-		if !cand.After(now) {
-			continue
-		}
-		if InBlackoutWindow(cand, policy.BlackoutWindows) {
+		cand := time.Date(day.Year(), day.Month(), day.Day(), hh, mm, 0, 0, loc.Location)
+		if !cand.After(nowLoc) {
 			continue
 		}
 		return cand, true
