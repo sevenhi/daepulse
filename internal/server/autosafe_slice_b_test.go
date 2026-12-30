@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -217,10 +218,10 @@ func TestSliceBPolicyPutExplicitBuiltinConfirmationAndNoSilentDowngrade(t *testi
 	}
 	// Downgrading an existing auto_safe policy to builtin without explicit
 	// confirmation must be rejected and leave everything unchanged.
-	if code, body := sliceBHTTP(t, h, http.MethodPut, "/api/quality/policy", admin, `{"evidence_tier":"builtin_reachability"}`); code != http.StatusBadRequest {
+	if code, body := sliceBHTTP(t, h, http.MethodPut, "/api/quality/policy", admin, builtinPatch(t, srv.quality.Store().Policy(), `{"evidence_tier":"builtin_reachability"}`)); code != http.StatusBadRequest {
 		t.Fatalf("builtin without confirm expected 400, got %d (%s)", code, body)
 	}
-	if code, _ := sliceBHTTP(t, h, http.MethodPut, "/api/quality/policy", admin, `{"evidence_tier":"builtin_reachability","confirm_builtin_reachability":false}`); code != http.StatusBadRequest {
+	if code, _ := sliceBHTTP(t, h, http.MethodPut, "/api/quality/policy", admin, builtinPatch(t, srv.quality.Store().Policy(), `{"evidence_tier":"builtin_reachability","confirm_builtin_reachability":false}`)); code != http.StatusBadRequest {
 		t.Fatalf("builtin with confirm=false expected 400, got %d", code)
 	}
 	if code, _ := sliceBHTTP(t, h, http.MethodPut, "/api/quality/policy", admin, `{"evidence_tier":"unknown_tier"}`); code != http.StatusBadRequest {
@@ -237,7 +238,7 @@ func TestSliceBPolicyPutExplicitBuiltinConfirmationAndNoSilentDowngrade(t *testi
 
 	// Explicit admin confirmation selects builtin without auto-switching mode
 	// or clearing AutoPaused.
-	code, body := sliceBHTTP(t, h, http.MethodPut, "/api/quality/policy", admin, `{"evidence_tier":"builtin_reachability","confirm_builtin_reachability":true}`)
+	code, body := sliceBHTTP(t, h, http.MethodPut, "/api/quality/policy", admin, builtinPatch(t, srv.quality.Store().Policy(), `{"evidence_tier":"builtin_reachability","confirm_builtin_reachability":true}`))
 	if code != http.StatusOK {
 		t.Fatalf("confirmed builtin PUT expected 200, got %d (%s)", code, body)
 	}
@@ -313,14 +314,14 @@ func TestSliceBPolicyPutExplicitBuiltinConfirmationAndNoSilentDowngrade(t *testi
 	if stored.EvidenceTier != quality.EvidenceTierBuiltinReachability || stored.EvidenceTierConfirmed || stored.PublishMode != "manual" {
 		t.Fatalf("ordinary update must not backfill confirmation or switch mode: %+v", stored)
 	}
-	if code, body := sliceBHTTP(t, h, http.MethodPut, "/api/quality/policy", admin, `{"publish_mode":"auto_safe"}`); code != http.StatusBadRequest {
+	if code, body := sliceBHTTP(t, h, http.MethodPut, "/api/quality/policy", admin, builtinPatch(t, srv.quality.Store().Policy(), `{"publish_mode":"auto_safe"}`)); code != http.StatusBadRequest {
 		t.Fatalf("enabling auto_safe on unconfirmed builtin without confirm expected 400, got %d (%s)", code, body)
 	}
 	stored = srv.quality.Store().Policy()
 	if stored.PublishMode != "manual" || stored.EvidenceTierConfirmed {
 		t.Fatalf("rejected auto_safe enable must leave policy unchanged: %+v", stored)
 	}
-	if code, body := sliceBHTTP(t, h, http.MethodPut, "/api/quality/policy", admin, `{"publish_mode":"auto_safe","confirm_builtin_reachability":true}`); code != http.StatusOK {
+	if code, body := sliceBHTTP(t, h, http.MethodPut, "/api/quality/policy", admin, builtinPatch(t, srv.quality.Store().Policy(), `{"publish_mode":"auto_safe","confirm_builtin_reachability":true}`)); code != http.StatusOK {
 		t.Fatalf("enabling auto_safe with explicit confirm expected 200, got %d (%s)", code, body)
 	}
 	stored = srv.quality.Store().Policy()
@@ -557,33 +558,78 @@ func TestStandaloneConfirmationPreconditions(t *testing.T) {
 	}
 }
 
-func TestLegacyExplicitTierAndModeWithoutGeneration(t *testing.T) {
-	srv, cfg := newSliceBServer(t)
-	h := srv.Handler()
-	store := srv.quality.Store()
-	seed := sliceBBuiltinPolicySeed()
-	seed.EvidenceTier = quality.EvidenceTierMonitorStreaming
-	seed.EvidenceTierConfirmed = false
-	seed.PublishMode = "manual"
-	if err := store.SavePolicy(seed); err != nil {
+func builtinPatch(t *testing.T, baseline quality.Policy, raw string) string {
+	t.Helper()
+	var fields map[string]any
+	if err := json.Unmarshal([]byte(raw), &fields); err != nil {
 		t.Fatal(err)
 	}
-	put := func(body string, want int) {
-		t.Helper()
-		if code, _ := sliceBHTTP(t, h, http.MethodPut, "/api/quality/policy", cfg.Auth.AdminToken, body); code != want {
-			t.Fatalf("status %d want %d", code, want)
+	fields["expected_evidence_tier"] = baseline.EvidenceTier
+	fields["expected_evidence_generation"] = baseline.EvidenceGeneration
+	data, err := json.Marshal(fields)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(data)
+}
+
+func TestBuiltinAuthorizationRequiresFreshPreconditions(t *testing.T) {
+	for _, mode := range []bool{false, true} {
+		name := "tier"
+		if mode {
+			name = "tier_with_mode"
 		}
-	}
-	put(`{"evidence_tier":"builtin_reachability","publish_mode":"auto_safe"}`, 400)
-	put(`{"evidence_tier":"builtin_reachability","confirm_builtin_reachability":true,"expected_evidence_tier":"monitor_streaming"}`, 409)
-	put(`{"confirm_builtin_reachability":true}`, 409)
-	if p := store.Policy(); p.EvidenceTier != seed.EvidenceTier || p.PublishMode != "manual" || p.EvidenceTierConfirmed {
-		t.Fatal("silent downgrade")
-	}
-	put(`{"evidence_tier":"builtin_reachability","confirm_builtin_reachability":true}`, 200)
-	put(`{"publish_mode":"auto_safe"}`, 400)
-	put(`{"publish_mode":"auto_safe","confirm_builtin_reachability":true}`, 200)
-	if p := store.Policy(); p.EvidenceTier != quality.EvidenceTierBuiltinReachability || p.PublishMode != "auto_safe" || !p.EvidenceTierConfirmed {
-		t.Fatal("explicit legacy action lost")
+		t.Run(name, func(t *testing.T) {
+			srv, cfg := newSliceBServer(t)
+			store := srv.quality.Store()
+			h := srv.Handler()
+			seed := sliceBBuiltinPolicySeed()
+			seed.EvidenceTierConfirmed = false
+			seed.PublishMode = "manual"
+			if err := store.SavePolicy(seed); err != nil {
+				t.Fatal(err)
+			}
+			raw := `{"evidence_tier":"builtin_reachability","confirm_builtin_reachability":true,"schedule_interval_h":19}`
+			if mode {
+				raw = `{"evidence_tier":"builtin_reachability","publish_mode":"auto_safe","confirm_builtin_reachability":true,"schedule_interval_h":19}`
+			}
+			put := func(body string, want int) {
+				t.Helper()
+				rev := store.Revision()
+				before := store.Policy()
+				code, _ := sliceBHTTP(t, h, http.MethodPut, "/api/quality/policy", cfg.Auth.AdminToken, body)
+				if code != want {
+					t.Fatalf("status %d want %d", code, want)
+				}
+				if want != 200 && (store.Revision() != rev || !reflect.DeepEqual(before, store.Policy())) {
+					t.Fatal("rejected request wrote policy")
+				}
+			}
+			initial := store.Policy()
+			delayed := builtinPatch(t, initial, raw)
+			wrongTier := initial
+			wrongTier.EvidenceTier = quality.EvidenceTierMonitorStreaming
+			put(builtinPatch(t, wrongTier, raw), 409)
+			put(raw, 409)
+			put(`{"publish_mode":"auto_safe","confirm_builtin_reachability":true}`, 409)
+			put(`{"publish_mode":"auto_safe"}`, 409)
+			put(`{"evidence_tier":"builtin_reachability","expected_evidence_tier":"builtin_reachability","confirm_builtin_reachability":true}`, 409)
+			put(`{"evidence_tier":"builtin_reachability","expected_evidence_generation":1,"confirm_builtin_reachability":true}`, 409)
+			put(`{"evidence_tier":"monitor_streaming","publish_mode":"manual"}`, 200)
+			put(raw, 409)
+			put(delayed, 409)
+			put(delayed, 409)
+			put(builtinPatch(t, store.Policy(), raw), 200)
+			restored := store.Policy()
+			if !restored.EvidenceTierConfirmed || restored.EvidenceGeneration == initial.EvidenceGeneration || restored.ScheduleIntervalH != 19 {
+				t.Fatal("fresh authorization lost")
+			}
+			put(delayed, 409)
+			put(raw, 409)
+			put(builtinPatch(t, restored, `{"publish_mode":"auto_safe","confirm_builtin_reachability":true}`), 200)
+			if p := store.Policy(); p.PublishMode != "auto_safe" || !p.EvidenceTierConfirmed {
+				t.Fatal("fresh mode enable failed")
+			}
+		})
 	}
 }

@@ -53,7 +53,7 @@ func TestSliceBBuiltinProbeRejectsFalsePositiveCounterexamplesIndividually(t *te
 		},
 		{
 			name: "gemini 200 brand only in body no title structure", service: "Gemini", validator: gem, code: 200, header: htmlHeader, mediaType: "text/html",
-			body: `<!doctype html><html><head><title>Just a moment...</title></head><body>Gemini</body></html>`,
+			body: `<!doctype html><html><head><title>Just a moment...</title></head><body>Ask Gemini</body></html>`,
 		},
 		{
 			name: "openai 401 invalid_request_error with unsupported region code", service: "OpenAI", validator: validateBuiltinOpenAI, code: 401, header: jsonHeader, mediaType: "application/json",
@@ -173,8 +173,8 @@ func TestSliceBBuiltinProbeRejectsFalsePositiveCounterexamplesIndividually(t *te
 	if ok, reason := validateBuiltinOpenAI(200, jsonHeader, []byte(`{"object":"list","data":[]}`), "application/json"); !ok {
 		t.Fatalf("valid openai 200 rejected: %s", reason)
 	}
-	if ok, reason := validateBuiltinCloudCode(404, jsonHeader, []byte(sliceBCloud404), "application/json"); !ok {
-		t.Fatalf("valid cloud 404 rejected: %s", reason)
+	if ok, reason := validateBuiltinCloudCode(401, jsonHeader, []byte(sliceBCloudAuth), "application/json"); !ok {
+		t.Fatalf("valid cloud 401 rejected: %s", reason)
 	}
 	if ok, reason := validateBuiltinCloudCode(200, jsonHeader, []byte(`{"status":"healthy"}`), "application/json"); !ok {
 		t.Fatalf("valid cloud 200 rejected: %s", reason)
@@ -198,6 +198,16 @@ func TestSliceBFormalBuiltinSamplingAndRecheckRejectStructuredContradictions(t *
 		body       string
 	}
 	cases := []formalCase{
+		{"cloud_not_found", "daily-cloudcode-pa.googleapis.com", "Cloud Code", 404, "application/json", sliceBCloud404},
+		{"cloud_404_quota", "daily-cloudcode-pa.googleapis.com", "Cloud Code", 404, "application/json", `{"error":{"code":404,"status":"NOT_FOUND","message":"Quota exceeded"}}`},
+		{"cloud_404_object", "daily-cloudcode-pa.googleapis.com", "Cloud Code", 404, "application/json", `{"error":{"code":404,"status":"NOT_FOUND","message":{"text":"x"}}}`},
+		{"gemini_area", "gemini.google.com", "Gemini", 200, "text/html", `<html><head><title>Gemini</title></head><body>Gemini is not available in your area</body></html>`},
+		{"claude_restricted", "claude.ai", "Claude", 200, "text/html", `<html><head><title>Claude</title></head><body>Claude 403 Access restricted</body></html>`},
+		{"claude_http_403", "claude.ai", "Claude", 403, "text/html", sliceBHTMLClaude},
+		{"gemini_http_403", "gemini.google.com", "Gemini", 403, "text/html", sliceBHTMLGemini},
+		{"chatgpt_http_403", "chatgpt.com", "ChatGPT", 403, "text/html", sliceBHTMLChatGPT},
+		{"brand_only", "gemini.google.com", "Gemini", 200, "text/html", `<html><head><title>Gemini</title></head><body>Gemini<script>Ask Gemini</script></body></html>`},
+		{"invalid_order", "claude.ai", "Claude", 200, "text/html", `<html><body>Message Claude</body><head><title>Claude</title></head></html>`},
 		{"gemini_location", "gemini.google.com", "Gemini", 200, "text/html", `<html><head><title>Gemini</title></head><body>Gemini is not available in your location</body></html>`},
 		{"claude_gateway", "claude.ai", "Claude", 200, "text/html", `<html><head><title>Claude</title></head><body>Claude 502 Bad Gateway</body></html>`},
 		{"cloud_quota", "daily-cloudcode-pa.googleapis.com", "Cloud Code", 401, "application/json", `{"error":{"status":"UNAUTHENTICATED","code":401,"message":"Quota exceeded"}}`},
@@ -256,8 +266,8 @@ func TestSliceBFormalBuiltinSamplingAndRecheckRejectStructuredContradictions(t *
 					_, _ = io.WriteString(w, sliceBHTMLGemini)
 				case "daily-cloudcode-pa.googleapis.com":
 					w.Header().Set("Content-Type", "application/json; charset=utf-8")
-					w.WriteHeader(http.StatusNotFound)
-					_, _ = io.WriteString(w, sliceBCloud404)
+					w.WriteHeader(http.StatusUnauthorized)
+					_, _ = io.WriteString(w, sliceBCloudAuth)
 				case "claude.ai":
 					w.Header().Set("Content-Type", "text/html; charset=utf-8")
 					_, _ = io.WriteString(w, sliceBHTMLClaude)

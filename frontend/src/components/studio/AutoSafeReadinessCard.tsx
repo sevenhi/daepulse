@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { CheckCircle2, ClipboardList, Clock, RefreshCw, ShieldAlert } from 'lucide-react';
+import { evidencePreconditions } from './autosafeData';
 import { StatusBadge } from '../StatusBadge';
 import type {
   AutoSafeReadiness,
@@ -69,8 +70,9 @@ export function buildAutoSafePolicyPayload(args: {
     (args.includeEvidenceTier || args.includeConfirmation)
   ) {
     body.confirm_builtin_reachability = true;
-    body.expected_evidence_tier = args.baseline?.evidence_tier ?? '';
-    body.expected_evidence_generation = args.baseline?.evidence_generation ?? 0;
+  }
+  if (body.evidence_tier === 'builtin_reachability' || body.confirm_builtin_reachability) {
+    Object.assign(body, evidencePreconditions(args.baseline));
   }
   return body;
 }
@@ -215,19 +217,25 @@ export function AutoSafeReadinessCard({
       setFormNotice('策略尚未加载成功或当前无保存权限，保存已禁用；只读就绪清单仍可查看。');
       return;
     }
-    const payload = buildAutoSafePolicyPayload({
-      baseline: displayPolicy, edited: edited.current,
-      selectedTier,
-      confirmBuiltin,
-      includeEvidenceTier: tierTouched,
-      includeConfirmation: confirmTouched,
-      scheduleMode,
-      intervalH,
-      anchorHHMM,
-      timezone,
-      weekdays,
-      timeHHMM,
-    });
+    let payload: Record<string, unknown>;
+    try {
+      payload = buildAutoSafePolicyPayload({
+        baseline: displayPolicy, edited: edited.current,
+        selectedTier,
+        confirmBuiltin,
+        includeEvidenceTier: tierTouched,
+        includeConfirmation: confirmTouched,
+        scheduleMode,
+        intervalH,
+        anchorHHMM,
+        timezone,
+        weekdays,
+        timeHHMM,
+      });
+    } catch (err) {
+      setFormNotice(err instanceof Error ? err.message : '请刷新策略。');
+      return;
+    }
     const submittedVersion = formVersionRef.current;
     setFormNotice('正在保存策略…');
     void Promise.resolve(onSave(payload))

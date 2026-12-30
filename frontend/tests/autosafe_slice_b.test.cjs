@@ -132,6 +132,7 @@ test('recommended schedule shortcut is a form-only button with the exact require
 
 test('policy payload only sends explicit builtin confirmation and never switches publish mode', () => {
   const base = {
+    baseline: { ...policy, evidence_tier: 'monitor_streaming', evidence_generation: 12 },
     selectedTier: 'builtin_reachability',
     confirmBuiltin: false,
     includeEvidenceTier: true,
@@ -144,12 +145,16 @@ test('policy payload only sends explicit builtin confirmation and never switches
   };
   const unconfirmed = buildAutoSafePolicyPayload(base);
   assert.equal(unconfirmed.evidence_tier, 'builtin_reachability');
+  assert.equal(unconfirmed.expected_evidence_tier, 'monitor_streaming');
+  assert.equal(unconfirmed.expected_evidence_generation, 12);
   assert.equal('confirm_builtin_reachability' in unconfirmed, false);
   assert.equal('publish_mode' in unconfirmed, false);
   assert.ok(!('timezone' in unconfirmed));
   const confirmed = buildAutoSafePolicyPayload({ ...base, confirmBuiltin: true });
-  assert.equal(confirmed.confirm_builtin_reachability, true);
-  const monitor = buildAutoSafePolicyPayload({ ...base, selectedTier: 'monitor_streaming', confirmBuiltin: true });
+  assert.deepEqual(confirmed, { evidence_tier: 'builtin_reachability', confirm_builtin_reachability: true,
+    expected_evidence_tier: 'monitor_streaming', expected_evidence_generation: 12 });
+  assert.throws(() => buildAutoSafePolicyPayload({ ...base, baseline: policy, confirmBuiltin: true }), /刷新/);
+  const monitor = buildAutoSafePolicyPayload({ ...base, baseline: policy, selectedTier: 'monitor_streaming', confirmBuiltin: true });
   assert.equal(monitor.evidence_tier, 'monitor_streaming');
   assert.equal('confirm_builtin_reachability' in monitor, false);
   assert.equal('publish_mode' in monitor, false);
@@ -394,3 +399,19 @@ for (const timing of ['before commit', 'after commit']) {
     assert.equal(put.current(), false);
   });
 }
+
+test('mode enable uses only refreshed authorization and never guesses a generation', () => {
+  const { modePayload } = dataModule;
+  assert.throws(() => modePayload('auto_safe', null, true), /刷新/);
+  assert.throws(() => modePayload('auto_safe', policy, true), /刷新/);
+  const fresh = { ...policy, evidence_generation: 15 };
+  assert.throws(() => modePayload('auto_safe', fresh, false), /确认/);
+  assert.deepEqual(modePayload('auto_safe', fresh, true), {
+    publish_mode: 'auto_safe', confirm_builtin_reachability: true,
+    expected_evidence_tier: 'builtin_reachability', expected_evidence_generation: 15,
+  });
+  assert.deepEqual(modePayload('auto_safe', { ...fresh, evidence_tier: undefined }, false), {
+    publish_mode: 'auto_safe', expected_evidence_tier: '', expected_evidence_generation: 15,
+  });
+  assert.deepEqual(modePayload('manual', null, false), { publish_mode: 'manual' });
+});

@@ -169,11 +169,18 @@ func (s *Server) handleQualityPutPolicy(w http.ResponseWriter, r *http.Request) 
 	}
 	conflict := errors.New("policy changed, refresh before confirming")
 	pol, err := s.quality.Store().UpdatePolicy(func(pol *quality.Policy) error {
-		if req.ExpectedTier != nil || req.ExpectedGeneration != nil || (req.ConfirmBuiltinReachability != nil && *req.ConfirmBuiltinReachability && req.EvidenceTier == nil && req.PublishMode == nil) {
-			if req.ExpectedTier == nil || req.ExpectedGeneration == nil || *req.ExpectedTier != pol.EvidenceTier || *req.ExpectedGeneration != pol.EvidenceGeneration {
-				return conflict
-			}
-			if req.EvidenceTier == nil && req.ConfirmBuiltinReachability != nil && *req.ConfirmBuiltinReachability && pol.EvidenceTier != quality.EvidenceTierBuiltinReachability {
+		// Check authorization against the locked pre-update state, including
+		// explicit tier selections and legacy mode changes. Never infer consent
+		// from a prior generation, even if the tier has since changed back.
+		targetTier := strings.TrimSpace(pol.EvidenceTier)
+		if req.EvidenceTier != nil {
+			targetTier = strings.TrimSpace(*req.EvidenceTier)
+		}
+		confirming := req.ConfirmBuiltinReachability != nil && *req.ConfirmBuiltinReachability
+		enabling := req.PublishMode != nil && strings.TrimSpace(*req.PublishMode) == "auto_safe"
+		builtin := targetTier == quality.EvidenceTierBuiltinReachability
+		if confirming || (builtin && (tierProvided || enabling)) || req.ExpectedTier != nil || req.ExpectedGeneration != nil {
+			if req.ExpectedTier == nil || req.ExpectedGeneration == nil || *req.ExpectedTier != strings.TrimSpace(pol.EvidenceTier) || *req.ExpectedGeneration != pol.EvidenceGeneration || (confirming && !builtin) {
 				return conflict
 			}
 		}

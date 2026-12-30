@@ -24,7 +24,7 @@ import { StatusBadge } from '../components/StatusBadge';
 
 import { NodeScoresTab } from '../components/studio/NodeScoresTab';
 import { AutoSafeReadinessCard } from '../components/studio/AutoSafeReadinessCard';
-import { loadAutoSafeData, policyRequestSequence, refreshAfterCandidate } from '../components/studio/autosafeData';
+import { modePayload, loadAutoSafeData, policyRequestSequence, refreshAfterCandidate } from '../components/studio/autosafeData';
 
 import type {
   AutoSafeReadiness,
@@ -231,8 +231,9 @@ export function StudioPage({
     setSwitchingMode(true);
     const { current, finish } = beginPolicyRequest.current.write();
     try {
-      const body: Record<string, unknown> = { publish_mode: mode };
-      const storedTier = policy?.evidence_tier || qStatus?.evidence_tier || '';
+      const loaded = policyLoaded ? policy : null;
+      const storedTier = loaded?.evidence_tier;
+      let confirmed = false;
       if (mode === 'auto_safe' && storedTier === 'builtin_reachability') {
         if (
           !window.confirm(
@@ -243,10 +244,9 @@ export function StudioPage({
           setSwitchingMode(false);
           return;
         }
-        body.confirm_builtin_reachability = true;
-        body.expected_evidence_tier = storedTier;
-        body.expected_evidence_generation = policy?.evidence_generation ?? 0;
+        confirmed = true;
       }
+      const body = modePayload(mode, loaded, confirmed);
       const saved = await apiFetch<QualityPolicy>('/api/quality/policy', {
         method: 'PUT',
         body: JSON.stringify(body),

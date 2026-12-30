@@ -82,10 +82,11 @@ func sliceBStartTLSServer(t *testing.T, handler http.Handler, dnsNames []string,
 }
 
 const (
-	sliceBHTMLChatGPT = "<!doctype html><html><head><title>ChatGPT</title></head><body><div>OpenAI ChatGPT</div></body></html>"
-	sliceBHTMLGemini  = "<!doctype html><html><head><title>Gemini</title></head><body><div>Gemini</div></body></html>"
-	sliceBHTMLClaude  = "<!doctype html><html><head><title>Claude</title></head><body><div>Claude by Anthropic</div></body></html>"
+	sliceBHTMLChatGPT = "<!doctype html><html><head><title>ChatGPT</title></head><body><main><button>Ask ChatGPT</button></main></body></html>"
+	sliceBHTMLGemini  = "<!doctype html><html><head><title>Gemini</title></head><body><main><button>Ask Gemini</button></main></body></html>"
+	sliceBHTMLClaude  = "<!doctype html><html><head><title>Claude</title></head><body><main><button>Message Claude</button></main></body></html>"
 	sliceBOpenAIAuth  = `{"error":{"message":"Incorrect API key provided","type":"invalid_request_error","code":"invalid_api_key"}}`
+	sliceBCloudAuth   = `{"error":{"status":"UNAUTHENTICATED","code":401}}`
 	sliceBCloud404    = `{"error":{"code":404,"message":"Requested entity was not found.","status":"NOT_FOUND"}}`
 )
 
@@ -151,8 +152,8 @@ func TestSliceBBuiltinReachabilityFixedEndpointsNoCredentialsAndAllFivePass(t *t
 			_, _ = io.WriteString(w, sliceBHTMLGemini)
 		case "daily-cloudcode-pa.googleapis.com":
 			w.Header().Set("Content-Type", "application/json; charset=utf-8")
-			w.WriteHeader(http.StatusNotFound)
-			_, _ = io.WriteString(w, sliceBCloud404)
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = io.WriteString(w, sliceBCloudAuth)
 		case "claude.ai":
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
 			_, _ = io.WriteString(w, sliceBHTMLClaude)
@@ -362,8 +363,8 @@ func TestSliceBBuiltinReachabilityPerServiceAllowlistsNotStatusOnly(t *testing.T
 			_, _ = io.WriteString(w, body)
 		}), cloudSpec, nil)
 	}
-	if r := cloudJSON(404, sliceBCloud404); !r.Reachable {
-		t.Fatalf("cloud code structured 404 NOT_FOUND allowlist failed: %+v", r)
+	if r := cloudJSON(404, sliceBCloud404); r.Reachable {
+		t.Fatalf("cloud code structured 404 must fail: %+v", r)
 	}
 	if r := cloudJSON(404, `{"error":{"code":404,"status":"OTHER","message":"x"}}`); r.Reachable || r.Reason != "unexpected_response" {
 		t.Fatalf("cloud code 404 alone must not be allowed: %+v", r)
@@ -382,14 +383,14 @@ func TestSliceBBuiltinReachabilityPerServiceAllowlistsNotStatusOnly(t *testing.T
 	}
 	// Direct HTML validator checks for the other services.
 	gValidator := validateBuiltinHTML([]string{"gemini"})
-	if ok, reason := gValidator(200, http.Header{"Content-Type": []string{"text/html"}}, []byte("<!doctype html><html><head><title>Gemini</title></head><body>Gemini</body></html>"), "text/html"); !ok {
+	if ok, reason := gValidator(200, http.Header{"Content-Type": []string{"text/html"}}, []byte("<!doctype html><html><head><title>Gemini</title></head><body>Ask Gemini</body></html>"), "text/html"); !ok {
 		t.Fatalf("gemini allowlist failed: %s", reason)
 	}
 	if ok, reason := gValidator(200, http.Header{"Content-Type": []string{"text/html"}}, []byte("<!doctype html><html><head><title>Other</title></head><body>Other</body></html>"), "text/html"); ok || reason != "unexpected_response" {
 		t.Fatalf("gemini unknown HTML page must fail: ok=%v reason=%q", ok, reason)
 	}
 	cValidator := validateBuiltinHTML([]string{"claude", "anthropic"})
-	if ok, reason := cValidator(200, http.Header{"Content-Type": []string{"text/html"}}, []byte("<!doctype html><html><head><title>Claude</title></head><body>Anthropic Claude</body></html>"), "text/html"); !ok {
+	if ok, reason := cValidator(200, http.Header{"Content-Type": []string{"text/html"}}, []byte("<!doctype html><html><head><title>Claude</title></head><body>Message Claude</body></html>"), "text/html"); !ok {
 		t.Fatalf("claude allowlist failed: %s", reason)
 	}
 	if ok, reason := cValidator(200, http.Header{"Content-Type": []string{"text/html"}}, []byte("<!doctype html><html><head><title>Claude</title></head><body>Claude truncated"), "text/html"); ok || reason != "truncated_response" {

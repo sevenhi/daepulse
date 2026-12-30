@@ -10,6 +10,7 @@ import (
 	"mime"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -179,7 +180,7 @@ var builtinUnavailableMarkers = []string{
 }
 
 var builtinForbiddenMarkers = []string{
-	"access denied",
+	"access restricted", "403 forbidden", "access denied",
 	"access to this page has been denied",
 	"permission denied",
 	"permission_denied",
@@ -204,7 +205,7 @@ var builtinRegionMarkers = []string{
 	"territory not supported",
 	"country, region, or territory not supported",
 	"country, region or territory not supported",
-	"not available in your location", "unavailable in your location", "not supported in your location", "not available in this location", "not available in this region", "unavailable in your region", "location not supported", "not available in your country",
+	"not available in your area", "unavailable in your area", "not available in your location", "unavailable in your location", "not supported in your location", "not available in this location", "not available in this region", "unavailable in your region", "location not supported", "not available in your country",
 	"not available in your region",
 	"region not supported",
 	"country not supported",
@@ -366,6 +367,8 @@ func builtinRejectResponse(code int, header http.Header, body []byte) string {
 		return "waf_challenge"
 	}
 	switch {
+	case code == http.StatusForbidden:
+		return "access_denied"
 	case code == http.StatusTooManyRequests:
 		return "rate_limited"
 	case code == http.StatusUnavailableForLegalReasons:
@@ -381,37 +384,16 @@ func builtinRejectResponse(code int, header http.Header, body []byte) string {
 	return ""
 }
 
-func builtinHTMLTitle(lower string) string {
-	start := strings.Index(lower, "<title")
-	if start < 0 {
-		return ""
-	}
-	gt := strings.IndexByte(lower[start:], '>')
-	if gt < 0 {
-		return ""
-	}
-	start += gt + 1
-	end := strings.Index(lower[start:], "</title>")
-	if end < 0 {
-		return ""
-	}
-	return strings.TrimSpace(lower[start : start+end])
-}
-
-func builtinHTMLBodyText(lower string) string {
-	start := strings.Index(lower, "<body")
-	if start < 0 {
-		return ""
-	}
-	gt := strings.IndexByte(lower[start:], '>')
-	if gt < 0 {
-		return ""
-	}
-	body := lower[start+gt+1:]
-	if end := strings.Index(body, "</body>"); end >= 0 {
-		body = body[:end]
-	}
-	return builtinVisibleText(body)
+// Require a complete document and a visible, service-specific entry action.
+// A brand in metadata, scripts, comments or an error page cannot establish reachability.
+var builtinDocument = regexp.MustCompile(`(?s)^(?:<!doctype html>\s*)?<html(?:\s[^>]*)?>\s*<head(?:\s[^>]*)?>(.*?)</head>\s*<body(?:\s[^>]*)?>(.*?)</body>\s*</html>$`)
+var builtinStructure = regexp.MustCompile(`</?(?:html|head|body|title)\b`)
+var builtinTitle = regexp.MustCompile(`<title(?:\s[^>]*)?>([^<]+)</title>`)
+var builtinHidden = regexp.MustCompile(`(?s)<!--.*?-->|<script\b[^>]*>.*?</script>|<style\b[^>]*>.*?</style>|<template\b[^>]*>.*?</template>`)
+var builtinActions = map[string][]string{
+	"chatgpt": {"ask chatgpt", "message chatgpt", "log in to chatgpt", "what can i help with?"},
+	"gemini":  {"ask gemini", "chat with gemini", "sign in to gemini", "try gemini"},
+	"claude":  {"message claude", "chat with claude", "log in to claude", "try claude"},
 }
 
 func validateBuiltinHTML(markers []string) func(code int, header http.Header, body []byte, mediaType string) (bool, string) {
@@ -435,19 +417,22 @@ func validateBuiltinHTML(markers []string) func(code int, header http.Header, bo
 		if !strings.Contains(trimmed, "</html>") {
 			return false, "truncated_response"
 		}
-		if !strings.Contains(trimmed, "<head") || !strings.Contains(trimmed, "<body") || !strings.Contains(trimmed, "</body>") {
-			return false, "unparseable_response"
-		}
-		title := builtinHTMLTitle(trimmed)
-		if title == "" {
+		document := builtinHidden.ReplaceAllString(trimmed, " ")
+		parts := builtinDocument.FindStringSubmatch(document)
+		if len(parts) != 3 || len(markers) == 0 || len(builtinStructure.FindAllStringIndex(document, 9)) != 8 {
 			return false, "unexpected_response"
 		}
-		bodyText := builtinHTMLBodyText(trimmed)
-		if bodyText == "" {
-			return false, "empty_response"
+		title := builtinTitle.FindStringSubmatch(parts[1])
+		service := markers[0]
+		if len(title) != 2 || !strings.Contains(title[1], service) {
+			return false, "unexpected_response"
 		}
-		for _, marker := range markers {
-			if strings.Contains(title, strings.ToLower(marker)) && strings.Contains(bodyText, strings.ToLower(marker)) {
+		visible := builtinVisibleText(parts[2])
+		if reason, bad := builtinTextReject(visible); bad {
+			return false, reason
+		}
+		for _, action := range builtinActions[service] {
+			if strings.Contains(visible, action) {
 				return true, ""
 			}
 		}
@@ -606,17 +591,7 @@ func validateBuiltinCloudCode(code int, header http.Header, body []byte, mediaTy
 	errObj, hasError := obj["error"].(map[string]any)
 	switch code {
 	case http.StatusNotFound:
-		if !builtinOnlyKeys(obj, "error") || !hasError || !builtinOnlyKeys(errObj, "code", "message", "status") {
-			return false, "unexpected_response"
-		}
-		status, _ := errObj["status"].(string)
-		if !strings.EqualFold(strings.TrimSpace(status), "NOT_FOUND") {
-			return false, "unexpected_response"
-		}
-		if _, hasCode := errObj["code"]; hasCode && builtinJSONCode(errObj) != http.StatusNotFound {
-			return false, "unexpected_response"
-		}
-		return true, ""
+		return false, "unexpected_response"
 	case http.StatusUnauthorized:
 		if !builtinOnlyKeys(obj, "error") || !hasError || !builtinOnlyKeys(errObj, "code", "message", "status") {
 			return false, "unexpected_response"
