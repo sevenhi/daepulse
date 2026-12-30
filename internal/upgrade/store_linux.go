@@ -10,6 +10,7 @@ import (
 	"os"
 	"strings"
 	"syscall"
+	"time"
 )
 
 var denied = errors.New("unsafe upgrade operation")
@@ -19,11 +20,12 @@ func randomID() string { var b [16]byte; rand.Read(b[:]); return hex.EncodeToStr
 
 type fileID struct{ Dev, Ino uint64 }
 type vault struct {
-	syncFault func(phase) error
-	pin       *os.File
-	dir       *os.File
-	lockID    fileID
-	dev       uint64
+	syncFault    func(phase) error
+	witnessFault func(phase) error
+	pin          *os.File
+	dir          *os.File
+	lockID       fileID
+	dev          uint64
 }
 
 const lockName = "upgrade.lock"
@@ -146,7 +148,40 @@ func (v *vault) remove(name string, id fileID, mode uint32) error {
 	}
 	return v.dir.Sync()
 }
+
+// This deadline is published before preparing and remains readable through
+// every subsequent state/witness transition, including the final rename.
+type deadlineRecord struct {
+	Nonce string
+	Until time.Time
+}
+
+const deadlineName = "job-deadline"
+
+func (v *vault) deadline() (deadlineRecord, error) {
+	var d deadlineRecord
+	raw, _, err := v.read(deadlineName, 0600)
+	if err != nil || json.Unmarshal(raw, &d) != nil || !identifier.MatchString(d.Nonce) || d.Until.IsZero() {
+		return d, denied
+	}
+	return d, nil
+}
 func (v *vault) save(s record) error {
+	if s.Phase == preparing {
+		d := deadlineRecord{s.Nonce, s.BootUntil}
+		if prev, e := v.deadline(); e != nil || prev.Nonce != s.Nonce {
+			raw, _ := json.Marshal(d)
+			tmp := "deadline-" + randomID()
+			if _, e := v.create(tmp, raw, 0600); e != nil {
+				return e
+			}
+			if syscall.Renameat(v.fd(), tmp, v.fd(), deadlineName) != nil || v.dir.Sync() != nil {
+				return denied
+			}
+		} else if !prev.Until.Equal(d.Until) {
+			return denied
+		}
+	}
 	s.Checksum = ""
 	body, _ := json.Marshal(s)
 	s.Checksum = digest(body)
@@ -156,6 +191,13 @@ func (v *vault) save(s record) error {
 	}
 	tmp := "state-" + randomID()
 	id, e := v.create(tmp, raw, 0600)
+	if e != nil {
+		return e
+	}
+	// A durable negative marker precedes publication. Readers cannot accept
+	// even a byte-perfect visible witness while its Sync is pending or failed.
+	pending := "pending-" + string(witness(id, raw))
+	marker, e := v.create(pending, nil, 0600)
 	if e != nil {
 		return e
 	}
@@ -173,7 +215,27 @@ func (v *vault) save(s record) error {
 	if _, e = v.pin.WriteAt(witness(id, raw), 0); e != nil {
 		return e
 	}
-	return v.pin.Sync()
+	if v.witnessFault != nil && v.witnessFault(s.Phase) != nil {
+		return denied
+	}
+	if e = v.pin.Sync(); e != nil {
+		return e
+	}
+	if v.sealed(s) && s.Phase.open() {
+		return denied
+	}
+	// All data required to authorize access is already durable. Unlink is
+	// the publication point. A lost unlink can only restore the veto, never
+	// turn an unconfirmed write into an authorized one.
+	f, got, err := v.open(pending, 0, 0600)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if got != marker {
+		return denied
+	}
+	return syscall.Unlinkat(v.fd(), pending)
 }
 func witness(id fileID, b []byte) []byte {
 	raw, _ := json.Marshal(id)
@@ -184,6 +246,9 @@ func (v *vault) load() (record, error) {
 	b, id, e := v.read(stateName, 0600)
 	mark, lock, err := v.read(lockName, 0600)
 	if err != nil || lock != v.lockID || !bytes.Equal(mark, witness(id, b)) {
+		return record{}, denied
+	}
+	if _, _, err := v.read("pending-"+string(mark), 0600); !errors.Is(err, syscall.ENOENT) {
 		return record{}, denied
 	}
 	if e != nil || json.Unmarshal(b, &s) != nil {

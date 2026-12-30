@@ -139,7 +139,7 @@ func (s record) stage() string   { return "new-" + s.Job }
 func (s record) backup() string  { return "backup-" + s.Job }
 func (s record) ackName() string { return "handoff." + s.Job + ".ack" }
 
-type binding struct{ Session, Action, Target, Current, Job string }
+type binding struct{ Session, Action, Target, Current, Job, BackupSHA string }
 type ticket struct {
 	Binding binding
 	Until   time.Time
@@ -398,7 +398,7 @@ func (m *machine) admit(ctx context.Context, r request, w http.ResponseWriter) i
 			return 403
 		}
 		r.Target, r.Binary, e = m.readBackup(b.Target)
-		if e != nil || !newer(b.Current, r.Target.Version) {
+		if e != nil || !hex64.MatchString(b.BackupSHA) || b.BackupSHA != r.Target.SHA || !newer(b.Current, r.Target.Version) {
 			return 400
 		}
 	default:
@@ -518,20 +518,25 @@ func (m *machine) readBackup(job string) (proof, []byte, error) {
 }
 func (m *machine) finish(s *record, p phase) error {
 	for range 3 {
-		if m.point("cleanup") == nil && m.clean(s, p) == nil {
+		if m.point("cleanup") == nil && m.clean(s) == nil {
+			// Cleanup is retryable. Never blindly republish an open terminal
+			// record following an uncertain durability result.
+			if err := m.persist(s, p); err != nil {
+				return m.fail(s)
+			}
 			return nil
 		}
 	}
 	return m.fail(s)
 }
-func (m *machine) clean(s *record, p phase) error {
+func (m *machine) clean(s *record) error {
 	if s.Stage.Ino != 0 && m.v.remove(s.stage(), s.Stage, 0555) != nil {
 		return denied
 	}
 	if s.Ack.Ino != 0 && m.v.remove(s.ackName(), s.Ack, 0600) != nil {
 		return denied
 	}
-	return m.persist(s, p)
+	return nil
 }
 
 // Executor side of the handoff. The parent holds the fixed lock, so

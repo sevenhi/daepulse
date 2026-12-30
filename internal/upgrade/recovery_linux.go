@@ -22,7 +22,7 @@ func (m *machine) healthy(s record, p proof, original bool) bool {
 		if !o.Panel.valid() || o.Panel.Boot != s.Base.Dae.Boot || !o.DaeHealthy || o.Base != s.Base || o.Listen != s.Base.Listen || o.Socket == 0 || !slices.Contains(o.Owned, o.Socket) || o.Exe != s.Live || o.SHA != p.SHA || o.Get == nil {
 			return false
 		}
-		if original && o.Panel != s.Parent || !original && o.Panel == s.Parent || i == 1 && o.Panel != first {
+		if original && o.Panel != s.Parent || !original && (o.Panel == s.Parent || o.Panel != s.Started) || i == 1 && o.Panel != first {
 			return false
 		}
 		first = o.Panel
@@ -233,7 +233,7 @@ func (m *machine) rollback(s *record) error {
 	if m.v.save(*s) != nil {
 		return m.fail(s)
 	}
-	if _, _, err := m.boundBackup(*s); err != nil || !m.env.quiet() || !m.ownedDisk(*s) || m.v.sealed(*s) || !m.env.now().Before(s.BootUntil) || m.replace(name) != nil {
+	if _, _, err := m.boundBackup(*s); err != nil || m.point("restore-created:"+name) != nil || !m.env.quiet() || !m.ownedDisk(*s) || m.v.sealed(*s) || !m.env.now().Before(s.BootUntil) || !m.restoreOK(*s, name) || m.replace(name) != nil {
 		m.v.remove(name, id, 0555)
 		return m.fail(s)
 	}
@@ -244,13 +244,29 @@ func (m *machine) rollback(s *record) error {
 	return m.verifyLive(s, true, rolled)
 }
 
+func (m *machine) restoreOK(s record, name string) bool {
+	raw, id, e := m.v.read(name, 0555)
+	if e != nil || id != s.Restore {
+		return false
+	}
+	_, e = s.Old.check(m.recoveryKeys, raw, "0.0.0", m.arch)
+	return e == nil
+}
+
 // A separate S96/watchdog tick may seal an exhausted job, even when the
 // last process was killed without running a defer. No automatic unlock.
 func (m *machine) watch() error {
 	l, e := m.v.lock()
 	if e == busy {
 		s, err := m.v.load()
-		if err == nil && !s.Phase.open() && !m.env.now().Before(s.BootUntil) {
+		if err != nil {
+			d, e := m.v.deadline()
+			if e != nil {
+				return busy
+			}
+			s = record{Nonce: d.Nonce, BootUntil: d.Until, Phase: boot, Job: "pending"}
+		}
+		if !s.Phase.open() && !m.env.now().Before(s.BootUntil) {
 			if _, err = m.v.create("failed-"+s.Nonce, []byte(manual), 0600); err != nil && !m.v.sealed(s) {
 				return busy
 			}
@@ -431,7 +447,7 @@ func (m *machine) startChecked(s *record, p proof, id fileID) bool {
 		return false
 	}
 	s.Started = m.env.instance()
-	return s.Started.valid() && m.v.save(*s) == nil
+	return s.Started.valid() && m.v.save(*s) == nil && m.point("started") == nil
 }
 
 // Independent observer runs outside the executor. The supervisor supplies

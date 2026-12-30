@@ -141,7 +141,7 @@ func TestMatrix(t *testing.T) {
 				f.base.Config[i] = digest([]byte{byte(i)})
 			}
 			m := &machine{dispatch: sendAck(f), recoveryKeys: []ed25519.PublicKey{pub}, v: v, keys: []ed25519.PublicKey{pub}, arch: "amd64", env: f}
-			b := binding{"session", "upgrade", target.SHA, old.Version, randomID()}
+			b := binding{"session", "upgrade", target.SHA, old.Version, randomID(), ""}
 			r := request{b, m.gate.issue(b, f.now()), origin, true, old, target, next, f.panel, f.base}
 			fn(t, m, f, r)
 		})
@@ -532,7 +532,7 @@ func TestMatrix(t *testing.T) {
 		if e := m.execute(arm(t, m, r)); e != nil {
 			t.Fatal(e)
 		}
-		b := binding{"session", "rollback", r.Bind.Job, target.Version, randomID()}
+		b := binding{"session", "rollback", r.Bind.Job, target.Version, randomID(), old.SHA}
 		back := request{b, m.gate.issue(b, f.now()), origin, true, target, proof{}, nil, f.panel, f.base}
 		if e := m.execute(arm(t, m, back)); e != nil {
 			t.Fatal(e)
@@ -770,6 +770,189 @@ func TestMatrix(t *testing.T) {
 			state(t, m, manual)
 			if mode == "foreign" && f.stops != 0 {
 				t.Fatal("unknown process stopped")
+			}
+		})
+	}
+	for _, mode := range []string{"syncOnce", "syncAlways", "syncDuringFinish", "singleFinish", "blockedRename", "strangerPID", "strangerTicks", "strangerBoot", "restoreSwap", "restoreDamage", "backupPair"} {
+		run("Final-"+mode, func(t *testing.T, m *machine, f *simulation, r request) {
+			a := arm(t, m, r)
+			s := state(t, m, armed)
+			v := m.v
+			root := v.dir.Name() + "/"
+			switch mode {
+			case "syncOnce", "syncAlways":
+				s.Phase = recovered
+				loc := v.locate(s.Job)
+				calls := 0
+				v.witnessFault = func(phase) error {
+					calls++
+					if mode == "syncAlways" || calls == 1 {
+						return denied
+					}
+					return nil
+				}
+				m.gate.release()
+				tries := 1
+				if mode == "syncAlways" {
+					tries = 3
+				}
+				for range tries {
+					if v.save(s) == nil {
+						t.Fatal("sync error lost")
+					}
+					b, id, _ := v.read(stateName, 0600)
+					mark, _, _ := v.read(lockName, 0600)
+					if !bytes.Equal(mark, witness(id, b)) {
+						t.Fatal("witness not visible")
+					}
+					if m.access("GET", old.SHA, "/", true, false) != 423 {
+						t.Fatal("access")
+					}
+					if release, e := m.enter(); e == nil {
+						release()
+						t.Fatal("enter")
+					}
+					if m.startup(old, f.now().Add(time.Minute)) == nil {
+						t.Fatal("startup")
+					}
+				}
+				if mode == "syncOnce" {
+					// Neither reads nor retries without a full durable write acknowledge
+					// the failed state. A fresh successful commit is required.
+					if _, e := reopen(loc); e == nil {
+						t.Fatal("reopened pending")
+					}
+				}
+				v.close()
+				if other, e := reopen(loc); e == nil {
+					other.close()
+					t.Fatal("accepted after FD close")
+				}
+			case "syncDuringFinish", "singleFinish":
+				failed := false
+				v.witnessFault = func(p phase) error {
+					if p == complete && (!failed || mode != "singleFinish") {
+						failed = true
+						return denied
+					}
+					return nil
+				}
+				if m.execute(a) == nil {
+					t.Fatal("accepted failed terminal")
+				}
+				state(t, m, manual)
+			case "blockedRename":
+				observer, e := reopen(v.locate(s.Job))
+				if e != nil {
+					t.Fatal(e)
+				}
+				defer observer.close()
+				arrived, release := make(chan struct{}), make(chan struct{})
+				v.syncFault = func(p phase) error {
+					if p == complete {
+						close(arrived)
+						<-release
+					}
+					return nil
+				}
+				result := make(chan error, 1)
+				go func() { result <- m.execute(a) }()
+				select {
+				case <-arrived:
+				case <-time.After(5 * time.Second):
+					t.Fatal("writer did not reach rename")
+				}
+				if _, e := observer.load(); e == nil {
+					t.Fatal("expected inconsistent snapshot")
+				}
+				f.advance(time.Minute)
+				autoSeal(t, &machine{v: observer, env: f})
+				if !observer.sealed(s) {
+					t.Fatal("missing independent veto")
+				}
+				close(release)
+				if <-result == nil {
+					t.Fatal("writer reopened")
+				}
+				state(t, m, manual)
+				m.gate.release()
+				if _, e := m.enter(); e == nil || m.access("GET", target.SHA, "/", true, false) != 423 {
+					t.Fatal("veto bypassed")
+				}
+			case "strangerPID", "strangerTicks", "strangerBoot":
+				changed := false
+				m.fault = func(p string) error {
+					if p == "started" && !changed {
+						changed = true
+						switch mode {
+						case "strangerPID":
+							f.panel.PID++
+						case "strangerTicks":
+							f.panel.Ticks++
+						case "strangerBoot":
+							f.panel.Boot = "foreign"
+						}
+					}
+					return nil
+				}
+				m.execute(a)
+				final := state(t, m, manual)
+				if !changed || f.stops != 1 || f.panel == final.Started || !f.panel.valid() {
+					t.Fatal("stranger stopped or accepted")
+				}
+			case "restoreSwap", "restoreDamage":
+				f.mode = "version"
+				injected := false
+				m.fault = func(p string) error {
+					if name, ok := strings.CutPrefix(p, "restore-created:"); ok {
+						injected = true
+						if mode == "restoreSwap" {
+							if os.Rename(root+name, root+name+"-orig") != nil {
+								t.Fatal()
+							}
+							if _, e := v.create(name, data, 0555); e != nil {
+								t.Fatal(e)
+							}
+						} else {
+							if os.Chmod(root+name, 0600) != nil || os.WriteFile(root+name, []byte("corrupted"), 0600) != nil || os.Chmod(root+name, 0555) != nil {
+								t.Fatal()
+							}
+						}
+					}
+					return nil
+				}
+				m.execute(a)
+				state(t, m, manual)
+				b, id, e := v.read("panel", 0555)
+				if e != nil || !injected || id != s.Stage || !bytes.Equal(b, next) {
+					t.Fatal("target overwritten")
+				}
+				if _, b, e = m.boundBackup(s); e != nil || !bytes.Equal(b, data) {
+					t.Fatal("backup lost")
+				}
+			case "backupPair":
+				if m.execute(a) != nil {
+					t.Fatal("upgrade")
+				}
+				b := binding{"session", "rollback", s.Job, target.Version, randomID(), old.SHA}
+				back := request{b, m.gate.issue(b, f.now()), origin, true, target, proof{}, nil, f.panel, f.base}
+				for _, name := range []string{s.backup(), s.backup() + ".json"} {
+					if os.Rename(root+name, root+name+"-original") != nil {
+						t.Fatal()
+					}
+				}
+				other := append(bytes.Clone(data), 2)
+				s.Old = sign("0.4.1", other)
+				if e := m.backup(&s, other); e != nil {
+					t.Fatal(e)
+				}
+				if p, _, e := m.readBackup(s.Job); e != nil || p.Version != "0.4.1" {
+					t.Fatal("not a valid signed replacement")
+				}
+				if submit(m, back) != 400 || f.stops != 1 || f.p.SHA != target.SHA {
+					t.Fatal("substituted rollback")
+				}
+				state(t, m, complete)
 			}
 		})
 	}
