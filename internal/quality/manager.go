@@ -395,6 +395,7 @@ func (m *Manager) PublicPolicy() PublicPolicy {
 		ScheduleAnchorHHMM:     p.ScheduleAnchorHHMM,
 		Timezone:               p.Timezone,
 		EvidenceTier:           rawTier,
+		EvidenceGeneration:     p.EvidenceGeneration,
 		EvidenceTierConfirmed:  p.EvidenceTierConfirmed,
 		EvidenceCapabilityNote: note,
 		Warnings:               PolicyWarnings(p, time.Now()),

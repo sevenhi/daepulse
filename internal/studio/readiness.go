@@ -1,7 +1,6 @@
 package studio
 
 import (
-	"context"
 	"fmt"
 	"slices"
 	"strings"
@@ -217,12 +216,37 @@ func readinessProofMode(proof map[string]string) (mode string, insecure bool, co
 	return "unknown", false, count
 }
 
-// collectReadinessEvidence reads the current live config and subscription cache
-// without writes, network, probes or candidate rebuilds. It applies the same
+// readinessInputs retains the build inputs used for read-only verification.
+// The viewer applies the same
 // identity/binding, freshness, certificate-proof and active/candidate
 // membership rules as mappedScores/managedCandidate. Anything unverifiable
 // yields no candidates and is reported as no_data/unknown, never pass.
-func (s *Service) collectReadinessEvidence(pol quality.Policy, now time.Time, runs []quality.QualityRun, historyBinding string, unknownTier bool) readinessEvidence {
+type readinessInputs struct {
+	at       time.Time
+	live     string
+	source   subscriptions.Snapshot
+	members  []quality.LiveMemberInfo
+	known    bool
+	cert     trojanCertState
+	proofRun string
+}
+
+// Only the build path may populate this cache. Never call providers on viewer reads.
+func (s *Service) rememberReadiness(live string, groups map[string][]quality.LiveMemberInfo, cert trojanCertState, now time.Time) {
+	if s.subs == nil || s.quality == nil {
+		return
+	}
+	members, known := groups["ai_service"]
+	in := &readinessInputs{at: now, live: live, source: s.subs.CachedSnapshot(), members: slices.Clone(members), known: known, cert: cert}
+	if cert.SourceSnap.Generation == in.source.Generation {
+		in.proofRun = cert.ProofRun
+	}
+	s.mu.Lock()
+	s.readiness = in
+	s.mu.Unlock()
+}
+
+func (s *Service) collectReadinessEvidence(in *readinessInputs, scores map[string]quality.NodeScore, pol quality.Policy, now time.Time, runs []quality.QualityRun, historyBinding string, unknownTier bool) readinessEvidence {
 	ev := readinessEvidence{
 		mapped:     map[string]quality.NodeScore{},
 		candidates: map[string]quality.NodeScore{},
@@ -231,26 +255,17 @@ func (s *Service) collectReadinessEvidence(pol quality.Policy, now time.Time, ru
 		ev.candidateReason = "quality_unavailable"
 		return ev
 	}
-	s.mu.RLock()
-	dep := s.deployer
-	s.mu.RUnlock()
-	var live string
-	if dep != nil {
-		if text, _, err := dep.ReadLiveConfig(context.Background()); err == nil && strings.TrimSpace(text) != "" {
-			live = text
-			ev.liveOK = true
-		}
+	if in == nil || in.at.After(now) || now.Sub(in.at) > time.Minute {
+		ev.candidateReason = "identity_unverifiable"
+		return ev
 	}
-	var nodes []subscriptions.ParsedNode
-	if s.subs != nil {
-		if got, err := s.subs.CachedNodes(); err == nil {
-			nodes = got
-			ev.subsOK = true
-		}
+	live, nodes, certState := in.live, in.source.MergedNodes, in.cert
+	ev.liveOK, ev.subsOK = live != "", true
+	if len(runs) == 0 || runs[0].Status != "succeeded" || in.proofRun == "" || runs[0].ID != in.proofRun {
+		certState.ProofReady = false
+		certState.Proof = nil
 	}
-	var certState trojanCertState
-	if ev.liveOK && s.subs != nil {
-		certState = s.trojanCertState(live)
+	if ev.liveOK {
 		if certState.ProofReady {
 			mode, insecure, count := readinessProofMode(certState.Proof)
 			if count > 0 {
@@ -269,7 +284,7 @@ func (s *Service) collectReadinessEvidence(pol quality.Policy, now time.Time, ru
 		return ev
 	}
 	runOK := len(runs) > 0 && runs[0].Status == "succeeded" && strings.TrimSpace(runs[0].ID) != ""
-	mapped := mappedScoresWithRunCheck(s.quality.Store(), live, nodes, now, 24*time.Hour, true, runOK)
+	mapped := mapSnapshotScores(s.quality.Store(), live, nodes, now, 24*time.Hour, true, runOK, pol, runs, scores)
 	eligible := func(sc quality.NodeScore) bool {
 		if !sc.Alive || sc.Binding == "" || sc.HistoryBinding == "" || sc.HistoryBinding != historyBinding {
 			return false
@@ -305,27 +320,22 @@ func (s *Service) collectReadinessEvidence(pol quality.Policy, now time.Time, ru
 			ev.mapped[sc.Name] = sc
 		}
 	}
-	runtime := s.quality.LiveGroupMembers()
-	if _, known := runtime["ai_service"]; !known {
+	if !in.known {
 		ev.candidateReason = "runtime_membership_unavailable"
 		return ev
 	}
-	active := map[string]bool{}
-	if members, hasAI := runtime["ai_service"]; hasAI {
-		unresolved := false
-		for _, member := range members {
-			active[member.Name] = true
-			if _, ok := mappedByAlias[member.Name]; !ok && !slices.Contains(pol.PinnedAINodes, member.Name) {
-				unresolved = true
-			}
-		}
-		if unresolved {
+	active, exits := map[string]bool{}, map[string]bool{}
+	for _, member := range in.members {
+		active[member.Name] = true
+		if sc, ok := mappedByAlias[member.Name]; ok {
+			exits[sc.ExitHash] = true
+		} else if !slices.Contains(pol.PinnedAINodes, member.Name) {
 			ev.candidateReason = "runtime_member_unmapped"
 			return ev
 		}
 	}
 	for name, sc := range ev.mapped {
-		if active[name] {
+		if active[name] || exits[sc.ExitHash] || sc.ExitHash == "" || !sc.AIReady || sc.CountryCF == "" || sc.CountryCF != sc.CountryIPInfo || sc.ASN == "" || slices.Contains(pol.ExcludedAICountries, sc.CountryCF) || sc.GroupScores["ai_service"] <= 0 || (sc.Evidence["ai_service"].Ready && !sc.BusinessReady) {
 			continue
 		}
 		ev.candidates[name] = sc
@@ -338,18 +348,26 @@ func (s *Service) collectReadinessEvidence(pol quality.Policy, now time.Time, ru
 
 // AutoSafeReadiness computes the 8-item readiness checklist using only
 // authorized in-memory snapshots (state, quality policy/runs/scores, current
-// subscription cache and read-only live config). It performs no disk write,
+// subscription generation and cached build inputs). It performs no disk write,
 // outbound network call, probe, quality run trigger or candidate rebuild.
 func (s *Service) AutoSafeReadiness() AutoSafeReadiness {
-	now := s.autoCheckTime()
 	out := AutoSafeReadiness{
-		GeneratedAt:       now.Format(time.RFC3339),
+
 		ReadOnly:          true,
 		SummaryOnly:       true,
 		AuthorizesPublish: false,
 		Notice:            readinessNotice,
 		StatusCounts:      map[string]int{},
 	}
+	s.mu.RLock()
+	in := s.readiness
+	hasReport := s.last != nil
+	var reportCertMode, generated string
+	if hasReport {
+		reportCertMode = safeReadinessCertMode(s.last.CertMode)
+		generated = s.last.GeneratedAt
+	}
+	s.mu.RUnlock()
 	st, _ := s.state.Snapshot()
 	out.AutoPaused = st.AutoPaused
 	out.AutoPauseReason = safeReadinessPauseReason(st.AutoPauseReason)
@@ -364,10 +382,8 @@ func (s *Service) AutoSafeReadiness() AutoSafeReadiness {
 	var historyBinding string
 	qualityAvailable := false
 	if s.quality != nil && s.quality.Store() != nil {
-		pol, runs, _ = s.quality.Store().PolicyRuns()
+		pol, runs, scoresMap, historyBinding = s.quality.Store().EvidenceSnapshot()
 		decision = evaluateAutoPublishPolicy(pol)
-		scoresMap = s.quality.Store().ScoresMap()
-		historyBinding = s.quality.Store().HistoryBinding()
 		qualityAvailable = true
 	} else {
 		decision = autoPublishPolicyDecision{
@@ -376,20 +392,6 @@ func (s *Service) AutoSafeReadiness() AutoSafeReadiness {
 			CapabilityNote: "质量评测模块不可用",
 		}
 	}
-	var hasReport bool
-	var reportCertMode string
-	var reportExpired bool
-	s.mu.RLock()
-	if s.last != nil {
-		hasReport = true
-		reportCertMode = safeReadinessCertMode(s.last.CertMode)
-		at, err := time.Parse(time.RFC3339, strings.TrimSpace(s.last.GeneratedAt))
-		if err != nil || at.After(now) || now.Sub(at) > time.Minute {
-			reportExpired = true
-		}
-	}
-	s.mu.RUnlock()
-
 	out.PublishMode = safeReadinessPublishMode(pol.PublishMode)
 	out.ScheduleMode = safeReadinessScheduleMode(pol.ScheduleMode)
 	out.EvidenceTier = safeReadinessResolvedTier(decision)
@@ -400,12 +402,19 @@ func (s *Service) AutoSafeReadiness() AutoSafeReadiness {
 
 	subTotal, subEnabled, subNodes := 0, 0, 0
 	if s.subs != nil {
-		sum := s.subs.Summary()
+		sum, generation := s.subs.SummaryWithGeneration()
+		if in != nil && in.source.Generation != generation {
+			in = nil
+		}
 		subTotal = sum.TotalSources
 		subEnabled = sum.EnabledSources
 		subNodes = sum.TotalNodes
 	}
 
+	now := s.autoCheckTime()
+	out.GeneratedAt = now.Format(time.RFC3339)
+	at, err := time.Parse(time.RFC3339, strings.TrimSpace(generated))
+	reportExpired := hasReport && (err != nil || at.After(now) || now.Sub(at) > time.Minute)
 	unknownTier := qualityAvailable && decision.TierReason == "evidence_tier_unknown"
 	prepared := quality.PrepareEvidencePolicy(pol)
 	runSucceeded := false
@@ -416,7 +425,7 @@ func (s *Service) AutoSafeReadiness() AutoSafeReadiness {
 	}
 	ev := readinessEvidence{mapped: map[string]quality.NodeScore{}, candidates: map[string]quality.NodeScore{}}
 	if qualityAvailable {
-		ev = s.collectReadinessEvidence(pol, now, runs, historyBinding, unknownTier)
+		ev = s.collectReadinessEvidence(in, scoresMap, pol, now, runs, historyBinding, unknownTier)
 	}
 	_, _, bestAssessment, hasBest := selectReadinessCandidate(ev.candidates, now)
 

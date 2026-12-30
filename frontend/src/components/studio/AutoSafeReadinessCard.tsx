@@ -38,6 +38,8 @@ export function buildAutoSafePolicyPayload(args: {
   confirmBuiltin: boolean;
   includeEvidenceTier?: boolean;
   includeConfirmation?: boolean;
+  baseline?: QualityPolicy | null;
+  edited?: Set<string>;
   scheduleMode: 'manual' | 'interval' | 'weekly';
   intervalH: number;
   anchorHHMM: string;
@@ -53,16 +55,12 @@ export function buildAutoSafePolicyPayload(args: {
     schedule_weekdays: args.weekdays,
     schedule_time_hhmm: args.timeHHMM,
   };
-  // Only send evidence_tier when the administrator explicitly changed the tier,
-  // or when they explicitly confirmed an already-stored builtin_reachability
-  // policy and we re-state that tier alongside the confirmation. Schedule-only
-  // saves must preserve whatever raw tier is stored, including unknown tiers
-  // that remain fail-closed server-side.
-  const confirmationOnly =
-    Boolean(args.includeConfirmation) &&
-    args.selectedTier === 'builtin_reachability' &&
-    args.confirmBuiltin;
-  if (args.includeEvidenceTier || confirmationOnly) {
+  for (const field of Object.keys(body)) {
+    if (!args.edited?.has(field) || body[field] === args.baseline?.[field as keyof QualityPolicy]) {
+      delete body[field];
+    }
+  }
+  if (args.includeEvidenceTier && args.selectedTier !== args.baseline?.evidence_tier) {
     body.evidence_tier = args.selectedTier;
   }
   if (
@@ -71,6 +69,8 @@ export function buildAutoSafePolicyPayload(args: {
     (args.includeEvidenceTier || args.includeConfirmation)
   ) {
     body.confirm_builtin_reachability = true;
+    body.expected_evidence_tier = args.baseline?.evidence_tier ?? '';
+    body.expected_evidence_generation = args.baseline?.evidence_generation ?? 0;
   }
   return body;
 }
@@ -142,15 +142,15 @@ export function AutoSafeReadinessCard({
   // the saved server state immediately, even before the parent's refresh
   // finishes (or if that refresh fails), instead of showing stale readiness data.
   const [responsePolicy, setResponsePolicy] = useState<QualityPolicy | null>(null);
+  const edited = useRef(new Set<string>());
   const formVersionRef = useRef(0);
 
   const applyPolicyToForm = (src: Partial<QualityPolicy>) => {
-    if (typeof src.evidence_tier === 'string') {
-      setSelectedTier(src.evidence_tier);
-    }
+    setSelectedTier(src.evidence_tier ?? 'monitor_streaming');
     if (typeof src.evidence_tier_confirmed === 'boolean') {
       setConfirmBuiltin(src.evidence_tier_confirmed);
     }
+    edited.current.clear();
     setTierTouched(false);
     setConfirmTouched(false);
     if (src.schedule_mode === 'manual' || src.schedule_mode === 'interval' || src.schedule_mode === 'weekly') {
@@ -162,9 +162,7 @@ export function AutoSafeReadinessCard({
     if (typeof src.schedule_anchor_hhmm === 'string' && src.schedule_anchor_hhmm) {
       setAnchorHHMM(src.schedule_anchor_hhmm);
     }
-    if (typeof src.timezone === 'string' && src.timezone) {
-      setTimezone(src.timezone);
-    }
+    setTimezone(src.timezone ?? '');
     if (Array.isArray(src.schedule_weekdays) && src.schedule_weekdays.length) {
       setWeekdays(src.schedule_weekdays);
     }
@@ -174,8 +172,10 @@ export function AutoSafeReadinessCard({
   };
 
   useEffect(() => {
-    if (!policy) return;
+    formVersionRef.current += 1;
+    setFormNotice('');
     setResponsePolicy(null);
+    if (!policy) return;
     applyPolicyToForm(policy);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [policy]);
@@ -216,6 +216,7 @@ export function AutoSafeReadinessCard({
       return;
     }
     const payload = buildAutoSafePolicyPayload({
+      baseline: displayPolicy, edited: edited.current,
       selectedTier,
       confirmBuiltin,
       includeEvidenceTier: tierTouched,
@@ -231,15 +232,14 @@ export function AutoSafeReadinessCard({
     setFormNotice('正在保存策略…');
     void Promise.resolve(onSave(payload))
       .then((saved) => {
+        if (submittedVersion !== formVersionRef.current) return;
         const savedPolicy =
           saved && typeof saved === 'object' && ('evidence_tier' in saved || 'schedule_mode' in saved)
             ? (saved as QualityPolicy)
             : null;
         if (savedPolicy) {
           setResponsePolicy(savedPolicy);
-          if (formVersionRef.current === submittedVersion) {
-            applyPolicyToForm(savedPolicy);
-          }
+          applyPolicyToForm(savedPolicy);
         }
         setFormNotice(
           savedPolicy
@@ -250,6 +250,7 @@ export function AutoSafeReadinessCard({
         );
       })
       .catch((err) => {
+        if (submittedVersion !== formVersionRef.current) return;
         const detail = err instanceof Error && err.message ? `（${err.message}）` : '';
         setFormNotice(`保存失败${detail}，请查看页面提示后重试；未静默变更证据等级或发布模式。`);
       });
@@ -397,6 +398,7 @@ export function AutoSafeReadinessCard({
               value={timezone}
               onChange={(e) => {
                 formVersionRef.current += 1;
+                edited.current.add('timezone');
                 setTimezone(e.target.value);
               }}
               placeholder="Asia/Shanghai"
@@ -448,6 +450,7 @@ export function AutoSafeReadinessCard({
             onChange={(e) => {
               const v = e.target.value;
               formVersionRef.current += 1;
+              edited.current.add('schedule_mode');
               setScheduleMode(v === 'manual' || v === 'weekly' ? v : 'interval');
               setFormNotice('已修改表单；点击保存后才会写入策略。');
             }}
@@ -465,6 +468,7 @@ export function AutoSafeReadinessCard({
             value={intervalH}
             onChange={(e) => {
               formVersionRef.current += 1;
+              edited.current.add('schedule_interval_h');
               setIntervalH(Number(e.target.value) || 1);
               setFormNotice('已修改表单；点击保存后才会写入策略。');
             }}
@@ -477,6 +481,7 @@ export function AutoSafeReadinessCard({
             value={anchorHHMM || '02:30'}
             onChange={(e) => {
               formVersionRef.current += 1;
+              edited.current.add('schedule_anchor_hhmm');
               setAnchorHHMM(e.target.value);
               setFormNotice('已修改表单；点击保存后才会写入策略。');
             }}
@@ -488,6 +493,7 @@ export function AutoSafeReadinessCard({
             onClick={() => {
               const patch = recommendedSchedulePatch();
               formVersionRef.current += 1;
+              for (const field of Object.keys(patch)) edited.current.add(field);
               setScheduleMode(patch.schedule_mode);
               setIntervalH(patch.schedule_interval_h);
               setAnchorHHMM(patch.schedule_anchor_hhmm);

@@ -171,7 +171,7 @@ var builtinChallengeMarkers = []string{
 }
 
 var builtinUnavailableMarkers = []string{
-	"service unavailable",
+	"internal server error", "server_error", "service unavailable",
 	"service_unavailable",
 	"service is unavailable",
 	"temporarily unavailable",
@@ -397,14 +397,14 @@ func builtinHTMLTitle(lower string) string {
 	return strings.TrimSpace(lower[start : start+end])
 }
 
-func builtinHTMLBodyHasText(lower string) bool {
+func builtinHTMLBodyText(lower string) string {
 	start := strings.Index(lower, "<body")
 	if start < 0 {
-		return false
+		return ""
 	}
 	gt := strings.IndexByte(lower[start:], '>')
 	if gt < 0 {
-		return false
+		return ""
 	}
 	body := lower[start+gt+1:]
 	if end := strings.Index(body, "</body>"); end >= 0 {
@@ -424,7 +424,7 @@ func builtinHTMLBodyHasText(lower string) bool {
 			}
 		}
 	}
-	return text.Len() > 0
+	return text.String()
 }
 
 func validateBuiltinHTML(markers []string) func(code int, header http.Header, body []byte, mediaType string) (bool, string) {
@@ -455,11 +455,12 @@ func validateBuiltinHTML(markers []string) func(code int, header http.Header, bo
 		if title == "" {
 			return false, "unexpected_response"
 		}
-		if !builtinHTMLBodyHasText(trimmed) {
+		bodyText := builtinHTMLBodyText(trimmed)
+		if bodyText == "" {
 			return false, "empty_response"
 		}
 		for _, marker := range markers {
-			if strings.Contains(title, strings.ToLower(marker)) {
+			if strings.Contains(title, strings.ToLower(marker)) && strings.Contains(bodyText, strings.ToLower(marker)) {
 				return true, ""
 			}
 		}
@@ -510,26 +511,17 @@ func validateBuiltinOpenAI(code int, header http.Header, body []byte, mediaType 
 		if typ != "invalid_request_error" && typ != "authentication_error" {
 			return false, "unexpected_response"
 		}
-		// A pure authentication rejection must not additionally carry quota,
-		// billing or capacity failure indicators; mixed bodies are ambiguous or
-		// contradictory and fail closed.
-		authLower := msgLower + " " + codeLower
-		if strings.Contains(authLower, "insufficient_quota") ||
-			strings.Contains(authLower, "insufficient quota") ||
-			strings.Contains(authLower, "quota") ||
-			strings.Contains(authLower, "billing") ||
-			strings.Contains(authLower, "exceeded") ||
-			strings.Contains(authLower, "rate limit") {
+		if errObj["param"] != nil || (errObj["code"] != nil && codeVal == "") {
 			return false, "unexpected_response"
 		}
-		authSpecific := strings.Contains(codeLower, "api_key") ||
-			strings.Contains(codeLower, "authentication") ||
-			strings.Contains(codeLower, "unauthorized") ||
-			strings.Contains(msgLower, "api key") ||
-			strings.Contains(msgLower, "authentication") ||
-			strings.Contains(msgLower, "authorization") ||
-			strings.Contains(msgLower, "unauthorized")
-		if !authSpecific {
+		switch codeLower {
+		case "", "invalid_api_key", "missing_api_key", "unauthorized", "authentication_error":
+		default:
+			return false, "unexpected_response"
+		}
+		switch strings.TrimSpace(strings.TrimRight(msgLower, ".")) {
+		case "missing api key", "incorrect api key provided", "invalid api key", "you didn't provide an api key", "you didn't provide an api key. you need to provide your api key in an authorization header using bearer auth":
+		default:
 			return false, "unexpected_response"
 		}
 		return true, ""
@@ -547,7 +539,7 @@ func validateBuiltinOpenAI(code int, header http.Header, body []byte, mediaType 
 			}
 			for _, rawItem := range data {
 				item, ok := rawItem.(map[string]any)
-				if !ok || item == nil {
+				if !ok || item == nil || !builtinOnlyKeys(item, "id", "object", "owned_by", "created") {
 					return false, "unexpected_response"
 				}
 				if _, hasErr := item["error"]; hasErr {
@@ -619,10 +611,8 @@ func validateBuiltinCloudCode(code int, header http.Header, body []byte, mediaTy
 		}
 		return true, ""
 	case http.StatusOK:
-		if len(obj) == 0 {
-			return false, "unexpected_response"
-		}
-		if errVal, hasErr := obj["error"]; hasErr && builtinNonEmptyJSONValue(errVal) {
+		_, hasCode := obj["code"]
+		if !builtinOnlyKeys(obj, "ok", "ready", "healthy", "available", "status", "success", "code") || (hasCode && builtinJSONCode(obj) != 200) {
 			return false, "unexpected_response"
 		}
 		// Every present health indicator must agree positive. Any negative,
@@ -649,7 +639,7 @@ func validateBuiltinCloudCode(code int, header http.Header, body []byte, mediaTy
 			}
 			positive = true
 		}
-		for _, key := range []string{"healthy", "available"} {
+		for _, key := range []string{"healthy", "available", "success"} {
 			if val, has := obj[key]; has {
 				b, ok := val.(bool)
 				if !ok || !b {
@@ -670,6 +660,9 @@ func validateBuiltinCloudCode(code int, header http.Header, body []byte, mediaTy
 func builtinJSONCode(errObj map[string]any) int {
 	switch v := errObj["code"].(type) {
 	case float64:
+		if v != float64(int(v)) {
+			return 0
+		}
 		return int(v)
 	case int:
 		return v

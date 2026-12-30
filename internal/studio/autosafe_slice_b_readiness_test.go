@@ -4,7 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/sevenhi/daepulse/internal/dae"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -159,6 +163,7 @@ func (fx *sliceBReadinessFixture) service(t *testing.T, qm *quality.Manager, dir
 	svc.SetDeployer(fx.dep)
 	svc.now = func() time.Time { return now }
 	svc.autoNow = func() time.Time { return now }
+	svc.rememberReadiness(fx.dep.live, qm.LiveGroupMembers(), svc.trojanCertState(fx.dep.live), now)
 	return svc
 }
 
@@ -791,6 +796,7 @@ func TestSliceBReadinessActiveMembersAreNotCandidatesAndPeakBelongsToCandidate(t
 	qm.SetLiveGroupProvider(func() map[string][]quality.LiveMemberInfo {
 		return map[string][]quality.LiveMemberInfo{"proxy": {}}
 	})
+	svc.rememberReadiness(fx.dep.live, qm.LiveGroupMembers(), svc.trojanCertState(fx.dep.live), now)
 	if it := sliceBReadinessItem(t, svc.AutoSafeReadiness(), "best_candidate_windows"); it.Status != readinessNoData || it.CurrentWindows != 0 {
 		t.Fatalf("missing AI membership must not admit candidates: %+v", it)
 	}
@@ -965,5 +971,94 @@ func TestSliceBReadinessBlackoutAndLegacyTimezoneHonesty(t *testing.T) {
 	}
 	if reason := svc.autoPublishGate(legacy); reason != "timezone_unset_legacy" {
 		t.Fatalf("legacy gate reason=%q", reason)
+	}
+}
+
+func TestReadinessViewerSnapshotIsolationAndEligibility(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		fmt.Fprint(w, `[{"id":"guard","name":"changed"}]`)
+	}))
+	defer server.Close()
+	client := dae.NewClient(server.URL, "", "", 1, 60)
+	before := client.ResolveMemberName("guard")
+	dir := t.TempDir()
+	qm, err := quality.NewManager(dir, config.QualityConfig{Enabled: true}, client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 26, 15, 35, 0, 0, time.UTC)
+	fx := newSliceBReadinessFixture(t, dir, qm, []string{"active", "bad", "good"}, []string{"active"}, func(p *quality.Policy) { sliceBReadinessMonitorPolicy(p); p.ExcludedAICountries = []string{"ZZ"} })
+	svc := fx.service(t, qm, dir, now)
+	qm.SetLiveGroupProvider(nil)
+	run := quality.QualityRun{ID: "viewer", Status: "succeeded"}
+	if err := qm.Store().SaveRun(run, 5); err != nil {
+		t.Fatal(err)
+	}
+	token := qm.Store().HistoryBinding()
+	score := func(name string, times ...time.Time) quality.NodeScore {
+		sc := sliceBReadinessScore(fx.pol, name, fx.bindings[name], token, now, times)
+		sc.RunID = run.ID
+		return sc
+	}
+	active := score("active", now.Add(-2*time.Hour), now.Add(-time.Hour), now)
+	good := score("good", now)
+	for _, reason := range []string{"exit", "country", "score", "repeat"} {
+		t.Run(reason, func(t *testing.T) {
+			bad := score("bad", now.Add(-2*time.Hour), now.Add(-time.Hour), now)
+			switch reason {
+			case "exit":
+				bad.ExitHash = active.ExitHash
+			case "country":
+				bad.CountryCF = "ZZ"
+				bad.CountryIPInfo = "ZZ"
+			case "score":
+				bad.GroupScores["ai_service"] = 0
+			case "repeat":
+				bad.AIRepeat = "failed"
+			}
+			if !bad.Evidence["ai_service"].Ready {
+				t.Fatal("fixture must be ready")
+			}
+			if err := qm.Store().SaveScores(map[string]quality.NodeScore{"active": active, "bad": bad, "good": good}); err != nil {
+				t.Fatal(err)
+			}
+			r := svc.AutoSafeReadiness()
+			if it := sliceBReadinessItem(t, r, "best_candidate_windows"); it.CurrentWindows != 1 || it.RequiredWindows != 3 {
+				t.Fatal(it)
+			}
+			if it := sliceBReadinessItem(t, r, "evening_peak"); it.Status != readinessPending || !strings.Contains(it.Detail, "尚未包含") {
+				t.Fatal(it)
+			}
+		})
+	}
+	if calls.Load() != 0 || client.ResolveMemberName("guard") != before || fx.dep.reads != 0 || qm.Store().HistoryBinding() != token || qm.Store().ScoresMap()["good"].Binding != good.Binding {
+		t.Fatal("viewer refreshed or mutated evidence")
+	}
+	captured, resume := make(chan struct{}), make(chan struct{})
+	svc.autoNow = func() time.Time { close(captured); <-resume; return now }
+	done := make(chan AutoSafeReadiness, 1)
+	go func() { done <- svc.AutoSafeReadiness() }()
+	<-captured
+	defer func() {
+		select {
+		case <-resume:
+		default:
+			close(resume)
+		}
+	}()
+	if _, err := qm.Store().UpdatePolicy(func(p *quality.Policy) error { p.EvidenceTier = quality.EvidenceTierBuiltinReachability; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	fx.replaceNodeURI(t, "good", "anytls://changed@192.0.2.9:443#good")
+	close(resume)
+	old := <-done
+	if old.EvidenceTier != quality.EvidenceTierMonitorStreaming || sliceBReadinessItem(t, old, "best_candidate_windows").CurrentWindows != 1 {
+		t.Fatal("mixed snapshots")
+	}
+	svc.autoNow = func() time.Time { return now }
+	if it := sliceBReadinessItem(t, svc.AutoSafeReadiness(), "best_candidate_windows"); it.Status != readinessNoData {
+		t.Fatal(it)
 	}
 }

@@ -375,6 +375,7 @@ export interface QualityPolicy {
   schedule_interval_h: number;
   schedule_anchor_hhmm?: string;
   timezone?: string;
+  evidence_generation?: number;
   evidence_tier?: string;
   evidence_tier_confirmed?: boolean;
   evidence_capability_note?: string;

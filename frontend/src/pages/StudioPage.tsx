@@ -24,7 +24,7 @@ import { StatusBadge } from '../components/StatusBadge';
 
 import { NodeScoresTab } from '../components/studio/NodeScoresTab';
 import { AutoSafeReadinessCard } from '../components/studio/AutoSafeReadinessCard';
-import { loadAutoSafeData } from '../components/studio/autosafeData';
+import { loadAutoSafeData, policyRequestSequence } from '../components/studio/autosafeData';
 
 import type {
   AutoSafeReadiness,
@@ -147,11 +147,14 @@ export function StudioPage({
     }
   }, [groupTab, query, aliveOnly, liveOnly]);
 
+  const beginPolicyRequest = useRef(policyRequestSequence());
   const loadAutoSafe = useCallback(async (keepPolicyOnError = false) => {
+    const current = beginPolicyRequest.current();
     const result = await loadAutoSafeData(
       () => apiFetch<QualityPolicy>('/api/quality/policy'),
       () => apiFetch<AutoSafeReadiness>('/api/studio/auto-safe/readiness'),
     );
+    if (!current()) return;
     if (result.readinessOk && result.readiness) {
       setReadiness(result.readiness);
       setReadinessStale(false);
@@ -222,6 +225,7 @@ export function StudioPage({
       return;
     }
     setSwitchingMode(true);
+    const current = beginPolicyRequest.current();
     try {
       const body: Record<string, unknown> = { publish_mode: mode };
       const storedTier = policy?.evidence_tier || qStatus?.evidence_tier || '';
@@ -235,11 +239,14 @@ export function StudioPage({
           return;
         }
         body.confirm_builtin_reachability = true;
+        body.expected_evidence_tier = storedTier;
+        body.expected_evidence_generation = policy?.evidence_generation ?? 0;
       }
       const saved = await apiFetch<QualityPolicy>('/api/quality/policy', {
         method: 'PUT',
         body: JSON.stringify(body),
       });
+      if (!current()) return;
       if (saved && typeof saved === 'object' && ('evidence_tier' in saved || 'publish_mode' in saved)) {
         setPolicy(saved);
         setPolicyLoaded(true);
@@ -248,6 +255,7 @@ export function StudioPage({
       notify('good', mode === 'auto_safe' ? '已切换为「自动托管」模式' : '已切换为「手动管理」模式');
       await Promise.all([loadCandidate(), loadQualityAndScores(), loadAutoSafe(true)]);
     } catch (err) {
+      if (current() && (err as { status?: number })?.status === 409) await loadAutoSafe();
       notify('bad', err instanceof Error ? err.message : '切换模式失败');
     } finally {
       setSwitchingMode(false);
@@ -264,11 +272,13 @@ export function StudioPage({
       throw new Error('policy not loaded');
     }
     setSavingPolicy(true);
+    const current = beginPolicyRequest.current();
     try {
       const saved = await apiFetch<QualityPolicy>('/api/quality/policy', {
         method: 'PUT',
         body: JSON.stringify(payload),
       });
+      if (!current()) return;
       const savedPolicy =
         saved && typeof saved === 'object' && ('evidence_tier' in saved || 'schedule_mode' in saved)
           ? saved
@@ -281,9 +291,11 @@ export function StudioPage({
         setPolicyError(null);
       }
       notify('good', '证据等级与调度策略已保存');
-      await Promise.all([loadCandidate(), loadQualityAndScores(), loadAutoSafe(true)]);
+      void Promise.all([loadCandidate(), loadQualityAndScores(), loadAutoSafe(true)])
+        .catch(() => notify('bad', '策略已保存，刷新失败'));
       return savedPolicy ?? undefined;
     } catch (err) {
+      if (current() && (err as { status?: number })?.status === 409) await loadAutoSafe();
       notify('bad', err instanceof Error ? err.message : '保存失败');
       throw err;
     } finally {

@@ -493,3 +493,66 @@ func TestSliceBScheduleOnlyPutPreservesUnknownTierAndStaysBlocked(t *testing.T) 
 		t.Fatalf("unknown tier must keep auto-publish blocked and monitor unknown: %+v", got.Items)
 	}
 }
+
+func TestStandaloneConfirmationPreconditions(t *testing.T) {
+	srv, cfg := newSliceBServer(t)
+	store := srv.quality.Store()
+	h := srv.Handler()
+	for _, mode := range []string{"manual", "auto_safe"} {
+		t.Run(mode, func(t *testing.T) {
+			seed := sliceBBuiltinPolicySeed()
+			seed.Timezone = ""
+			seed.PublishMode = mode
+			seed.EvidenceTierConfirmed = false
+			if err := store.SavePolicy(seed); err != nil {
+				t.Fatal(err)
+			}
+			patch, err := json.Marshal(map[string]any{"expected_evidence_tier": seed.EvidenceTier, "expected_evidence_generation": srv.quality.PublicPolicy().EvidenceGeneration, "confirm_builtin_reachability": true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			confirm := func() int {
+				code, _ := sliceBHTTP(t, h, http.MethodPut, "/api/quality/policy", cfg.Auth.AdminToken, string(patch))
+				return code
+			}
+			if code := confirm(); code != 200 {
+				t.Fatal(code)
+			}
+			if p := store.Policy(); !p.EvidenceTierConfirmed || p.Timezone != "" || p.PublishMode != mode {
+				t.Fatal("confirmation changed unrelated fields")
+			}
+			locked, release := make(chan struct{}), make(chan struct{})
+			revoked := make(chan error, 1)
+			go func() {
+				_, err := store.UpdatePolicy(func(p *quality.Policy) error {
+					close(locked)
+					<-release
+					p.EvidenceTier = quality.EvidenceTierMonitorStreaming
+					p.EvidenceTierConfirmed = false
+					p.PublishMode = "manual"
+					return nil
+				})
+				revoked <- err
+			}()
+			<-locked
+			result := make(chan int, 1)
+			go func() { result <- confirm() }()
+			close(release)
+			if err := <-revoked; err != nil {
+				t.Fatal(err)
+			}
+			if code := <-result; code != 409 {
+				t.Fatal(code)
+			}
+			if p := store.Policy(); p.EvidenceTier != quality.EvidenceTierMonitorStreaming || p.EvidenceTierConfirmed || p.PublishMode != "manual" {
+				t.Fatal("revocation overwritten")
+			}
+			if err := store.SavePolicy(seed); err != nil {
+				t.Fatal(err)
+			}
+			if code := confirm(); code != 409 || store.Policy().EvidenceTierConfirmed {
+				t.Fatal("stale generation accepted", code)
+			}
+		})
+	}
+}

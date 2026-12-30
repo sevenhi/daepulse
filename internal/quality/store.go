@@ -361,6 +361,18 @@ func (s *Store) Scores() []NodeScore {
 	return out
 }
 
+// EvidenceSnapshot reads all scoring inputs under one lock. Scores are replaced
+// on update. Callers refresh assessment fields only on their private copies.
+func (s *Store) EvidenceSnapshot() (Policy, []QualityRun, map[string]NodeScore, string) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	scores := make(map[string]NodeScore, len(s.scores))
+	for k, v := range s.scores {
+		scores[k] = v
+	}
+	return clonePolicy(s.policy), append([]QualityRun(nil), s.runIndex...), scores, s.historyToken
+}
+
 func (s *Store) ScoresMap() map[string]NodeScore {
 	s.mu.RLock()
 	defer s.mu.RUnlock()

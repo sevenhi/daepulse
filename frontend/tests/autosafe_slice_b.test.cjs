@@ -146,7 +146,7 @@ test('policy payload only sends explicit builtin confirmation and never switches
   assert.equal(unconfirmed.evidence_tier, 'builtin_reachability');
   assert.equal('confirm_builtin_reachability' in unconfirmed, false);
   assert.equal('publish_mode' in unconfirmed, false);
-  assert.equal(unconfirmed.timezone, 'Asia/Shanghai');
+  assert.ok(!('timezone' in unconfirmed));
   const confirmed = buildAutoSafePolicyPayload({ ...base, confirmBuiltin: true });
   assert.equal(confirmed.confirm_builtin_reachability, true);
   const monitor = buildAutoSafePolicyPayload({ ...base, selectedTier: 'monitor_streaming', confirmBuiltin: true });
@@ -170,8 +170,7 @@ test('schedule-only save omits evidence_tier by default, including unknown raw t
   assert.equal('evidence_tier' in untouched, false);
   assert.equal('confirm_builtin_reachability' in untouched, false);
   assert.equal('publish_mode' in untouched, false);
-  assert.equal(untouched.schedule_mode, 'interval');
-  assert.equal(untouched.schedule_interval_h, 6);
+  assert.deepEqual(untouched, {});
   const explicit = buildAutoSafePolicyPayload({ ...base, includeEvidenceTier: true });
   assert.equal(explicit.evidence_tier, 'future_unknown_tier');
   assert.equal('confirm_builtin_reachability' in explicit, false);
@@ -281,7 +280,9 @@ for (const publish_mode of ['manual', 'auto_safe']) {
         nodeType: 1, tagName: 'DIV', addEventListener() {},
         ownerDocument: { addEventListener() {} },
       });
-      const initial = { ...policy, publish_mode, evidence_tier_confirmed: false };
+      const initial = { ...policy, timezone: undefined, evidence_generation: 7, publish_mode, evidence_tier_confirmed: false };
+      let latest = initial;
+      let resolvePut;
       const saves = [];
       let elements;
       function Capture() {
@@ -292,10 +293,11 @@ for (const publish_mode of ['manual', 'auto_safe']) {
           Children.forEach(child.props.children, visit);
         }
         visit(AutoSafeReadinessCard({
-          policy: initial, readiness: { ...readiness, publish_mode, evidence_tier_confirmed: false },
+          policy: latest, readiness: { ...readiness, publish_mode, evidence_tier_confirmed: false },
           adminUnlocked: true,
           onSave: async body => {
             saves.push(body);
+            if (saves.length === 2) return new Promise(resolve => { resolvePut = resolve; });
             return { ...initial, evidence_tier: 'monitor_streaming' };
           },
         }));
@@ -316,14 +318,36 @@ for (const publish_mode of ['manual', 'auto_safe']) {
       assert.equal(saves.length, 1);
       if (checked) {
         assert.equal(saves[0].confirm_builtin_reachability, true);
-        assert.equal(saves[0].evidence_tier, 'builtin_reachability');
+        assert.deepEqual(saves[0], { confirm_builtin_reachability: true, expected_evidence_tier: 'builtin_reachability', expected_evidence_generation: 7 });
       } else {
-        assert.equal(saves[0].schedule_interval_h, 8);
+        assert.deepEqual(saves[0], { schedule_interval_h: 8 });
         assert.ok(!('confirm_builtin_reachability' in saves[0]));
         assert.ok(!('evidence_tier' in saves[0]));
       }
       assert.ok(elements.some(e => typeof e.props.children === 'string' &&
         e.props.children.includes('服务端当前证据等级为 monitor_streaming，确认状态：未确认')));
+      // A newer GET must supersede a delayed PUT even inside the mounted card.
+      await act(async () => elements.find(e => e.type === 'button' && e.props.children === '保存证据等级与调度策略').props.onClick());
+      latest = { ...initial, evidence_tier: 'monitor_streaming', evidence_generation: 9 };
+      await act(async () => root.render(createElement(Capture)));
+      await act(async () => resolvePut({ ...initial, evidence_tier_confirmed: true }));
+      assert.equal(elements.find(e => e.type === 'select').props.value, 'monitor_streaming');
+      assert.ok(!elements.some(e => e.type === 'input' && e.props.type === 'checkbox'));
     });
   }
 }
+
+test('newer policy GET supersedes an outstanding PUT', async () => {
+  const begin = dataModule.policyRequestSequence();
+  const putCurrent = begin();
+  let finish;
+  let displayed;
+  const delayed = new Promise(resolve => { finish = resolve; }).then(value => {
+    if (putCurrent()) displayed = value;
+  });
+  const getCurrent = begin();
+  if (getCurrent()) displayed = 'monitor_streaming';
+  finish('builtin_reachability');
+  await delayed;
+  assert.equal(displayed, 'monitor_streaming');
+});

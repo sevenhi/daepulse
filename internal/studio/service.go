@@ -20,6 +20,7 @@ import (
 const defaultCooldownHours = 6
 
 type Service struct {
+	readiness  *readinessInputs
 	household  Household
 	autoMu     sync.Mutex
 	commitMu   sync.Mutex
@@ -173,6 +174,7 @@ func (s *Service) AvailableLiveNodes(ctx context.Context) []string {
 func (s *Service) InvalidateCache() {
 	s.mu.Lock()
 	s.last = nil
+	s.readiness = nil
 	s.mu.Unlock()
 }
 
@@ -607,6 +609,7 @@ func (s *Service) trojanCertState(live string) trojanCertState {
 	st.Proof = proof
 	st.Bindings = ts.Pairs
 	st.SourceSnap = side.Snapshot
+	st.ProofRun = side.RunID
 	st.ProofReady = true
 	s.quality.SetTrojanSidecarPayload(side.RunID, &trojanSidecarPayload{
 		Bindings:   ts.Pairs,

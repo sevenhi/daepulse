@@ -141,6 +141,7 @@ type PublicPolicy struct {
 	ScheduleAnchorHHMM     string   `json:"schedule_anchor_hhmm,omitempty"`
 	Timezone               string   `json:"timezone,omitempty"`
 	EvidenceTier           string   `json:"evidence_tier,omitempty"`
+	EvidenceGeneration     uint64   `json:"evidence_generation"`
 	EvidenceTierConfirmed  bool     `json:"evidence_tier_confirmed"`
 	EvidenceCapabilityNote string   `json:"evidence_capability_note,omitempty"`
 	BlackoutWindows        []string `json:"blackout_windows"`

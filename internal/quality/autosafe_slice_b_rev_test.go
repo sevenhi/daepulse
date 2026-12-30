@@ -198,6 +198,9 @@ func TestSliceBFormalBuiltinSamplingAndRecheckRejectStructuredContradictions(t *
 		body       string
 	}
 	cases := []formalCase{
+		{"brand_internal_server_error", "gemini.google.com", "Gemini", 200, "text/html", `<html><head><title>Gemini</title></head><body>Internal Server Error</body></html>`},
+		{"auth_server_error", "api.openai.com", "OpenAI", 401, "application/json", `{"error":{"message":"Missing API key","type":"invalid_request_error","code":"server_error"}}`},
+		{"cloud_negative_success", "daily-cloudcode-pa.googleapis.com", "Cloud Code", 200, "application/json", `{"ok":true,"success":false,"code":503}`},
 		{
 			name: "brand_title_service_unavailable", host: "gemini.google.com", service: "Gemini",
 			statusCode: http.StatusOK, contentTyp: "text/html; charset=utf-8",

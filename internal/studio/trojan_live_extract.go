@@ -484,6 +484,7 @@ func buildTrojanProofFromSnapshot(live string, snap subscriptions.Snapshot) (map
 // trojanCertState is the in-process proof state used by preview DTOs and the
 // auto_safe downgrade guard.
 type trojanCertState struct {
+	ProofRun    string
 	ExtractOK   bool
 	AliasProto  map[string]string
 	Proof       map[string]string // live alias -> proven cert_mode (unique & matched)

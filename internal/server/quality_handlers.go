@@ -126,6 +126,8 @@ func (s *Server) handleQualityGetPolicy(w http.ResponseWriter, r *http.Request) 
 }
 
 type updateQualityPolicyReq struct {
+	ExpectedTier               *string   `json:"expected_evidence_tier"`
+	ExpectedGeneration         *uint64   `json:"expected_evidence_generation"`
 	Enabled                    *bool     `json:"enabled"`
 	SubStoreURL                *string   `json:"substore_url"`
 	DownloadMirror             *string   `json:"download_mirror"`
@@ -165,7 +167,16 @@ func (s *Server) handleQualityPutPolicy(w http.ResponseWriter, r *http.Request) 
 		rejectDetail = detail
 		return errPolicyUpdateRejected
 	}
+	conflict := errors.New("policy changed, refresh before confirming")
 	pol, err := s.quality.Store().UpdatePolicy(func(pol *quality.Policy) error {
+		if req.ExpectedTier != nil || req.ExpectedGeneration != nil || (req.ConfirmBuiltinReachability != nil && *req.ConfirmBuiltinReachability && req.EvidenceTier == nil && req.PublishMode == nil) {
+			if req.ExpectedTier == nil || req.ExpectedGeneration == nil || *req.ExpectedTier != pol.EvidenceTier || *req.ExpectedGeneration != pol.EvidenceGeneration {
+				return conflict
+			}
+			if req.EvidenceTier == nil && req.ConfirmBuiltinReachability != nil && *req.ConfirmBuiltinReachability && pol.EvidenceTier != quality.EvidenceTierBuiltinReachability {
+				return conflict
+			}
+		}
 		oldRawTier := strings.TrimSpace(pol.EvidenceTier)
 		oldConfirmed := pol.EvidenceTierConfirmed
 		oldPublishMode := pol.PublishMode
@@ -280,6 +291,10 @@ func (s *Server) handleQualityPutPolicy(w http.ResponseWriter, r *http.Request) 
 		return nil
 	})
 	if err != nil {
+		if errors.Is(err, conflict) {
+			writeJSON(w, http.StatusConflict, map[string]any{"detail": conflict.Error()})
+			return
+		}
 		if errors.Is(err, errPolicyUpdateRejected) {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"detail": rejectDetail})
 			return

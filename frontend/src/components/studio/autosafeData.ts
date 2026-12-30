@@ -35,3 +35,12 @@ export async function loadAutoSafeData(
     readinessError: readinessOk ? null : errorMessage(readinessResult.reason),
   };
 }
+
+// GET and PUT share one ordering domain, including mode switches.
+export function policyRequestSequence() {
+  let latest = 0;
+  return () => {
+    const id = ++latest;
+    return () => id === latest;
+  };
+}

@@ -38,16 +38,18 @@ func (s *Service) LabelScores(ctx context.Context, scores []quality.NodeScore) {
 	if err != nil {
 		return
 	}
-	nodes, err := s.subs.CachedNodes()
-	if err != nil {
+	source := s.subs.CachedSnapshot()
+	nodes := source.MergedNodes
+	pol, runs, stored, _ := s.quality.Store().EvidenceSnapshot()
+	if source.Generation != s.subs.Generation() {
 		return
 	}
 	now := s.currentTime()
 	observed := map[string]string{}
-	for _, v := range mappedScores(s.quality.Store(), live, nodes, now, 24*time.Hour, false) {
+	for _, v := range mapSnapshotScores(s.quality.Store(), live, nodes, now, 24*time.Hour, false, true, pol, runs, stored) {
 		observed[v.Binding] = v.Name
 	}
-	verified := verifiedScores(s.quality.Store(), live, nodes, now)
+	verified := mapSnapshotScores(s.quality.Store(), live, nodes, now, 24*time.Hour, true, true, pol, runs, stored)
 	certState := s.trojanCertState(live)
 	s.bindHistoryCert(verified, certState)
 	enrichScoresCert(verified, certState)
@@ -98,6 +100,10 @@ func mappedScores(store *quality.Store, live string, nodes []subscriptions.Parse
 // but does not require the score to belong to the latest succeeded run. It must
 // never be used to admit current candidates or count current windows.
 func mappedScoresWithRunCheck(store *quality.Store, live string, nodes []subscriptions.ParsedNode, now time.Time, maxAge time.Duration, verify, requireSucceededRun bool) []quality.NodeScore {
+	pol, runs, scores, _ := store.EvidenceSnapshot()
+	return mapSnapshotScores(store, live, nodes, now, maxAge, verify, requireSucceededRun, pol, runs, scores)
+}
+func mapSnapshotScores(store *quality.Store, live string, nodes []subscriptions.ParsedNode, now time.Time, maxAge time.Duration, verify, requireSucceededRun bool, pol quality.Policy, runs []quality.QualityRun, scores map[string]quality.NodeScore) []quality.NodeScore {
 	key := displayURIKey
 	start, end, ok := findBlockBounds(live, "node")
 	if !ok {
@@ -126,7 +132,7 @@ func mappedScoresWithRunCheck(store *quality.Store, live string, nodes []subscri
 	for _, n := range nodes {
 		sources[key(n.OriginalURI)]++
 	}
-	runs := store.RunIndex()
+
 	currentRunID := ""
 	if requireSucceededRun {
 		if len(runs) == 0 || runs[0].Status != "succeeded" {
@@ -134,7 +140,8 @@ func mappedScoresWithRunCheck(store *quality.Store, live string, nodes []subscri
 		}
 		currentRunID = runs[0].ID
 	}
-	scores := store.ScoresMap()
+
+	prepared := quality.PrepareEvidencePolicy(pol)
 	var result []quality.NodeScore
 	for _, n := range nodes {
 		k := key(n.OriginalURI)
@@ -158,7 +165,7 @@ func mappedScoresWithRunCheck(store *quality.Store, live string, nodes []subscri
 			score.Identity = "tcp"
 		}
 		score.Name = a[0]
-		score.RefreshEvidenceWithPolicy(now, store.Policy())
+		prepared.RefreshEvidence(&score, now)
 		score.BusinessReady = score.BusinessReady && score.AIRepeat == "passed"
 		result = append(result, score)
 	}
@@ -185,6 +192,7 @@ func (s *Service) managedCandidate(live string, scores []quality.NodeScore, outp
 	groups := map[string][]string{}
 	var diffs []GroupDiff
 	runtime := s.quality.LiveGroupMembers()
+	s.rememberReadiness(live, runtime, certState, s.currentTime())
 	review := reviewAI(scores, runtime["ai_service"], pol, s.household)
 	if len(output) > 0 {
 		*output[0] = review
