@@ -26,13 +26,14 @@ var ErrDisabled = errors.New("upgrade disabled: no production signing keys")
 func productionKeys() []ed25519.PublicKey { return []ed25519.PublicKey{} }
 
 type manifest struct {
-	Schema    int       `json:"schema_version"`
-	Repo      string    `json:"repo"`
-	Tag       string    `json:"tag"`
-	Version   string    `json:"version"`
-	Commit    string    `json:"commit"`
-	Published time.Time `json:"published_at"`
-	Assets    []asset   `json:"assets"`
+	Schema    int               `json:"schema_version"`
+	Repo      string            `json:"repo"`
+	Tag       string            `json:"tag"`
+	Version   string            `json:"version"`
+	Commit    string            `json:"commit"`
+	Published time.Time         `json:"published_at"`
+	Web       map[string]string `json:"web_assets_sha256,omitempty"`
+	Assets    []asset           `json:"assets"`
 }
 type asset struct {
 	Name string `json:"name"`
@@ -96,7 +97,14 @@ func verify(keys []ed25519.PublicKey, raw, sig []byte, tag, current, arch string
 	if !valid {
 		return m, a, errors.New("invalid release signature")
 	}
-	fields, e := exactObject(raw, "schema_version repo tag version commit published_at assets")
+	const required = "schema_version repo tag version commit published_at assets"
+	fields, e := exactObject(raw, required)
+	if e != nil {
+		fields, e = exactObject(raw, required+" web_assets_sha256")
+		if e == nil && !validWeb(fields["web_assets_sha256"]) {
+			return m, a, errors.New("invalid web assets")
+		}
+	}
 	if e != nil {
 		return m, a, e
 	}
@@ -116,7 +124,7 @@ func verify(keys []ed25519.PublicKey, raw, sig []byte, tag, current, arch string
 	if e = json.Unmarshal(raw, &m); e != nil {
 		return m, a, e
 	}
-	if m.Schema != 1 || m.Repo != repo || tag != m.Tag || tag != "v"+m.Version || !newer(m.Version, current) || !hex40.MatchString(m.Commit) || m.Published.IsZero() {
+	if !((m.Schema == 1 && m.Web == nil) || (m.Schema == 2 && len(m.Web) > 1)) || m.Repo != repo || tag != m.Tag || tag != "v"+m.Version || !newer(m.Version, current) || !hex40.MatchString(m.Commit) || m.Published.IsZero() {
 		return m, a, errors.New("invalid release identity or version")
 	}
 	names := map[string]bool{"release-manifest.json": true, "release-manifest.json.sig": true}

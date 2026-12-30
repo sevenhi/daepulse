@@ -128,7 +128,7 @@ func TestBoundary(t *testing.T) {
 	}
 }
 
-func TestStatic(t *testing.T) {
+func fixture(t *testing.T) ([]byte, string, func(string), func() []byte) {
 	dir := t.TempDir()
 	arch := "amd64"
 	run := func(args ...string) string {
@@ -176,11 +176,14 @@ func TestStatic(t *testing.T) {
 	if e := os.Remove(dir + "/app"); e != nil {
 		t.Fatal(e)
 	}
-	data := build()
+	return build(), commit, write, build
+}
+func TestStatic(t *testing.T) {
+	data, commit, write, build := fixture(t)
 	pub, key, _ := ed25519.GenerateKey(nil)
 	keys := []ed25519.PublicKey{pub}
 	a := asset{"app", "linux", "amd64", int64(len(data)), fmt.Sprintf("%x", sha256.Sum256(data))}
-	raw, _ := json.Marshal(manifest{1, repo, tag, "1.0.0", commit, time.Now().UTC(), []asset{a}})
+	raw, _ := json.Marshal(manifest{1, repo, tag, "1.0.0", commit, time.Now().UTC(), nil, []asset{a}})
 	sig := ed25519.Sign(key, raw)
 	download := func(bin []byte) (Bundle, error) {
 		objects := [][]byte{raw, sig, bin}
