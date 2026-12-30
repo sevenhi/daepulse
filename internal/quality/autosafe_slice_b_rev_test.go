@@ -245,6 +245,12 @@ func TestSliceBFormalBuiltinSamplingAndRecheckRejectStructuredContradictions(t *
 	}
 
 	for name, content := range map[string]string{
+		"prefixed_dialog":         "<dialog v-bind:open=false><button>Ask Gemini</button></dialog>",
+		"prefixed_details":        "<details x:open=false><summary>Help</summary><button>Ask Gemini</button></details>",
+		"prefixed_href":           `<a x:href="/chat">Ask Gemini</a>`,
+		"prefixed_type":           `<input x:type="submit" value="Ask Gemini">`,
+		"prefixed_value":          `<input type="submit" x:value="Ask Gemini">`,
+		"native_hidden":           `<button hidden x:hidden="false">Ask Gemini</button>`,
 		"closed_dialog":           "<dialog><button>Ask Gemini</button></dialog>",
 		"collapsed_details":       "<details><summary>Help</summary><button>Ask Gemini</button></details>",
 		"popover":                 "<div popover><button>Ask Gemini</button></div>",
@@ -559,6 +565,12 @@ func TestSliceBLegacyPolicyWithoutGenerationDiscardsUnprovableWindows(t *testing
 func TestBuiltinVisibleDisclosureControls(t *testing.T) {
 	validate := validateBuiltinHTML([]string{"gemini"})
 	for name, content := range map[string]string{
+		"dialog_false":        "<dialog open=false><button>Ask Gemini</button></dialog>",
+		"details_false":       "<details open=false><summary>Help</summary><button>Ask Gemini</button></details>",
+		"native_first":        "<dialog open x:open=false><button>Ask Gemini</button></dialog>",
+		"prefixed_first":      "<details x:open=false open><button>Ask Gemini</button></details>",
+		"prefixed_visibility": `<button x:hidden x:disabled x:popover x:aria-hidden="true" x:style="display:none">Ask Gemini</button>`,
+
 		"ordinary":             "<button>Ask Gemini</button>",
 		"open_dialog":          "<dialog open><button>Ask Gemini</button></dialog>",
 		"open_details":         "<details open><summary>Help</summary><button>Ask Gemini</button></details>",

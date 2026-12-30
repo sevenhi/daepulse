@@ -448,6 +448,11 @@ func builtinControl(document, service string) bool {
 			}
 			attrs := map[string]string{}
 			for _, a := range e.Attr {
+				// RawToken splits prefixes from local names. A binding such as
+				// v-bind:open neither supplies nor conflicts with native open.
+				if a.Name.Space != "" {
+					continue
+				}
 				k, v := a.Name.Local, strings.TrimSpace(strings.ToLower(a.Value))
 				if _, dup := attrs[k]; dup {
 					return false
