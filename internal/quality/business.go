@@ -259,7 +259,7 @@ func mergeBusinessWithContextAt(prev *NodeScore, obs NodeObservation, ctx busine
 			continue
 		}
 		if !windowProvenanceOK(w, ctx, binding) {
-			if w.Schema != BusinessWindowSchema || w.ProbeRules != BusinessProbeRules || w.EvidenceTier != ctx.EvidenceTier {
+			if w.Schema != BusinessWindowSchema || w.ProbeRules != ctx.ProbeRules || w.ProbeRules == "" || w.EvidenceTier != ctx.EvidenceTier {
 				continue
 			}
 			w.WindowDefinition = ctx.WindowDefinition

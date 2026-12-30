@@ -95,11 +95,12 @@ func sliceASavePolicy(t *testing.T, qm *quality.Manager, mutate func(*quality.Po
 
 func sliceAWindows(pol quality.Policy, binding string, at time.Time) []quality.BusinessWindow {
 	tier, definition, tag := quality.BusinessProvenance(pol, binding)
+	rules := quality.ProbeRulesForTier(tier)
 	var out []quality.BusinessWindow
 	for _, ts := range []time.Time{at.Add(-2 * time.Hour), at.Add(-time.Hour), at} {
 		out = append(out, quality.BusinessWindow{
 			At: ts.Unix(), Status: "ok", Target: "OpenAI", FirstMS: 900,
-			Schema: quality.BusinessWindowSchema, EvidenceTier: tier, ProbeRules: quality.BusinessProbeRules,
+			Schema: quality.BusinessWindowSchema, EvidenceTier: tier, ProbeRules: rules,
 			WindowDefinition: definition, BindingTag: tag,
 		})
 	}
@@ -107,8 +108,9 @@ func sliceAWindows(pol quality.Policy, binding string, at time.Time) []quality.B
 }
 
 func sliceAScore(pol quality.Policy, name, binding, token string, at time.Time, score float64) quality.NodeScore {
+	tier, _ := quality.ResolveEvidenceTier(pol)
 	return quality.NodeScore{
-		Name: name, Proto: "anytls", Binding: binding, HistoryBinding: token, EvidenceTier: quality.EvidenceTierMonitorStreaming,
+		Name: name, Proto: "anytls", Binding: binding, HistoryBinding: token, EvidenceTier: tier,
 		CurrentBusinessObserved: true, LastCheckedAt: at.Format(time.RFC3339), Alive: true,
 		CountryCF: "US", CountryIPInfo: "US", ASN: "AS1", ExitHash: name,
 		AIReady: true, StreamReady: true, AIStreak: 3, AIRepeat: "passed",
@@ -524,10 +526,10 @@ group {
 	})
 	builtinScores := makeScores(builtinPol)
 	_, builtinDiffs, _ := svc.managedCandidate(live, builtinScores)
-	if len(builtinDiffs) != 1 || len(builtinDiffs[0].Added) != 1 {
-		t.Fatalf("expected builtin candidate diff: %+v", builtinDiffs)
+	if len(builtinDiffs) != 1 || len(builtinDiffs[0].Added) != 0 || len(builtinDiffs[0].Skipped) != 1 || builtinDiffs[0].Skipped[0] != "better" {
+		t.Fatalf("expected builtin tier without same-round builtin evidence to stay skipped: %+v", builtinDiffs)
 	}
-	if strings.Contains(builtinDiffs[0].Reason, "5 项 StreamDone 业务验证通过") || !strings.Contains(builtinDiffs[0].Reason, "业务验证未通过（evidence_tier=builtin_reachability；需 5 项 StreamDone）") {
-		t.Fatalf("builtin_reachability detail must honestly report not passed: %s", builtinDiffs[0].Reason)
+	if strings.Contains(builtinDiffs[0].Reason, "StreamDone 业务验证通过") || strings.Contains(builtinDiffs[0].Reason, "匿名可达性验证通过") || !strings.Contains(builtinDiffs[0].Reason, "5 项匿名可达性未在同轮全部通过并复核") || !strings.Contains(builtinDiffs[0].Reason, "StreamDone=false") {
+		t.Fatalf("builtin_reachability detail must honestly report anonymous reachability only and not passed: %s", builtinDiffs[0].Reason)
 	}
 }

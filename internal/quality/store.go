@@ -102,6 +102,12 @@ func (s *Store) Revision() StoreRevision {
 // TryRevision returns the current revision without waiting for any writer.
 // ok is false while a policy/evidence/run mutation holds the store lock, so
 // final commit checks can defer immediately instead of blocking.
+// LockWriteForTest / UnlockWriteForTest let lock-contention tests hold the
+// real quality store write lock across a non-blocking final commit check.
+// Production code must not use these seams.
+func (s *Store) LockWriteForTest()   { s.mu.Lock() }
+func (s *Store) UnlockWriteForTest() { s.mu.Unlock() }
+
 func (s *Store) TryRevision() (StoreRevision, bool) {
 	if !s.mu.TryRLock() {
 		return StoreRevision{}, false

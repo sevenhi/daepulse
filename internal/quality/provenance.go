@@ -17,6 +17,23 @@ const (
 	LegacyPeakOffsetSeconds         = 8 * 3600
 )
 
+// ProbeRulesForTier returns the tier-specific business window rule set.
+// monitor_streaming and builtin_reachability can never share windows/votes.
+func ProbeRulesForTier(tier string) string {
+	if tier == EvidenceTierBuiltinReachability {
+		return BuiltinReachabilityProbeRules
+	}
+	return BusinessProbeRules
+}
+
+// EvidenceCapabilityNote returns the honest capability statement for a tier.
+func EvidenceCapabilityNote(tier string) string {
+	if tier == EvidenceTierBuiltinReachability {
+		return BuiltinReachabilityCapabilityNote
+	}
+	return "monitor_streaming 需要 daepulse-monitor 提供 5 项 StreamDone 业务验证；仅证明匿名/测试账户业务探测结果，不等于模型调用质量"
+}
+
 var loadPolicyLocation = time.LoadLocation
 
 type PolicyLocationResolution struct {
@@ -64,8 +81,9 @@ func ResolvePolicyLocation(policy Policy) PolicyLocationResolution {
 }
 
 // ResolveEvidenceTier fails closed to strict monitor_streaming semantics for
-// missing, legacy or unknown values. builtin_reachability is recognized but
-// is never publishable in Slice A (the 5-service StreamDone gate stays).
+// missing, legacy or unknown values. builtin_reachability is publishable only
+// after the admin explicitly confirms the weaker-evidence disclosure; the
+// auto-publish gate separately blocks unconfirmed/unknown raw tiers.
 func ResolveEvidenceTier(policy Policy) (string, string) {
 	raw := strings.TrimSpace(policy.EvidenceTier)
 	switch raw {
@@ -74,14 +92,18 @@ func ResolveEvidenceTier(policy Policy) (string, string) {
 	case EvidenceTierMonitorStreaming:
 		return EvidenceTierMonitorStreaming, ""
 	case EvidenceTierBuiltinReachability:
-		return EvidenceTierBuiltinReachability, "evidence_tier=builtin_reachability is display-only in Slice A; auto-publish still requires monitor_streaming with 5-service StreamDone verification"
+		if policy.EvidenceTierConfirmed {
+			return EvidenceTierBuiltinReachability, "evidence_tier=builtin_reachability uses weaker anonymous 5-service reachability evidence only; NOT login, model invocation or streaming (StreamDone=false)"
+		}
+		return EvidenceTierBuiltinReachability, "evidence_tier=builtin_reachability requires explicit admin acknowledgement of weaker-evidence disclosure (only anonymous reachability; NOT login, model invocation or streaming; StreamDone=false); auto-publish is blocked until confirmed"
 	default:
-		return EvidenceTierMonitorStreaming, fmt.Sprintf("evidence_tier %q is unknown: failing closed to strict monitor_streaming semantics", raw)
+		return EvidenceTierMonitorStreaming, fmt.Sprintf("evidence_tier %q is unknown: auto-publish is blocked and display fails closed to strict monitor_streaming semantics", raw)
 	}
 }
 
 type businessContext struct {
 	EvidenceTier     string
+	ProbeRules       string
 	Location         *time.Location
 	PeakLocation     *time.Location
 	Timezone         string
@@ -101,10 +123,12 @@ func businessContextForPolicy(policy Policy) businessContext {
 	} else if !res.Valid {
 		locKey = "invalid|" + strings.TrimSpace(policy.Timezone)
 	}
+	rules := ProbeRulesForTier(tier)
 	def := fmt.Sprintf("schema=%d;rules=%s;tier=%s;loc=%s;peak=19:30-23:30;spacing=1800;horizon=259200",
-		BusinessWindowSchema, BusinessProbeRules, tier, locKey)
+		BusinessWindowSchema, rules, tier, locKey)
 	return businessContext{
 		EvidenceTier:     tier,
+		ProbeRules:       rules,
 		Location:         res.Location,
 		PeakLocation:     res.PeakLocation,
 		Timezone:         res.Timezone,
@@ -132,7 +156,7 @@ func BusinessProvenance(policy Policy, binding string) (tier, definition, tag st
 }
 
 func windowProvenanceOK(w BusinessWindow, ctx businessContext, binding string) bool {
-	if w.Schema != BusinessWindowSchema || w.ProbeRules != BusinessProbeRules {
+	if w.Schema != BusinessWindowSchema || w.ProbeRules != ctx.ProbeRules || w.ProbeRules == "" {
 		return false
 	}
 	if w.EvidenceTier != ctx.EvidenceTier || w.WindowDefinition != ctx.WindowDefinition {

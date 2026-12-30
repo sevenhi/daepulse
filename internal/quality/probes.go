@@ -11,7 +11,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -27,28 +26,29 @@ type ProbeDetail struct {
 }
 
 type NodeObservation struct {
-	Details          map[string]ProbeDetail
-	Business         BusinessHistory
-	BusinessObserved bool
-	Binding          string
-	HistoryBinding   string
-	CertMode         string
-	CertModeSource   string
-	Checks           map[string]bool
-	Name             string
-	Provider         string
-	Proto            string
-	Alive            bool
-	LatencyMS        int
-	P95MS            int
-	CountryCF        string
-	CountryIPInfo    string
-	ASN              string
-	ExitHash         string
-	AIReady          bool
-	StreamReady      bool
-	ErrorKind        string
-	CheckedAt        string
+	Details             map[string]ProbeDetail
+	Business            BusinessHistory
+	BusinessObserved    bool
+	Binding             string
+	HistoryBinding      string
+	CertMode            string
+	CertModeSource      string
+	Checks              map[string]bool
+	BuiltinReachability *BuiltinReachabilityReport
+	Name                string
+	Provider            string
+	Proto               string
+	Alive               bool
+	LatencyMS           int
+	P95MS               int
+	CountryCF           string
+	CountryIPInfo       string
+	ASN                 string
+	ExitHash            string
+	AIReady             bool
+	StreamReady         bool
+	ErrorKind           string
+	CheckedAt           string
 }
 
 // Keep all ports bound until every proxy listener and relay in the batch
@@ -200,7 +200,7 @@ func RunMihomoBatch(ctx context.Context, corePath string, dscp int, store *Store
 		wg.Add(1)
 		go func(idx int, node FeedNode, port int) {
 			defer wg.Done()
-			results[idx] = probeSingleNode(ctx, node, port, store, excluded, nowStr, "mihomo")
+			results[idx] = probeSingleNode(ctx, node, port, store, excluded, nowStr, "mihomo", policy)
 		}(i, n, nodePorts[n.Name])
 	}
 	wg.Wait()
@@ -257,7 +257,7 @@ func classifyErr(err error) string {
 	}
 }
 
-func probeSingleNode(ctx context.Context, node FeedNode, port int, store *Store, excludedAI map[string]bool, checkedAt, coreType string) NodeObservation {
+func probeSingleNode(ctx context.Context, node FeedNode, port int, store *Store, excludedAI map[string]bool, checkedAt, coreType string, policy Policy) NodeObservation {
 	obs := NewNodeObservationForCore(node, store, checkedAt, coreType)
 
 	// Stage 1: fast alive & latency check
@@ -312,36 +312,51 @@ func probeSingleNode(ctx context.Context, node FeedNode, port int, store *Store,
 		samples = append(samples, tms)
 	}
 
-	// Stage 2C: AI probes (skip if primary country is excluded)
+	// Stage 2C: built-in 5-service unauthenticated reachability probes (skip if
+	// the primary country is excluded). This never sends credentials, cookies
+	// or a request body and always reports StreamDone=false.
 	aiEligible := obs.CountryCF != "" && !excludedAI[obs.CountryCF] && (obs.CountryIPInfo == "" || !excludedAI[obs.CountryIPInfo])
 	if aiEligible {
+		probeClient := makeProxyClient(port, builtinReachabilityTimeout)
+		report := probeBuiltinReachability(ctx, probeClient)
+		obs.BuiltinReachability = cloneBuiltinReport(report)
 		obs.Checks = map[string]bool{}
 		obs.Details = map[string]ProbeDetail{}
-		obs.AIReady = true
-		for _, probe := range []struct {
-			name, url string
-			codes     []int
-		}{
-			{"ChatGPT", "https://chatgpt.com/", []int{200}},
-			{"OpenAI", "https://api.openai.com/v1/models", []int{401, 200}},
-			{"Gemini", "https://gemini.google.com/", []int{200}},
-			{"Cloud Code", "https://daily-cloudcode-pa.googleapis.com/", []int{404, 401, 200}},
-		} {
-			code, tms, _, err := timedReq(ctx, c2, http.MethodHead, probe.url, 0)
-			obs.Details[probe.name] = ProbeDetail{code, tms, classifyErr(err)}
-			ok := err == nil && slices.Contains(probe.codes, code)
-			obs.Checks[probe.name] = ok
-			if ok {
-				samples = append(samples, tms)
-			} else {
-				obs.AIReady = false
+		obs.AIReady = report.AllReachable
+		for _, name := range BuiltinReachabilityServices {
+			r := report.Services[name]
+			obs.Checks[name] = r.Reachable
+			errStr := ""
+			if !r.Reachable {
+				errStr = r.Reason
 			}
+			obs.Details[name] = ProbeDetail{Code: r.StatusCode, MS: r.MS, Error: errStr}
+			if r.Reachable && r.MS > 0 {
+				samples = append(samples, r.MS)
+			}
+		}
+		tier, _ := ResolveEvidenceTier(policy)
+		if tier == EvidenceTierBuiltinReachability {
+			now := time.Now()
+			if parsed, err := time.Parse(time.RFC3339, checkedAt); err == nil {
+				now = parsed
+			}
+			binding := ""
+			if store != nil {
+				binding = store.Binding(node)
+			}
+			obs.Business = summarizeBuiltinBusiness(report, now, policy, binding)
+			obs.BusinessObserved = true
 		}
 	}
 
 	obs.LatencyMS, obs.P95MS = calcStats(samples)
 	if store != nil && certModeVerifiable(node.Proto, obs.CertMode, obs.CertModeSource) && obs.CountryCF != "" && obs.CountryCF == obs.CountryIPInfo && obs.ASN != "" {
-		if h, ok := store.observeBusinessSample(ctx, node, port, obs.ExitHash); ok {
+		tier, _ := ResolveEvidenceTier(policy)
+		if tier == EvidenceTierBuiltinReachability {
+			// builtin_reachability uses only the fixed anonymous probes above;
+			// daepulse-monitor is optional and must never supply/cross-tier windows.
+		} else if h, ok := store.observeBusinessSample(ctx, node, port, obs.ExitHash); ok {
 			obs.Business = h
 			obs.BusinessObserved = true
 		}

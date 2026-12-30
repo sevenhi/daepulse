@@ -949,25 +949,81 @@ func (s *Service) autoPublishGate(policy quality.Policy) string {
 	return s.autoPublishGateAt(policy, s.autoCheckTime())
 }
 
-func (s *Service) autoPublishPolicyPrecheck(policy quality.Policy) (string, *time.Location) {
-	res := quality.ResolvePolicyLocation(policy)
-	if !res.Valid {
-		if res.Warning != "" {
-			log.Printf("studio auto_safe: %s", res.Warning)
-		}
-		if res.Legacy {
-			return "timezone_unset_legacy", nil
-		}
-		return "timezone_invalid", nil
-	}
+// autoPublishPolicyDecision is the side-effect-free policy decision shared by
+// the real auto-safe gate and the read-only readiness view. It never mutates
+// the policy, switches modes, clears AutoPaused or triggers probes.
+type autoPublishPolicyDecision struct {
+	Reason          string
+	Location        *time.Location
+	Timezone        string
+	Tier            string
+	TierWarning     string
+	LocationWarning string
+	LegacyTimezone  bool
+	RawTier         string
+	TierConfirmed   bool
+	CapabilityNote  string
+}
+
+func evaluateAutoPublishPolicy(policy quality.Policy) autoPublishPolicyDecision {
+	locRes := quality.ResolvePolicyLocation(policy)
 	tier, tierWarn := quality.ResolveEvidenceTier(policy)
-	if tierWarn != "" {
-		log.Printf("studio auto_safe: %s", tierWarn)
+	rawTier := strings.TrimSpace(policy.EvidenceTier)
+	d := autoPublishPolicyDecision{
+		Location:        locRes.Location,
+		Timezone:        locRes.Timezone,
+		LocationWarning: locRes.Warning,
+		LegacyTimezone:  locRes.Legacy,
+		Tier:            tier,
+		TierWarning:     tierWarn,
+		RawTier:         rawTier,
+		TierConfirmed:   policy.EvidenceTierConfirmed,
+		CapabilityNote:  quality.EvidenceCapabilityNote(tier),
 	}
-	if tier != quality.EvidenceTierMonitorStreaming {
-		return "evidence_tier_not_publishable", nil
+	if !locRes.Valid {
+		d.Location = nil
+		if locRes.Legacy {
+			d.Reason = "timezone_unset_legacy"
+		} else {
+			d.Reason = "timezone_invalid"
+		}
+		return d
 	}
-	return "", res.Location
+	switch rawTier {
+	case "", quality.EvidenceTierMonitorStreaming:
+		d.Tier = quality.EvidenceTierMonitorStreaming
+		d.TierConfirmed = false
+		d.CapabilityNote = quality.EvidenceCapabilityNote(d.Tier)
+	case quality.EvidenceTierBuiltinReachability:
+		d.Tier = quality.EvidenceTierBuiltinReachability
+		d.CapabilityNote = quality.EvidenceCapabilityNote(d.Tier)
+		if !policy.EvidenceTierConfirmed {
+			d.Reason = "evidence_tier_not_publishable"
+			return d
+		}
+	default:
+		// Unknown explicit tiers are never silently downgraded to monitor nor
+		// permitted to auto-publish.
+		d.Tier = rawTier
+		d.TierConfirmed = false
+		d.Reason = "evidence_tier_unknown"
+		return d
+	}
+	return d
+}
+
+func (s *Service) autoPublishPolicyPrecheck(policy quality.Policy) (string, *time.Location) {
+	d := evaluateAutoPublishPolicy(policy)
+	if d.LocationWarning != "" {
+		log.Printf("studio auto_safe: %s", d.LocationWarning)
+	}
+	if d.TierWarning != "" {
+		log.Printf("studio auto_safe: %s", d.TierWarning)
+	}
+	if d.Reason != "" {
+		return d.Reason, nil
+	}
+	return "", d.Location
 }
 
 func (s *Service) autoPublishGateAt(policy quality.Policy, now time.Time) string {

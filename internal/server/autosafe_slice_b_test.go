@@ -1,0 +1,331 @@
+package server
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/sevenhi/daepulse/internal/config"
+	"github.com/sevenhi/daepulse/internal/quality"
+	"github.com/sevenhi/daepulse/internal/state"
+	"github.com/sevenhi/daepulse/internal/studio"
+)
+
+func newSliceBServer(t *testing.T) (*Server, *config.Config) {
+	t.Helper()
+	dir := t.TempDir()
+	cfg := config.Default()
+	cfg.Storage.DataDir = dir
+	cfg.Auth.AdminToken = "sliceb-admin-token"
+	cfg.Auth.ViewerToken = "sliceb-viewer-token"
+	st, err := state.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := New(cfg, st, nil)
+	t.Cleanup(srv.Close)
+	return srv, cfg
+}
+
+func sliceBHTTP(t *testing.T, h http.Handler, method, path, token, body string) (int, string) {
+	t.Helper()
+	var req *http.Request
+	if body != "" {
+		req = httptest.NewRequest(method, path, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+	} else {
+		req = httptest.NewRequest(method, path, nil)
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	rr := httptest.NewRecorder()
+	h.ServeHTTP(rr, req)
+	return rr.Code, rr.Body.String()
+}
+
+func sliceBSecretURL() string {
+	return "https://" + "secret-user:" + "pw" + "@" + "secret.example/sub?token=SECRET_SUB_TOKEN"
+}
+
+func sliceBSecretURI() string {
+	return "anytls://" + "secret-user:" + "pw" + "@" + "192.0.2.9:443#SECRET_NODE_NAME"
+}
+
+func sliceBBuiltinPolicySeed() quality.Policy {
+	p := quality.DefaultPolicy(config.QualityConfig{Enabled: true})
+	p.Enabled = true
+	p.PublishMode = "auto_safe"
+	p.Timezone = "Asia/Shanghai"
+	p.ScheduleMode = "interval"
+	p.ScheduleIntervalH = 6
+	p.ScheduleAnchorHHMM = "02:30"
+	p.BlackoutWindows = []string{}
+	p.EvidenceTier = quality.EvidenceTierBuiltinReachability
+	p.EvidenceTierConfirmed = true
+	p.SubStoreURL = sliceBSecretURL()
+	return p
+}
+
+func TestSliceBReadinessEndpointAuthRedactionAndZeroSideEffects(t *testing.T) {
+	srv, cfg := newSliceBServer(t)
+	h := srv.Handler()
+
+	// Unauthenticated must be 401; authorized admin and viewer may read.
+	if code, _ := sliceBHTTP(t, h, http.MethodGet, "/api/studio/auto-safe/readiness", "", ""); code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated readiness expected 401, got %d", code)
+	}
+	if code, body := sliceBHTTP(t, h, http.MethodGet, "/api/studio/auto-safe/readiness", cfg.Auth.ViewerToken, ""); code != http.StatusOK {
+		t.Fatalf("viewer readiness expected 200, got %d (%s)", code, body)
+	}
+
+	pol := sliceBBuiltinPolicySeed()
+	if err := srv.quality.Store().SavePolicy(pol); err != nil {
+		t.Fatal(err)
+	}
+	binding := srv.quality.Store().Binding(quality.FeedNode{SourceID: "src-secret", URI: sliceBSecretURI(), Proto: "anytls", Server: "192.0.2.9", Port: 443, Raw: map[string]any{"type": "anytls", "server": "192.0.2.9", "port": 443}})
+	if binding == "" {
+		t.Fatal("empty test binding")
+	}
+	token := srv.quality.Store().HistoryBinding()
+	tier, def, tag := quality.BusinessProvenance(pol, binding)
+	now := time.Now()
+	var windows []quality.BusinessWindow
+	for _, at := range []time.Time{now.Add(-2 * time.Hour), now.Add(-time.Hour), now} {
+		windows = append(windows, quality.BusinessWindow{
+			At: at.Unix(), Status: "ok", Target: "OpenAI", FirstMS: 900,
+			Schema: quality.BusinessWindowSchema, EvidenceTier: tier, ProbeRules: quality.ProbeRulesForTier(tier),
+			WindowDefinition: def, BindingTag: tag,
+		})
+	}
+	report := &quality.BuiltinReachabilityReport{
+		Services: map[string]quality.BuiltinServiceResult{
+			"ChatGPT":    {Name: "ChatGPT", Reachable: true, StatusCode: 200, MS: 100, Reason: "ok"},
+			"OpenAI":     {Name: "OpenAI", Reachable: true, StatusCode: 401, MS: 100, Reason: "ok"},
+			"Gemini":     {Name: "Gemini", Reachable: true, StatusCode: 200, MS: 100, Reason: "ok"},
+			"Cloud Code": {Name: "Cloud Code", Reachable: true, StatusCode: 404, MS: 100, Reason: "ok"},
+			"Claude":     {Name: "Claude", Reachable: true, StatusCode: 200, MS: 100, Reason: "ok"},
+		},
+		AllReachable: true, StreamDone: false, CheckedAt: now.Format(time.RFC3339), Capability: quality.BuiltinReachabilityCapabilityNote,
+	}
+	sc := quality.NodeScore{
+		Name: "SECRET_NODE_NAME", Proto: "anytls", Binding: binding, HistoryBinding: token,
+		EvidenceTier: quality.EvidenceTierBuiltinReachability, CurrentBusinessObserved: true,
+		LastCheckedAt: now.Format(time.RFC3339), Alive: true, CountryCF: "US", CountryIPInfo: "US", ASN: "AS1", ExitHash: "SECRET_EXIT_HASH",
+		Identity: "SECRET_IDENTITY", AIReady: true, StreamReady: true, AIStreak: 3, AIRepeat: "passed",
+		BuiltinReachability: report, Checks: map[string]bool{"ChatGPT": true, "OpenAI": true, "Gemini": true, "Cloud Code": true, "Claude": true},
+		GroupScores: map[string]float64{"ai_service": 95},
+		Business:    quality.BusinessHistory{"ai_service": windows},
+	}
+	sc.RefreshEvidenceWithPolicy(now, pol)
+	if err := srv.quality.Store().SaveScores(map[string]quality.NodeScore{sc.Name: sc}); err != nil {
+		t.Fatal(err)
+	}
+	run := quality.QualityRun{ID: "sliceb-readiness-run", Status: "succeeded", Trigger: "schedule"}
+	if err := srv.quality.Store().SaveRun(run, 5); err != nil {
+		t.Fatal(err)
+	}
+
+	revBefore := srv.quality.Store().Revision()
+	stateBefore, verBefore := srv.studio.State().Snapshot()
+
+	code, body := sliceBHTTP(t, h, http.MethodGet, "/api/studio/auto-safe/readiness", cfg.Auth.AdminToken, "")
+	if code != http.StatusOK {
+		t.Fatalf("admin readiness expected 200, got %d (%s)", code, body)
+	}
+	var got studio.AutoSafeReadiness
+	if err := json.Unmarshal([]byte(body), &got); err != nil {
+		t.Fatalf("decode readiness: %v (%s)", err, body)
+	}
+	if !got.ReadOnly || !got.SummaryOnly || got.AuthorizesPublish {
+		t.Fatalf("readiness flags wrong: %+v", got)
+	}
+	if !strings.Contains(got.Notice, "不等于自动发布授权") {
+		t.Fatalf("readiness notice must deny authorization: %q", got.Notice)
+	}
+	if len(got.Items) != 8 {
+		t.Fatalf("readiness items=%d want 8", len(got.Items))
+	}
+	if got.EvidenceTier != quality.EvidenceTierBuiltinReachability || !got.EvidenceTierConfirmed || !strings.Contains(got.EvidenceCapabilityNote, "StreamDone 恒为 false") {
+		t.Fatalf("readiness tier disclosure wrong: %+v", got)
+	}
+	foundMonitorNA := false
+	foundBlackoutRecheck := false
+	for _, it := range got.Items {
+		if it.ID == "monitor_status" && it.Status == "not_applicable" {
+			foundMonitorNA = true
+		}
+		if it.ID == "publish_blackout" && it.Status == "pending_commit_recheck" {
+			foundBlackoutRecheck = true
+		}
+	}
+	if !foundMonitorNA || !foundBlackoutRecheck {
+		t.Fatalf("expected builtin monitor not_applicable and blackout pending_commit_recheck: %+v", got.Items)
+	}
+	for _, forbidden := range []string{
+		"SECRET_NODE_NAME", "SECRET_EXIT_HASH", "SECRET_IDENTITY", "secret-user", "pw",
+		"secret.example", "SECRET_SUB_TOKEN", "http://", "https://", "192.0.2.9", "anytls://", binding, token,
+	} {
+		if strings.Contains(body, forbidden) {
+			t.Fatalf("readiness response leaked %q: %s", forbidden, body)
+		}
+	}
+
+	revAfter := srv.quality.Store().Revision()
+	stateAfter, verAfter := srv.studio.State().Snapshot()
+	if revBefore != revAfter {
+		t.Fatalf("readiness must not mutate quality store revision: before=%+v after=%+v", revBefore, revAfter)
+	}
+	if verBefore != verAfter || stateBefore.AutoPaused != stateAfter.AutoPaused || stateBefore.PublishDeferredReason != stateAfter.PublishDeferredReason {
+		t.Fatalf("readiness must not mutate studio state: before=%+v/%d after=%+v/%d", stateBefore, verBefore, stateAfter, verAfter)
+	}
+	storedPol := srv.quality.Store().Policy()
+	if storedPol.EvidenceTier != quality.EvidenceTierBuiltinReachability || !storedPol.EvidenceTierConfirmed || storedPol.PublishMode != "auto_safe" {
+		t.Fatalf("readiness must not mutate policy: %+v", storedPol)
+	}
+}
+
+func TestSliceBPolicyPutExplicitBuiltinConfirmationAndNoSilentDowngrade(t *testing.T) {
+	srv, cfg := newSliceBServer(t)
+	h := srv.Handler()
+	admin := cfg.Auth.AdminToken
+
+	mon := quality.DefaultPolicy(config.QualityConfig{Enabled: true})
+	mon.Enabled = true
+	mon.PublishMode = "auto_safe"
+	mon.Timezone = "Asia/Shanghai"
+	mon.EvidenceTier = quality.EvidenceTierMonitorStreaming
+	mon.EvidenceTierConfirmed = false
+	if err := srv.quality.Store().SavePolicy(mon); err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.studio.State().Update(func(st *studio.StudioState) {
+		st.AutoPaused = true
+		st.AutoPauseReason = "manual-hold"
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Viewer cannot write policy.
+	if code, _ := sliceBHTTP(t, h, http.MethodPut, "/api/quality/policy", cfg.Auth.ViewerToken, `{"evidence_tier":"builtin_reachability","confirm_builtin_reachability":true}`); code != http.StatusUnauthorized {
+		t.Fatalf("viewer PUT policy expected 401, got %d", code)
+	}
+	// Downgrading an existing auto_safe policy to builtin without explicit
+	// confirmation must be rejected and leave everything unchanged.
+	if code, body := sliceBHTTP(t, h, http.MethodPut, "/api/quality/policy", admin, `{"evidence_tier":"builtin_reachability"}`); code != http.StatusBadRequest {
+		t.Fatalf("builtin without confirm expected 400, got %d (%s)", code, body)
+	}
+	if code, _ := sliceBHTTP(t, h, http.MethodPut, "/api/quality/policy", admin, `{"evidence_tier":"builtin_reachability","confirm_builtin_reachability":false}`); code != http.StatusBadRequest {
+		t.Fatalf("builtin with confirm=false expected 400, got %d", code)
+	}
+	if code, _ := sliceBHTTP(t, h, http.MethodPut, "/api/quality/policy", admin, `{"evidence_tier":"unknown_tier"}`); code != http.StatusBadRequest {
+		t.Fatalf("unknown tier expected 400, got %d", code)
+	}
+	stored := srv.quality.Store().Policy()
+	if stored.EvidenceTier != quality.EvidenceTierMonitorStreaming || stored.EvidenceTierConfirmed || stored.PublishMode != "auto_safe" {
+		t.Fatalf("rejected PUTs must not change policy: %+v", stored)
+	}
+	st := srv.studio.State().Get()
+	if !st.AutoPaused || st.AutoPauseReason != "manual-hold" {
+		t.Fatalf("policy PUT must never clear AutoPaused: %+v", st)
+	}
+
+	// Explicit admin confirmation selects builtin without auto-switching mode
+	// or clearing AutoPaused.
+	code, body := sliceBHTTP(t, h, http.MethodPut, "/api/quality/policy", admin, `{"evidence_tier":"builtin_reachability","confirm_builtin_reachability":true}`)
+	if code != http.StatusOK {
+		t.Fatalf("confirmed builtin PUT expected 200, got %d (%s)", code, body)
+	}
+	stored = srv.quality.Store().Policy()
+	if stored.EvidenceTier != quality.EvidenceTierBuiltinReachability || !stored.EvidenceTierConfirmed || stored.PublishMode != "auto_safe" {
+		t.Fatalf("confirmed builtin policy not persisted: %+v", stored)
+	}
+	var pub quality.PublicPolicy
+	if err := json.Unmarshal([]byte(body), &pub); err != nil {
+		t.Fatal(err)
+	}
+	if !pub.EvidenceTierConfirmed || !strings.Contains(pub.EvidenceCapabilityNote, "StreamDone 恒为 false") {
+		t.Fatalf("response must expose confirmation and honest note: %+v", pub)
+	}
+	if st := srv.studio.State().Get(); !st.AutoPaused || st.AutoPauseReason != "manual-hold" {
+		t.Fatalf("confirmed policy PUT must not clear AutoPaused: %+v", st)
+	}
+
+	// Ordinary form backfill/update on an already-confirmed builtin policy must
+	// keep builtin + confirmation (never silently downgrade).
+	if code, body := sliceBHTTP(t, h, http.MethodPut, "/api/quality/policy", admin, `{"schedule_mode":"interval","schedule_interval_h":6,"schedule_anchor_hhmm":"02:30","timezone":"Asia/Shanghai"}`); code != http.StatusOK {
+		t.Fatalf("ordinary update expected 200, got %d (%s)", code, body)
+	}
+	stored = srv.quality.Store().Policy()
+	if stored.EvidenceTier != quality.EvidenceTierBuiltinReachability || !stored.EvidenceTierConfirmed {
+		t.Fatalf("ordinary update must preserve builtin confirmation: %+v", stored)
+	}
+
+	// Explicit switch back to monitor clears confirmation.
+	if code, body := sliceBHTTP(t, h, http.MethodPut, "/api/quality/policy", admin, `{"evidence_tier":"monitor_streaming"}`); code != http.StatusOK {
+		t.Fatalf("monitor switch expected 200, got %d (%s)", code, body)
+	}
+	stored = srv.quality.Store().Policy()
+	if stored.EvidenceTier != quality.EvidenceTierMonitorStreaming || stored.EvidenceTierConfirmed {
+		t.Fatalf("monitor switch must clear confirmation: %+v", stored)
+	}
+
+	// Legacy missing evidence_tier with manual mode: enabling auto_safe must
+	// keep monitor_streaming semantics, not backfill/downgrade to builtin.
+	legacy := quality.DefaultPolicy(config.QualityConfig{Enabled: true})
+	legacy.Enabled = true
+	legacy.PublishMode = "manual"
+	legacy.Timezone = "Asia/Shanghai"
+	legacy.EvidenceTier = ""
+	legacy.EvidenceTierConfirmed = false
+	if err := srv.quality.Store().SavePolicy(legacy); err != nil {
+		t.Fatal(err)
+	}
+	if code, body := sliceBHTTP(t, h, http.MethodPut, "/api/quality/policy", admin, `{"publish_mode":"auto_safe","enabled":true}`); code != http.StatusOK {
+		t.Fatalf("legacy auto_safe enable expected 200, got %d (%s)", code, body)
+	}
+	stored = srv.quality.Store().Policy()
+	tier, _ := quality.ResolveEvidenceTier(stored)
+	if stored.EvidenceTier != "" || stored.EvidenceTierConfirmed || tier != quality.EvidenceTierMonitorStreaming || stored.PublishMode != "auto_safe" {
+		t.Fatalf("legacy missing tier must remain strict monitor_streaming: %+v tier=%q", stored, tier)
+	}
+
+	// Legacy unconfirmed builtin in manual mode: ordinary update must not
+	// backfill confirmation; enabling auto_safe requires explicit confirmation.
+	unconfirmed := quality.DefaultPolicy(config.QualityConfig{Enabled: true})
+	unconfirmed.Enabled = true
+	unconfirmed.PublishMode = "manual"
+	unconfirmed.Timezone = "Asia/Shanghai"
+	unconfirmed.EvidenceTier = quality.EvidenceTierBuiltinReachability
+	unconfirmed.EvidenceTierConfirmed = false
+	if err := srv.quality.Store().SavePolicy(unconfirmed); err != nil {
+		t.Fatal(err)
+	}
+	if code, body := sliceBHTTP(t, h, http.MethodPut, "/api/quality/policy", admin, `{"schedule_mode":"interval","schedule_interval_h":6}`); code != http.StatusOK {
+		t.Fatalf("ordinary unconfirmed builtin update expected 200, got %d (%s)", code, body)
+	}
+	stored = srv.quality.Store().Policy()
+	if stored.EvidenceTier != quality.EvidenceTierBuiltinReachability || stored.EvidenceTierConfirmed || stored.PublishMode != "manual" {
+		t.Fatalf("ordinary update must not backfill confirmation or switch mode: %+v", stored)
+	}
+	if code, body := sliceBHTTP(t, h, http.MethodPut, "/api/quality/policy", admin, `{"publish_mode":"auto_safe"}`); code != http.StatusBadRequest {
+		t.Fatalf("enabling auto_safe on unconfirmed builtin without confirm expected 400, got %d (%s)", code, body)
+	}
+	stored = srv.quality.Store().Policy()
+	if stored.PublishMode != "manual" || stored.EvidenceTierConfirmed {
+		t.Fatalf("rejected auto_safe enable must leave policy unchanged: %+v", stored)
+	}
+	if code, body := sliceBHTTP(t, h, http.MethodPut, "/api/quality/policy", admin, `{"publish_mode":"auto_safe","confirm_builtin_reachability":true}`); code != http.StatusOK {
+		t.Fatalf("enabling auto_safe with explicit confirm expected 200, got %d (%s)", code, body)
+	}
+	stored = srv.quality.Store().Policy()
+	if stored.PublishMode != "auto_safe" || !stored.EvidenceTierConfirmed || stored.EvidenceTier != quality.EvidenceTierBuiltinReachability {
+		t.Fatalf("confirmed auto_safe enable wrong: %+v", stored)
+	}
+	if st := srv.studio.State().Get(); !st.AutoPaused || st.AutoPauseReason != "manual-hold" {
+		t.Fatalf("all policy updates must keep AutoPaused untouched: %+v", st)
+	}
+}

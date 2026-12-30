@@ -156,6 +156,7 @@ func (s *Service) managedCandidate(live string, scores []quality.NodeScore, outp
 		return live, nil, nil
 	}
 	pol := s.quality.Store().Policy()
+	polTier, _ := quality.ResolveEvidenceTier(pol)
 	certState := s.trojanCertState(live)
 	setDiffCert := func(d *GroupDiff, alias string, score quality.NodeScore) {
 		if mode, ok := certState.certModeFor(alias, score); ok {
@@ -231,6 +232,12 @@ func (s *Service) managedCandidate(live string, scores []quality.NodeScore, outp
 			diffs = append(diffs, d)
 			continue
 		}
+		if r.Group == "ai_service" && polTier == quality.EvidenceTierBuiltinReachability && !fiveServiceBuiltinReachability(n) {
+			d := GroupDiff{Group: r.Group, Skipped: r.Added, Reason: fmt.Sprintf("保留原组 · 5 项匿名可达性未在同轮全部通过并复核（evidence_tier=%s；仅证明匿名可达，不代表登录/模型调用/流式，StreamDone=false），需人工复核 · %s", quality.EvidenceTierBuiltinReachability, detail)}
+			setDiffCert(&d, r.Added[0], n)
+			diffs = append(diffs, d)
+			continue
+		}
 		if pol.PublishMode == "auto_safe" {
 			if blocked, reason := autoSafeBlocked([]quality.GroupRecommendation{r}, certState, byAlias); blocked {
 				d := GroupDiff{Group: r.Group, Skipped: r.Added, Reason: reason}
@@ -240,14 +247,17 @@ func (s *Service) managedCandidate(live string, scores []quality.NodeScore, outp
 			}
 		}
 		if r.Group == "ai_service" {
-			if fiveServiceStreamDone(n) {
+			switch {
+			case fiveServiceStreamDone(n):
 				detail += fmt.Sprintf(" · %d 个初筛窗口 · 5 项 StreamDone 业务验证通过（evidence_tier=%s）", n.AIStreak, quality.EvidenceTierMonitorStreaming)
-			} else {
+			case n.EvidenceTier == quality.EvidenceTierBuiltinReachability && fiveServiceBuiltinReachability(n):
+				detail += fmt.Sprintf(" · %d 个初筛窗口 · 5 项匿名可达性验证通过（evidence_tier=%s；仅证明匿名可达，不代表登录、模型调用或流式，StreamDone=false）", n.AIStreak, quality.EvidenceTierBuiltinReachability)
+			default:
 				tier := n.EvidenceTier
 				if tier == "" {
 					tier = "unverified"
 				}
-				detail += fmt.Sprintf(" · %d 个初筛窗口 · 业务验证未通过（evidence_tier=%s；需 5 项 StreamDone）", n.AIStreak, tier)
+				detail += fmt.Sprintf(" · %d 个初筛窗口 · 业务验证未通过（evidence_tier=%s；需 5 项 StreamDone 或已确认的 5 项同轮匿名可达性复核）", n.AIStreak, tier)
 			}
 		}
 		patched, ds, err := PatchManagedGroups(next, []quality.GroupRecommendation{r}, pol.PinnedAINodes)
@@ -289,6 +299,26 @@ func fiveServiceStreamDone(n quality.NodeScore) bool {
 		return false
 	}
 	if !n.CurrentBusinessObserved || !n.BusinessReady || !n.AIReady || n.AIStreak < 3 || n.AIRepeat != "passed" {
+		return false
+	}
+	a, ok := n.Evidence["ai_service"]
+	return ok && a.Ready && a.Windows >= 3 && a.Peak
+}
+
+// fiveServiceBuiltinReachability is the strict builtin_reachability gate. It
+// never accepts monitor_streaming flags and requires all five anonymous
+// services to pass in the initial round and again in the same-run recheck.
+func fiveServiceBuiltinReachability(n quality.NodeScore) bool {
+	if n.EvidenceTier != quality.EvidenceTierBuiltinReachability {
+		return false
+	}
+	if !n.CurrentBusinessObserved || !n.BusinessReady || !n.AIReady || n.AIStreak < 3 || n.AIRepeat != "passed" {
+		return false
+	}
+	if n.BuiltinReachability == nil || !n.BuiltinReachability.AllReachable || n.BuiltinReachability.StreamDone {
+		return false
+	}
+	if !quality.BuiltinReachabilityAllPassing(n.Checks) || !quality.BuiltinReachabilityAllPassing(n.BuiltinRepeatChecks) {
 		return false
 	}
 	a, ok := n.Evidence["ai_service"]

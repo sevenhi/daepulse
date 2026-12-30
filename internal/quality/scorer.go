@@ -107,6 +107,7 @@ func ApplyObservation(prev *NodeScore, obs NodeObservation, policy Policy) NodeS
 		ns.AIReady = obs.AIReady
 		ns.Checks = obs.Checks
 		ns.Details = obs.Details
+		ns.BuiltinReachability = cloneBuiltinReport(obs.BuiltinReachability)
 		ns.StreamReady = obs.StreamReady
 		ns.ErrorKind = ""
 	} else {

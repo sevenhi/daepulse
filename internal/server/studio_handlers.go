@@ -27,6 +27,16 @@ func (s *Server) handleStudioCandidate(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, s.studio.Candidate(ctx))
 }
 
+// handleStudioAutoSafeReadiness returns the read-only, aggregate-only 8-item
+// readiness summary from in-memory snapshots. It triggers no probes, network,
+// candidate rebuild or writes and never authorizes a publish by itself.
+func (s *Server) handleStudioAutoSafeReadiness(w http.ResponseWriter, r *http.Request) {
+	if !s.ensureStudio(w) {
+		return
+	}
+	writeJSON(w, http.StatusOK, s.studio.AutoSafeReadiness())
+}
+
 func (s *Server) handleStudioRebuild(w http.ResponseWriter, r *http.Request) {
 	if !s.ensureStudio(w) {
 		return

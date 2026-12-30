@@ -1,0 +1,632 @@
+package quality
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"mime"
+	"net/http"
+	"net/url"
+	"strings"
+	"sync"
+	"time"
+)
+
+// BuiltinReachabilityProbeRules identifies windows created by the built-in
+// anonymous reachability probes. It is intentionally distinct from the local
+// monitor_streaming rules so windows can never be spliced across tiers.
+const BuiltinReachabilityProbeRules = "builtin-reachability-v1"
+
+// BuiltinReachabilityCapabilityNote is the mandatory honest disclosure for
+// builtin_reachability. This tier only proves anonymous reachability and never
+// proves login, model invocation or streaming success (StreamDone is false).
+const BuiltinReachabilityCapabilityNote = "仅证明 5 项服务的匿名可达性，不代表登录、模型调用或流式响应；StreamDone 恒为 false"
+
+const (
+	builtinReachabilityBodyLimit    = 128 * 1024
+	builtinReachabilityTimeout      = 8 * time.Second
+	builtinReachabilityConcurrency  = 2
+	builtinReachabilityRateInterval = 80 * time.Millisecond
+	builtinReachabilityRetries      = 1
+	builtinReachabilityRetryBackoff = 80 * time.Millisecond
+)
+
+// BuiltinReachabilityServices is the fixed ordered list of the five services.
+var BuiltinReachabilityServices = []string{"ChatGPT", "OpenAI", "Gemini", "Cloud Code", "Claude"}
+
+type BuiltinServiceResult struct {
+	Name       string `json:"name"`
+	Reachable  bool   `json:"reachable"`
+	StatusCode int    `json:"status_code,omitempty"`
+	MS         int    `json:"ms,omitempty"`
+	Reason     string `json:"reason,omitempty"`
+}
+
+// BuiltinReachabilityReport is non-sensitive diagnostic output for the
+// built-in probe. StreamDone is always false and is serialized explicitly.
+type BuiltinReachabilityReport struct {
+	Services     map[string]BuiltinServiceResult `json:"services,omitempty"`
+	AllReachable bool                            `json:"all_reachable"`
+	StreamDone   bool                            `json:"stream_done"`
+	CheckedAt    string                          `json:"checked_at,omitempty"`
+	Capability   string                          `json:"capability"`
+}
+
+type builtinServiceSpec struct {
+	Name      string
+	URL       string
+	Validator func(code int, header http.Header, body []byte, mediaType string) (bool, string)
+}
+
+// fixedBuiltinServiceSpecs are the only production endpoints. They are fixed
+// HTTPS URLs with no user-controlled host, query, credentials or payload.
+var fixedBuiltinServiceSpecs = []builtinServiceSpec{
+	{Name: "ChatGPT", URL: "https://chatgpt.com/", Validator: validateBuiltinHTML([]string{"chatgpt", "openai"})},
+	{Name: "OpenAI", URL: "https://api.openai.com/v1/models", Validator: validateBuiltinOpenAI},
+	{Name: "Gemini", URL: "https://gemini.google.com/", Validator: validateBuiltinHTML([]string{"gemini"})},
+	{Name: "Cloud Code", URL: "https://daily-cloudcode-pa.googleapis.com/", Validator: validateBuiltinCloudCode},
+	{Name: "Claude", URL: "https://claude.ai/", Validator: validateBuiltinHTML([]string{"claude", "anthropic"})},
+}
+
+type builtinProbeConfig struct {
+	Timeout      time.Duration
+	RateInterval time.Duration
+	Concurrency  int
+	Retries      int
+	BodyLimit    int64
+}
+
+func defaultBuiltinProbeConfig() builtinProbeConfig {
+	return builtinProbeConfig{
+		Timeout:      builtinReachabilityTimeout,
+		RateInterval: builtinReachabilityRateInterval,
+		Concurrency:  builtinReachabilityConcurrency,
+		Retries:      builtinReachabilityRetries,
+		BodyLimit:    builtinReachabilityBodyLimit,
+	}
+}
+
+func cloneBuiltinReport(src *BuiltinReachabilityReport) *BuiltinReachabilityReport {
+	if src == nil {
+		return nil
+	}
+	cp := *src
+	cp.Services = make(map[string]BuiltinServiceResult, len(src.Services))
+	for k, v := range src.Services {
+		cp.Services[k] = v
+	}
+	cp.StreamDone = false // hard invariant: built-in tier never claims streaming success
+	return &cp
+}
+
+func newBuiltinReport(checkedAt time.Time, results map[string]BuiltinServiceResult) *BuiltinReachabilityReport {
+	cp := make(map[string]BuiltinServiceResult, len(results))
+	all := len(results) == len(BuiltinReachabilityServices)
+	for k, v := range results {
+		cp[k] = v
+		if !v.Reachable {
+			all = false
+		}
+	}
+	for _, name := range BuiltinReachabilityServices {
+		if v, ok := cp[name]; !ok || !v.Reachable {
+			all = false
+		}
+	}
+	return &BuiltinReachabilityReport{
+		Services:     cp,
+		AllReachable: all,
+		StreamDone:   false,
+		CheckedAt:    checkedAt.Format(time.RFC3339),
+		Capability:   BuiltinReachabilityCapabilityNote,
+	}
+}
+
+// BuiltinReachabilityAllPassing verifies the explicit five-service allowlist
+// result map. Extra or missing service names fail closed.
+func BuiltinReachabilityAllPassing(checks map[string]bool) bool {
+	if len(checks) != len(BuiltinReachabilityServices) {
+		return false
+	}
+	for _, name := range BuiltinReachabilityServices {
+		if !checks[name] {
+			return false
+		}
+	}
+	return true
+}
+
+func builtinMediaType(header http.Header) string {
+	raw := header.Get("Content-Type")
+	if raw == "" {
+		return ""
+	}
+	mt, _, err := mime.ParseMediaType(raw)
+	if err != nil {
+		return ""
+	}
+	return strings.ToLower(strings.TrimSpace(mt))
+}
+
+var builtinChallengeMarkers = []string{
+	"just a moment...",
+	"checking your browser",
+	"verify you are human",
+	"attention required",
+	"challenge-platform",
+	"cf-chl",
+	"cf-challenge",
+	"enable javascript and cookies to continue",
+	"unusual traffic from your computer",
+}
+
+var builtinRegionMarkers = []string{
+	"unsupported country",
+	"not available in your country",
+	"not available in your region",
+	"region not supported",
+	"country not supported",
+	"unavailable in your country",
+	"service not available in your region",
+	"access from your region is restricted",
+}
+
+func builtinHeaderChallenge(header http.Header) bool {
+	check := func(name, value string) bool {
+		v := strings.ToLower(strings.TrimSpace(value))
+		return v != "" && (strings.Contains(v, "challenge") || strings.Contains(v, "captcha") || strings.Contains(v, "managed"))
+	}
+	if check("cf-mitigated", header.Get("cf-mitigated")) {
+		return true
+	}
+	if check("x-amzn-waf-action", header.Get("x-amzn-waf-action")) {
+		return true
+	}
+	if check("x-vercel-mitigated", header.Get("x-vercel-mitigated")) {
+		return true
+	}
+	for k := range header {
+		lk := strings.ToLower(k)
+		if strings.HasPrefix(lk, "cf-chl-") {
+			return true
+		}
+	}
+	return false
+}
+
+func builtinRejectResponse(code int, header http.Header, body []byte) string {
+	if builtinHeaderChallenge(header) {
+		return "waf_challenge"
+	}
+	switch {
+	case code == http.StatusTooManyRequests:
+		return "rate_limited"
+	case code == http.StatusUnavailableForLegalReasons:
+		return "region_blocked"
+	case code >= 500 && code <= 599:
+		return "upstream_error"
+	case code >= 300 && code < 400:
+		return "redirect_rejected"
+	}
+	lower := strings.ToLower(string(body))
+	for _, m := range builtinChallengeMarkers {
+		if strings.Contains(lower, m) {
+			return "waf_challenge"
+		}
+	}
+	for _, m := range builtinRegionMarkers {
+		if strings.Contains(lower, m) {
+			return "region_blocked"
+		}
+	}
+	return ""
+}
+
+func validateBuiltinHTML(markers []string) func(code int, header http.Header, body []byte, mediaType string) (bool, string) {
+	return func(code int, header http.Header, body []byte, mediaType string) (bool, string) {
+		if code != http.StatusOK {
+			return false, "unexpected_status"
+		}
+		if mediaType != "text/html" && mediaType != "application/xhtml+xml" {
+			return false, "unexpected_content_type"
+		}
+		trimmed := strings.TrimSpace(strings.ToLower(string(body)))
+		if trimmed == "" {
+			return false, "empty_response"
+		}
+		if !strings.HasPrefix(trimmed, "<!doctype html") && !strings.HasPrefix(trimmed, "<html") {
+			return false, "unparseable_response"
+		}
+		if !strings.Contains(trimmed, "</html>") {
+			return false, "truncated_response"
+		}
+		if !strings.Contains(trimmed, "<head") || !strings.Contains(trimmed, "<body") {
+			return false, "unparseable_response"
+		}
+		for _, marker := range markers {
+			if strings.Contains(trimmed, strings.ToLower(marker)) {
+				return true, ""
+			}
+		}
+		return false, "unexpected_response"
+	}
+}
+
+func parseBuiltinJSONObject(mediaType string, body []byte) (map[string]any, bool, string) {
+	if mediaType != "application/json" && mediaType != "application/problem+json" {
+		return nil, false, "unexpected_content_type"
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(body, &obj); err != nil || obj == nil {
+		return nil, false, "unparseable_response"
+	}
+	return obj, true, ""
+}
+
+func validateBuiltinOpenAI(code int, header http.Header, body []byte, mediaType string) (bool, string) {
+	obj, ok, reason := parseBuiltinJSONObject(mediaType, body)
+	if !ok {
+		return false, reason
+	}
+	switch code {
+	case http.StatusUnauthorized:
+		errObj, ok := obj["error"].(map[string]any)
+		if !ok {
+			return false, "unexpected_response"
+		}
+		typ, _ := errObj["type"].(string)
+		codeVal, _ := errObj["code"].(string)
+		msg, _ := errObj["message"].(string)
+		msgLower := strings.ToLower(msg)
+		if typ == "invalid_request_error" || typ == "authentication_error" ||
+			strings.Contains(strings.ToLower(codeVal), "api_key") ||
+			strings.Contains(msgLower, "api key") || strings.Contains(msgLower, "authentication") || strings.Contains(msgLower, "authorization") {
+			return true, ""
+		}
+		return false, "unexpected_response"
+	case http.StatusOK:
+		if obj["object"] == "list" {
+			if _, ok := obj["data"].([]any); ok {
+				return true, ""
+			}
+		}
+		return false, "unexpected_response"
+	default:
+		return false, "unexpected_status"
+	}
+}
+
+func validateBuiltinCloudCode(code int, header http.Header, body []byte, mediaType string) (bool, string) {
+	obj, ok, reason := parseBuiltinJSONObject(mediaType, body)
+	if !ok {
+		return false, reason
+	}
+	errObj, hasError := obj["error"].(map[string]any)
+	switch code {
+	case http.StatusNotFound:
+		if !hasError {
+			return false, "unexpected_response"
+		}
+		status, _ := errObj["status"].(string)
+		if strings.EqualFold(status, "NOT_FOUND") {
+			return true, ""
+		}
+		return false, "unexpected_response"
+	case http.StatusUnauthorized:
+		if !hasError {
+			return false, "unexpected_response"
+		}
+		status, _ := errObj["status"].(string)
+		if strings.EqualFold(status, "UNAUTHENTICATED") || strings.EqualFold(status, "PERMISSION_DENIED") {
+			return true, ""
+		}
+		return false, "unexpected_response"
+	case http.StatusOK:
+		if len(obj) == 0 {
+			return false, "unexpected_response"
+		}
+		return true, ""
+	default:
+		return false, "unexpected_status"
+	}
+}
+
+func builtinJSONCode(errObj map[string]any) int {
+	switch v := errObj["code"].(type) {
+	case float64:
+		return int(v)
+	case int:
+		return v
+	case json.Number:
+		n, _ := v.Int64()
+		return int(n)
+	}
+	return 0
+}
+
+type builtinRateLimiter struct {
+	mu       sync.Mutex
+	last     time.Time
+	interval time.Duration
+}
+
+func (l *builtinRateLimiter) wait(ctx context.Context) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.interval > 0 && !l.last.IsZero() {
+		if wait := l.interval - time.Since(l.last); wait > 0 {
+			timer := time.NewTimer(wait)
+			defer timer.Stop()
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-timer.C:
+			}
+		}
+	}
+	l.last = time.Now()
+	return nil
+}
+
+func builtinErrReason(ctx context.Context, err error) (reason string, retryable bool) {
+	if err == nil {
+		return "", false
+	}
+	lower := strings.ToLower(err.Error())
+	if ctx.Err() != nil || errors.Is(err, context.DeadlineExceeded) || osIsTimeout(err) ||
+		strings.Contains(lower, "timeout") || strings.Contains(lower, "deadline") {
+		return "timeout", false
+	}
+	if strings.Contains(lower, "tls") || strings.Contains(lower, "x509") || strings.Contains(lower, "certificate") || strings.Contains(lower, "handshake") || strings.Contains(lower, "server name") {
+		return "tls_error", false
+	}
+	if strings.Contains(lower, "reset") {
+		return "network_reset", true
+	}
+	return "network_error", ctx.Err() == nil
+}
+
+func osIsTimeout(err error) bool {
+	type timeout interface{ Timeout() bool }
+	var t timeout
+	return errors.As(err, &t) && t.Timeout()
+}
+
+func doBuiltinRequest(ctx context.Context, client *http.Client, spec builtinServiceSpec, cfg builtinProbeConfig) (BuiltinServiceResult, bool) {
+	res := BuiltinServiceResult{Name: spec.Name}
+	parsed, err := url.Parse(spec.URL)
+	if err != nil || parsed.Scheme != "https" || parsed.Hostname() == "" || parsed.User != nil || parsed.Fragment != "" {
+		res.Reason = "invalid_endpoint"
+		return res, false
+	}
+	if spec.URL != parsed.String() || strings.Contains(parsed.RawQuery, "token") {
+		res.Reason = "invalid_endpoint"
+		return res, false
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, spec.URL, nil)
+	if err != nil {
+		res.Reason = "invalid_request"
+		return res, false
+	}
+	// No credentials, no cookies, no request payload, no caller supplied headers.
+	req.Header = make(http.Header)
+	req.Header.Set("User-Agent", "DaePulse-Reachability/1.0")
+	req.Header.Del("Authorization")
+	req.Header.Del("Cookie")
+
+	c := *client
+	c.CheckRedirect = noRedirect
+	c.Jar = nil
+	if c.Timeout == 0 || c.Timeout > cfg.Timeout {
+		c.Timeout = cfg.Timeout
+	}
+
+	start := time.Now()
+	resp, err := c.Do(req)
+	res.MS = int(time.Since(start).Milliseconds())
+	if err != nil {
+		var retry bool
+		res.Reason, retry = builtinErrReason(ctx, err)
+		return res, retry
+	}
+	defer resp.Body.Close()
+	res.StatusCode = resp.StatusCode
+
+	// HTTPS responses must have completed an authenticated TLS handshake and
+	// must remain on the fixed host; redirects are never followed.
+	if resp.TLS == nil || len(resp.TLS.PeerCertificates) == 0 || resp.TLS.HandshakeComplete == false {
+		res.Reason = "tls_error"
+		return res, false
+	}
+	if resp.Request == nil || resp.Request.URL == nil || !strings.EqualFold(resp.Request.URL.Hostname(), parsed.Hostname()) {
+		res.Reason = "redirect_rejected"
+		return res, false
+	}
+	if reason := builtinRejectResponse(resp.StatusCode, resp.Header, nil); reason != "" {
+		res.Reason = reason
+		return res, false
+	}
+	if resp.ContentLength > cfg.BodyLimit {
+		res.Reason = "body_too_large"
+		return res, false
+	}
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, cfg.BodyLimit+1))
+	if readErr != nil {
+		lower := strings.ToLower(readErr.Error())
+		switch {
+		case ctx.Err() != nil || errors.Is(readErr, context.DeadlineExceeded) || osIsTimeout(readErr):
+			res.Reason = "timeout"
+		case errors.Is(readErr, io.ErrUnexpectedEOF) || strings.Contains(lower, "unexpected eof") || strings.Contains(lower, "truncated"):
+			res.Reason = "truncated_response"
+		default:
+			res.Reason = "body_read_error"
+		}
+		return res, false
+	}
+	if int64(len(body)) > cfg.BodyLimit {
+		res.Reason = "body_too_large"
+		return res, false
+	}
+	if resp.ContentLength >= 0 && int64(len(body)) < resp.ContentLength {
+		res.Reason = "truncated_response"
+		return res, false
+	}
+	if len(body) == 0 {
+		res.Reason = "empty_response"
+		return res, false
+	}
+	if reason := builtinRejectResponse(resp.StatusCode, resp.Header, body); reason != "" {
+		res.Reason = reason
+		return res, false
+	}
+	mediaType := builtinMediaType(resp.Header)
+	ok, reason := spec.Validator(resp.StatusCode, resp.Header, body, mediaType)
+	if !ok {
+		res.Reason = reason
+		return res, false
+	}
+	res.Reachable = true
+	res.Reason = "ok"
+	return res, false
+}
+
+func probeBuiltinReachabilityWithClient(ctx context.Context, client *http.Client, specs []builtinServiceSpec, cfg builtinProbeConfig) *BuiltinReachabilityReport {
+	checkedAt := time.Now()
+	if cfg.Concurrency < 1 {
+		cfg.Concurrency = 1
+	}
+	if cfg.BodyLimit <= 0 {
+		cfg.BodyLimit = builtinReachabilityBodyLimit
+	}
+	if cfg.Timeout <= 0 {
+		cfg.Timeout = builtinReachabilityTimeout
+	}
+	if cfg.Retries < 0 {
+		cfg.Retries = 0
+	}
+	results := make(map[string]BuiltinServiceResult, len(specs))
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	slots := make(chan struct{}, cfg.Concurrency)
+	limiter := &builtinRateLimiter{interval: cfg.RateInterval}
+
+	for _, spec := range specs {
+		wg.Add(1)
+		go func(spec builtinServiceSpec) {
+			defer wg.Done()
+			select {
+			case slots <- struct{}{}:
+				defer func() { <-slots }()
+			case <-ctx.Done():
+				mu.Lock()
+				results[spec.Name] = BuiltinServiceResult{Name: spec.Name, Reason: "timeout"}
+				mu.Unlock()
+				return
+			}
+			var out BuiltinServiceResult
+			for attempt := 0; attempt <= cfg.Retries; attempt++ {
+				if err := limiter.wait(ctx); err != nil {
+					out = BuiltinServiceResult{Name: spec.Name, Reason: "timeout"}
+					break
+				}
+				res, retryable := doBuiltinRequest(ctx, client, spec, cfg)
+				out = res
+				if !retryable || attempt == cfg.Retries || ctx.Err() != nil {
+					break
+				}
+				timer := time.NewTimer(builtinReachabilityRetryBackoff)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					out = BuiltinServiceResult{Name: spec.Name, Reason: "timeout"}
+					attempt = cfg.Retries
+				case <-timer.C:
+				}
+			}
+			mu.Lock()
+			results[spec.Name] = out
+			mu.Unlock()
+		}(spec)
+	}
+	wg.Wait()
+	return newBuiltinReport(checkedAt, results)
+}
+
+var builtinGlobalSlots = make(chan struct{}, 8)
+
+func probeBuiltinReachability(ctx context.Context, client *http.Client) *BuiltinReachabilityReport {
+	select {
+	case builtinGlobalSlots <- struct{}{}:
+		defer func() { <-builtinGlobalSlots }()
+	case <-ctx.Done():
+		return newBuiltinReport(time.Now(), map[string]BuiltinServiceResult{})
+	}
+	return probeBuiltinReachabilityWithClient(ctx, client, fixedBuiltinServiceSpecs, defaultBuiltinProbeConfig())
+}
+
+// summarizeBuiltinBusiness converts one built-in probe round into a single
+// ai_service business window. Only all five services passing in that same
+// round is "ok"; failures are recorded honestly and are never streaming votes.
+func summarizeBuiltinBusiness(report *BuiltinReachabilityReport, at time.Time, policy Policy, binding string) BusinessHistory {
+	if report == nil {
+		return BusinessHistory{}
+	}
+	_, definition, tag := BusinessProvenance(policy, binding)
+	status, target, firstMS := "unknown", "ChatGPT", 0
+	allOK := true
+	slowest := 0
+	slowName := ""
+	for _, name := range BuiltinReachabilityServices {
+		r, ok := report.Services[name]
+		if !ok {
+			allOK = false
+			status, target = "unknown", name
+			break
+		}
+		if !r.Reachable {
+			allOK = false
+			status, target = builtinWindowStatus(r.Reason), name
+			break
+		}
+		ms := max(1, r.MS)
+		if slowest == 0 || ms > slowest {
+			slowest, slowName = ms, name
+		}
+	}
+	if allOK {
+		status, target, firstMS = "ok", slowName, slowest
+	}
+	return BusinessHistory{
+		"ai_service": []BusinessWindow{{
+			At:               at.Unix(),
+			Status:           status,
+			Target:           target,
+			FirstMS:          firstMS,
+			Schema:           BusinessWindowSchema,
+			EvidenceTier:     EvidenceTierBuiltinReachability,
+			ProbeRules:       BuiltinReachabilityProbeRules,
+			WindowDefinition: definition,
+			BindingTag:       tag,
+		}},
+	}
+}
+
+func builtinWindowStatus(reason string) string {
+	switch reason {
+	case "timeout":
+		return "timeout"
+	case "tls_error":
+		return "tls"
+	case "region_blocked", "redirect_rejected":
+		return "region"
+	case "network_reset":
+		return "reset"
+	case "upstream_error":
+		return "unknown"
+	case "waf_challenge", "rate_limited", "body_too_large", "truncated_response", "unparseable_response", "unexpected_response", "unexpected_status", "unexpected_content_type", "empty_response", "invalid_endpoint", "invalid_request", "body_read_error", "network_error":
+		return "unknown"
+	default:
+		return "unknown"
+	}
+}

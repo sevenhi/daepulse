@@ -506,6 +506,12 @@ func (m *Manager) Generation() uint64 {
 	return m.generation
 }
 
+// LockForTest / UnlockForTest let lock-contention tests hold the real
+// subscription manager lock across a non-blocking final commit check.
+// Production code must not use these seams.
+func (m *Manager) LockForTest()   { m.mu.Lock() }
+func (m *Manager) UnlockForTest() { m.mu.Unlock() }
+
 // TryGeneration returns the current source generation without waiting for a
 // concurrent mutation. ok is false while a subscription mutation holds the
 // manager lock, allowing final commit checks to defer immediately.

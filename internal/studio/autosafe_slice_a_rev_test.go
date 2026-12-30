@@ -133,11 +133,12 @@ routing {
 		score.ASN = aliases[i]
 		if len(windowTimes) == 3 {
 			tier, definition, tag := quality.BusinessProvenance(pol, binding)
+			rules := quality.ProbeRulesForTier(tier)
 			var windows []quality.BusinessWindow
 			for _, ts := range windowTimes {
 				windows = append(windows, quality.BusinessWindow{
 					At: ts.Unix(), Status: "ok", Target: "OpenAI", FirstMS: 900,
-					Schema: quality.BusinessWindowSchema, EvidenceTier: tier, ProbeRules: quality.BusinessProbeRules,
+					Schema: quality.BusinessWindowSchema, EvidenceTier: tier, ProbeRules: rules,
 					WindowDefinition: definition, BindingTag: tag,
 				})
 			}

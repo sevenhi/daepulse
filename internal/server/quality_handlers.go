@@ -125,26 +125,27 @@ func (s *Server) handleQualityGetPolicy(w http.ResponseWriter, r *http.Request) 
 }
 
 type updateQualityPolicyReq struct {
-	Enabled             *bool     `json:"enabled"`
-	SubStoreURL         *string   `json:"substore_url"`
-	DownloadMirror      *string   `json:"download_mirror"`
-	DownloadProxy       *string   `json:"download_proxy"`
-	BypassDSCP          *int      `json:"bypass_dscp"`
-	BatchSize           *int      `json:"batch_size"`
-	ScheduleMode        *string   `json:"schedule_mode"`
-	ScheduleWeekdays    *[]int    `json:"schedule_weekdays"`
-	ScheduleTimeHHMM    *string   `json:"schedule_time_hhmm"`
-	ScheduleIntervalH   *int      `json:"schedule_interval_h"`
-	ScheduleAnchorHHMM  *string   `json:"schedule_anchor_hhmm"`
-	Timezone            *string   `json:"timezone"`
-	EvidenceTier        *string   `json:"evidence_tier"`
-	BlackoutWindows     *[]string `json:"blackout_windows"`
-	PublishMode         *string   `json:"publish_mode"`
-	ExcludedAICountries *[]string `json:"excluded_ai_countries"`
-	PinnedAINodes       *[]string `json:"pinned_ai_nodes"`
-	MinScoreDelta       *float64  `json:"min_score_delta"`
-	ReplaceAfterFails   *int      `json:"replace_after_fails"`
-	EnableSpeedTest     *bool     `json:"enable_speed_test"`
+	Enabled                    *bool     `json:"enabled"`
+	SubStoreURL                *string   `json:"substore_url"`
+	DownloadMirror             *string   `json:"download_mirror"`
+	DownloadProxy              *string   `json:"download_proxy"`
+	BypassDSCP                 *int      `json:"bypass_dscp"`
+	BatchSize                  *int      `json:"batch_size"`
+	ScheduleMode               *string   `json:"schedule_mode"`
+	ScheduleWeekdays           *[]int    `json:"schedule_weekdays"`
+	ScheduleTimeHHMM           *string   `json:"schedule_time_hhmm"`
+	ScheduleIntervalH          *int      `json:"schedule_interval_h"`
+	ScheduleAnchorHHMM         *string   `json:"schedule_anchor_hhmm"`
+	Timezone                   *string   `json:"timezone"`
+	EvidenceTier               *string   `json:"evidence_tier"`
+	ConfirmBuiltinReachability *bool     `json:"confirm_builtin_reachability"`
+	BlackoutWindows            *[]string `json:"blackout_windows"`
+	PublishMode                *string   `json:"publish_mode"`
+	ExcludedAICountries        *[]string `json:"excluded_ai_countries"`
+	PinnedAINodes              *[]string `json:"pinned_ai_nodes"`
+	MinScoreDelta              *float64  `json:"min_score_delta"`
+	ReplaceAfterFails          *int      `json:"replace_after_fails"`
+	EnableSpeedTest            *bool     `json:"enable_speed_test"`
 }
 
 func (s *Server) handleQualityPutPolicy(w http.ResponseWriter, r *http.Request) {
@@ -157,6 +158,9 @@ func (s *Server) handleQualityPutPolicy(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	pol := s.quality.Store().Policy()
+	oldRawTier := strings.TrimSpace(pol.EvidenceTier)
+	oldConfirmed := pol.EvidenceTierConfirmed
+	oldPublishMode := pol.PublishMode
 	if req.Enabled != nil {
 		pol.Enabled = *req.Enabled
 	}
@@ -222,6 +226,40 @@ func (s *Server) handleQualityPutPolicy(w http.ResponseWriter, r *http.Request) 
 	if req.EnableSpeedTest != nil {
 		pol.EnableSpeedTest = *req.EnableSpeedTest
 	}
+	// Evidence tier is an explicit, fail-closed choice. Unknown tiers are
+	// rejected; builtin_reachability (which only proves anonymous reachability
+	// and always records StreamDone=false) requires an explicit admin
+	// acknowledgement in the request that selects, saves or enables it for
+	// auto_safe. Ordinary updates never backfill confirmation, downgrade a
+	// policy, switch publish_mode or clear AutoPaused.
+	newRawTier := strings.TrimSpace(pol.EvidenceTier)
+	switch newRawTier {
+	case "", quality.EvidenceTierMonitorStreaming, quality.EvidenceTierBuiltinReachability:
+	default:
+		writeJSON(w, http.StatusBadRequest, map[string]any{"detail": "不支持的证据等级（evidence_tier），仅支持 monitor_streaming 或 builtin_reachability"})
+		return
+	}
+	confirmBuiltin := req.ConfirmBuiltinReachability != nil && *req.ConfirmBuiltinReachability
+	if req.ConfirmBuiltinReachability != nil && !*req.ConfirmBuiltinReachability && newRawTier == quality.EvidenceTierBuiltinReachability {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"detail": "选择 builtin_reachability 必须勾选确认：该等级仅证明 5 项服务匿名可达（StreamDone 恒为 false），不代表登录、模型调用或流式响应"})
+		return
+	}
+	if newRawTier == quality.EvidenceTierBuiltinReachability {
+		newSelect := oldRawTier != quality.EvidenceTierBuiltinReachability || req.EvidenceTier != nil && !oldConfirmed
+		enableAutoSafe := pol.PublishMode == "auto_safe" &&
+			(!oldConfirmed || oldRawTier != quality.EvidenceTierBuiltinReachability || oldPublishMode != "auto_safe")
+		if (newSelect || enableAutoSafe) && !confirmBuiltin {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"detail": "选择或启用 builtin_reachability 自动发布需要显式确认字段 confirm_builtin_reachability=true（仅证明匿名可达，StreamDone 恒为 false）"})
+			return
+		}
+		if confirmBuiltin {
+			pol.EvidenceTierConfirmed = true
+		} else if oldRawTier != quality.EvidenceTierBuiltinReachability {
+			pol.EvidenceTierConfirmed = false
+		}
+	} else {
+		pol.EvidenceTierConfirmed = false
+	}
 	if err := s.quality.Store().SavePolicy(pol); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"detail": err.Error()})
 		return
@@ -231,10 +269,13 @@ func (s *Server) handleQualityPutPolicy(w http.ResponseWriter, r *http.Request) 
 		s.studio.InvalidateCache()
 	}
 	s.store.RecordAudit("quality.policy.update", "policy", "ok", r.RemoteAddr, map[string]any{
-		"enabled":       pol.Enabled,
-		"schedule_mode": pol.ScheduleMode,
-		"publish_mode":  pol.PublishMode,
-		"substore_set":  pol.SubStoreURL != "",
+		"enabled":                  pol.Enabled,
+		"schedule_mode":            pol.ScheduleMode,
+		"publish_mode":             pol.PublishMode,
+		"substore_set":             pol.SubStoreURL != "",
+		"evidence_tier":            pol.EvidenceTier,
+		"evidence_tier_confirmed":  pol.EvidenceTierConfirmed,
+		"evidence_capability_note": quality.EvidenceCapabilityNote(pol.EvidenceTier),
 	})
 	writeJSON(w, http.StatusOK, s.quality.PublicPolicy())
 }
