@@ -37,13 +37,15 @@ type ReloaderFunc func(ctx context.Context, daeBin string) error
 type SecretSyncFunc func(secret string) error
 
 type commandDeployer struct {
-	mu         sync.Mutex
-	cfg        config.StudioConfig
-	dataDir    string
-	dae        *dae.Client
-	verifier   VerifierFunc
-	reloader   ReloaderFunc
-	secretSync SecretSyncFunc
+	mu            sync.Mutex
+	cfg           config.StudioConfig
+	dataDir       string
+	dae           *dae.Client
+	verifier      VerifierFunc
+	reloader      ReloaderFunc
+	secretSync    SecretSyncFunc
+	stageNextPath string
+	stageSHAPath  string
 }
 
 func NewDeployer(cfg config.StudioConfig, opts ...func(*commandDeployer)) Deployer {
@@ -287,6 +289,18 @@ func (d *commandDeployer) VerifyConnectivity(ctx context.Context) ([]StepResult,
 	return results, allOK
 }
 
+func deferPreCommit(payload DeployPayload, res *PublishResult) bool {
+	if payload.PreCommitCheck == nil {
+		return false
+	}
+	if reason := payload.PreCommitCheck(); reason != "" {
+		res.Message = reason
+		res.DeferredReason = reason
+		return true
+	}
+	return false
+}
+
 func (d *commandDeployer) Publish(ctx context.Context, payload DeployPayload) (PublishResult, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -298,15 +312,12 @@ func (d *commandDeployer) Publish(ctx context.Context, payload DeployPayload) (P
 		Trigger:    payload.Trigger,
 		At:         now,
 	}
-	// The final auto-publish gate runs here, inside the real deployer lock and
-	// before the first config/directory write or dae reload. Refusal is a clean
-	// deferral, never an error and never an AutoPaused side effect.
-	if payload.PreCommitCheck != nil {
-		if reason := payload.PreCommitCheck(); reason != "" {
-			res.Message = reason
-			res.DeferredReason = reason
-			return res, nil
-		}
+	// Early auto-publish gate inside the real deployer lock. Refusal is a clean
+	// deferral, never an error and never an AutoPaused side effect. Each branch
+	// also runs an authoritative final check after all blocking read-only
+	// prechecks and immediately before its first mutating step.
+	if deferPreCommit(payload, &res) {
+		return res, nil
 	}
 	if !d.hasTarget() {
 		res.Message = "未配置路由器写入目标（deploy_mode: readonly），仅支持只读预览"
@@ -326,6 +337,25 @@ func (d *commandDeployer) Publish(ctx context.Context, payload DeployPayload) (P
 func (d *commandDeployer) publishLocalManaged(ctx context.Context, payload DeployPayload, res PublishResult) (PublishResult, error) {
 	target := d.cfg.ConfigPath
 	dir := filepath.Dir(target)
+
+	// Read-only prechecks complete before the final commit gate and before the
+	// first config/temp directory write.
+	existing, readErr := os.ReadFile(target)
+	if payload.ExpectedLiveSHA != "" && (readErr != nil || sha256Short(existing) != payload.ExpectedLiveSHA) {
+		res.Message = "本地配置已变化，请重新生成候选配置"
+		return res, fmt.Errorf("%s", res.Message)
+	}
+	if readErr != nil && !os.IsNotExist(readErr) {
+		return res, fmt.Errorf("旧配置读取失败")
+	}
+	if readErr == nil && d.studioDir() == "" {
+		return res, fmt.Errorf("缺少备份目录")
+	}
+	// Final auto-publish gate immediately before the first temp/config write.
+	if deferPreCommit(payload, &res) {
+		return res, nil
+	}
+
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		res.Message = "创建配置目录失败: " + err.Error()
 		return res, err
@@ -361,17 +391,6 @@ func (d *commandDeployer) publishLocalManaged(ctx context.Context, payload Deplo
 	t0 = time.Now()
 	var backupBytes []byte
 	hadExisting := false
-	existing, readErr := os.ReadFile(target)
-	if payload.ExpectedLiveSHA != "" && (readErr != nil || sha256Short(existing) != payload.ExpectedLiveSHA) {
-		res.Message = "本地配置已变化，请重新生成候选配置"
-		return res, fmt.Errorf("%s", res.Message)
-	}
-	if readErr != nil && !os.IsNotExist(readErr) {
-		return res, fmt.Errorf("旧配置读取失败")
-	}
-	if readErr == nil && d.studioDir() == "" {
-		return res, fmt.Errorf("缺少备份目录")
-	}
 	if readErr == nil {
 		hadExisting = true
 		backupBytes = existing
@@ -515,6 +534,13 @@ func (d *commandDeployer) publishWithManager(ctx context.Context, payload Deploy
 		res.Steps = append(res.Steps, StepResult{Name: "sha_guard", Status: "ok", Detail: "指纹一致 " + short12(curSHA)})
 	}
 
+	// Final auto-publish gate immediately before the first staging write/command.
+	// Inspect (rollback-status) and SHA verification above are blocking read-only
+	// prechecks; no external command runs between this check and stageCandidate.
+	if deferPreCommit(payload, &res) {
+		return res, nil
+	}
+
 	// Step 3: Stage candidate & validate via dae validate
 	t0 = time.Now()
 	stageErr := d.stageCandidate(ctx, payload.FullConfig)
@@ -635,10 +661,18 @@ func (d *commandDeployer) Rollback(ctx context.Context) (PublishResult, error) {
 
 func (d *commandDeployer) stageCandidate(ctx context.Context, fullConfig string) error {
 	validateBin := shellQuote(findDAEBinary())
+	nextPath := "/root/dae-next.dae"
+	shaPath := "/root/dae-stage.sha256"
+	if d.stageNextPath != "" {
+		nextPath = d.stageNextPath
+	}
+	if d.stageSHAPath != "" {
+		shaPath = d.stageSHAPath
+	}
 	stageCmd := fmt.Sprintf(
-		"umask 077 && rm -f /root/dae-next.dae /root/dae-stage.sha256 && cat > /root/dae-next.dae && sha256sum %s > /root/dae-stage.sha256 && %s validate -c /root/dae-next.dae >/dev/null",
-		shellQuote(d.cfg.ConfigPath),
-		validateBin,
+		"umask 077 && rm -f %s %s && cat > %s && sha256sum %s > %s && %s validate -c %s >/dev/null",
+		shellQuote(nextPath), shellQuote(shaPath), shellQuote(nextPath),
+		shellQuote(d.cfg.ConfigPath), shellQuote(shaPath), validateBin, shellQuote(nextPath),
 	)
 	cmd := exec.CommandContext(ctx, "sh", "-c", stageCmd)
 	cmd.Stdin = strings.NewReader(fullConfig)

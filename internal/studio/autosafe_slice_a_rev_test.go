@@ -838,6 +838,26 @@ func TestSliceACommitGateBarrierRechecksFreshClockAndRevisions(t *testing.T) {
 			wantPauseReason: "concurrent pause",
 		},
 		{
+			name:    "pause_then_resume_changed_epoch_during_recompute",
+			baseNow: baseNormal,
+			windows: []time.Time{peak1, peak2, baseNormal},
+			mutate: func(t *testing.T, env *sliceARealEnv, _ func(time.Time), _ time.Time) {
+				if err := env.svc.State().Update(func(st *StudioState) {
+					st.AutoPaused = true
+					st.AutoPauseReason = "temporary pause"
+				}); err != nil {
+					t.Fatal(err)
+				}
+				if err := env.svc.State().Update(func(st *StudioState) {
+					st.AutoPaused = false
+					st.AutoPauseReason = ""
+				}); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantReason: "auto_state_changed",
+		},
+		{
 			name:    "same_run_evidence_revoked_during_recompute",
 			baseNow: baseNormal,
 			windows: []time.Time{peak1, peak2, baseNormal},
