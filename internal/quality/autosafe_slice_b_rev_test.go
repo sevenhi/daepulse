@@ -245,6 +245,19 @@ func TestSliceBFormalBuiltinSamplingAndRecheckRejectStructuredContradictions(t *
 	}
 
 	for name, content := range map[string]string{
+		"closed_dialog":           "<dialog><button>Ask Gemini</button></dialog>",
+		"collapsed_details":       "<details><summary>Help</summary><button>Ask Gemini</button></details>",
+		"popover":                 "<div popover><button>Ask Gemini</button></div>",
+		"popover_control":         "<button popover=manual>Ask Gemini</button>",
+		"popover_summary":         "<details popover=auto><summary><button>Ask Gemini</button></summary></details>",
+		"second_summary":          "<details><summary hidden>Help</summary><summary><button>Ask Gemini</button></summary></details>",
+		"indirect_summary":        "<details><div><summary><button>Ask Gemini</button></summary></div></details>",
+		"hidden_summary_ancestor": "<div hidden><details><summary><button>Ask Gemini</button></summary></details></div>",
+		"closed_dialog_summary":   "<dialog><details><summary><button>Ask Gemini</button></summary></details></dialog>",
+		"outer_collapsed":         "<details><summary>Help</summary><details open><summary><button>Ask Gemini</button></summary></details></details>",
+		"inner_collapsed":         "<details open><details><summary>Help</summary><button>Ask Gemini</button></details></details>",
+		"hidden_label":            "<button>Ask <span popover>Gemini</span></button>",
+
 		"prose":               "You cannot ask Gemini from this country.",
 		"noncontrol":          "<div>Ask Gemini</div>",
 		"negative_button":     "<button>You cannot ask Gemini from this country.</button>",
@@ -540,5 +553,24 @@ func TestSliceBLegacyPolicyWithoutGenerationDiscardsUnprovableWindows(t *testing
 	}
 	if len(sc.Business["ai_service"]) != 0 {
 		t.Fatalf("legacy unprovable windows must be discarded on load: %+v", sc.Business["ai_service"])
+	}
+}
+
+func TestBuiltinVisibleDisclosureControls(t *testing.T) {
+	validate := validateBuiltinHTML([]string{"gemini"})
+	for name, content := range map[string]string{
+		"ordinary":             "<button>Ask Gemini</button>",
+		"open_dialog":          "<dialog open><button>Ask Gemini</button></dialog>",
+		"open_details":         "<details open><summary>Help</summary><button>Ask Gemini</button></details>",
+		"first_direct_summary": "<details><p>Hidden</p><summary><span><button>Ask Gemini</button></span></summary></details>",
+		"nested_summary":       "<dialog open><details><summary><details><summary><button>Ask Gemini</button></summary></details></summary></details></dialog>",
+		"visible_sibling":      "<div popover><button>Help</button></div><button>Ask Gemini</button>",
+	} {
+		t.Run(name, func(t *testing.T) {
+			doc := "<html><head><title>Gemini</title></head><body>" + content + "</body></html>"
+			if ok, reason := validate(http.StatusOK, nil, []byte(doc), "text/html"); !ok {
+				t.Fatalf("visible control rejected: %s", reason)
+			}
+		})
 	}
 }

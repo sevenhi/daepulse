@@ -403,8 +403,10 @@ var builtinActions = map[string][]string{
 // mismatched nesting rather than accepting a decoder's implicit closing tags.
 func builtinControl(document, service string) bool {
 	type frame struct {
-		tag     string
-		blocked bool
+		tag         string
+		blocked     bool
+		collapsed   bool
+		seenSummary bool
 	}
 	d := xml.NewDecoder(strings.NewReader(document))
 	d.Strict = false // HTML permits boolean and unquoted attributes.
@@ -430,7 +432,20 @@ func builtinControl(document, service string) bool {
 				return false
 			}
 			tag := e.Name.Local
-			blocked := len(stack) > 0 && stack[len(stack)-1].blocked
+			blocked := false
+			if len(stack) > 0 {
+				parent := &stack[len(stack)-1]
+				blocked = parent.blocked
+				// Only the first direct summary escapes this details element's
+				// collapse. It cannot lift a restriction from another ancestor.
+				if parent.collapsed {
+					if tag == "summary" && !parent.seenSummary {
+						parent.seenSummary = true
+					} else {
+						blocked = true
+					}
+				}
+			}
 			attrs := map[string]string{}
 			for _, a := range e.Attr {
 				k, v := a.Name.Local, strings.TrimSpace(strings.ToLower(a.Value))
@@ -439,7 +454,7 @@ func builtinControl(document, service string) bool {
 				}
 				attrs[k] = v
 				switch k {
-				case "hidden", "disabled", "inert":
+				case "hidden", "disabled", "inert", "popover":
 					blocked = true
 				case "aria-hidden", "aria-disabled":
 					blocked = blocked || v == "true"
@@ -448,7 +463,10 @@ func builtinControl(document, service string) bool {
 					blocked = blocked || strings.Contains(style, "display:none") || strings.Contains(style, "visibility:hidden") || strings.Contains(style, "visibility:collapse")
 				}
 			}
+			_, open := attrs["open"]
 			switch tag {
+			case "dialog":
+				blocked = blocked || !open
 			case "script", "style", "template", "noscript", "textarea", "select", "iframe", "object", "svg", "canvas", "title", "head":
 				blocked = true
 			}
@@ -468,10 +486,10 @@ func builtinControl(document, service string) bool {
 				}
 			}
 			if !slices.Contains(xml.HTMLAutoClose, tag) {
-				stack = append(stack, frame{tag, blocked})
+				stack = append(stack, frame{tag: tag, blocked: blocked, collapsed: tag == "details" && !open})
 			}
 		case xml.CharData:
-			if control > 0 && !stack[len(stack)-1].blocked {
+			if control > 0 && !stack[len(stack)-1].blocked && !stack[len(stack)-1].collapsed {
 				label.Write(e)
 			}
 		case xml.EndElement:
