@@ -379,7 +379,7 @@ func readVaultPanel(dir string) ([]byte, fileID, error) {
 }
 
 var sharedHTTPClient = &http.Client{
-	Timeout: 4 * time.Second,
+	Timeout: 10 * time.Second,
 	Transport: &http.Transport{
 		Proxy: nil,
 		DialContext: func(ctx context.Context, _, addr string) (net.Conn, error) {
