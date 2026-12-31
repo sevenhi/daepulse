@@ -74,10 +74,11 @@ func (p *PanelServer) doAdmin(r AdminRequest) AdminResponse {
 	}
 	nextProof := upgrade.VMProof{}
 	var bin []byte
+	// For rollback r.TargetSHA carries the backup job identifier (b.Target must
+	// match ^[0-9a-f]{32}$ and identify the prior job whose backup is read);
+	// r.JobID (if provided) is the NEW admission job id and must differ from prev.Job.
 	targetSHA := r.TargetSHA
-	if r.Action == "rollback" {
-		targetSHA = r.JobID
-	} else {
+	if r.Action != "rollback" {
 		nextProof, ok = p.proofBySHA(targetSHA)
 		if ok {
 			bin = p.binaryForProof(nextProof)
@@ -86,9 +87,6 @@ func (p *PanelServer) doAdmin(r AdminRequest) AdminResponse {
 	job := r.JobID
 	if job == "" {
 		job = RandHexID()
-	}
-	if r.Action == "rollback" {
-		job = r.JobID
 	}
 	bind := upgrade.VMBinding{
 		Session: r.Session, Action: r.Action, Target: targetSHA, Current: curProof.Version,
