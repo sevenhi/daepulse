@@ -45,9 +45,6 @@ func harnessMain(args []string) error {
 		return err
 	}
 	env := newRealEnv(*dir)
-	if ex, err := os.Executable(); err == nil {
-		env.UpgraderBin = ex
-	}
 
 	switch *mode {
 	case "worker", "worker-exec":
@@ -110,12 +107,13 @@ func harnessMain(args []string) error {
 		}
 		defer m.Close()
 		deadline := time.Now().Add(time.Duration(*timeoutSec) * time.Second)
+		recoveryUUID := vmharnessID()
 		for {
 			s, e := m.State()
 			if e != nil {
 				return e
 			}
-			if isOpenPhase(s.Phase) {
+			if isOpenPhase(s.Phase) || s.Phase == "failed_manual_required" {
 				if fd, oerr := syscall.Open(*dir, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0); oerr == nil {
 					_ = syscall.Fsync(fd)
 					_ = syscall.Close(fd)
@@ -123,19 +121,16 @@ func harnessMain(args []string) error {
 				fmt.Printf("terminal phase=%s attempts=%d\n", s.Phase, s.Attempts)
 				return nil
 			}
-			if s.Phase == "failed_manual_required" {
-				return fmt.Errorf("state failed_manual_required requires manual action")
-			}
 			if time.Now().After(deadline) {
 				_ = m.Watch()
 				return fmt.Errorf("timeout with non-terminal phase %s", s.Phase)
 			}
-			if s.Phase == "armed" {
-				_ = m.Execute(upgrade.VMAck{Job: s.Job, Nonce: s.Nonce, Worker: s.Worker})
-			} else {
-				x := selfExecutor(vmharnessID())
-				_ = m.Recover(s.Job, x)
-			}
+			// Non-terminal phase: run watchdog tick and attempt recovery.
+			// recover() re-uses the same executor identity across iterations
+			// (resume) without consuming extra attempts when already owner.
+			x := selfExecutor(recoveryUUID)
+			_ = m.Recover(s.Job, x)
+			_ = m.Watch()
 			time.Sleep(250 * time.Millisecond)
 		}
 
@@ -197,7 +192,7 @@ func pubKeys() []ed25519.PublicKey {
 }
 
 func newRealEnv(dir string) *upgrade.VMRealEnv {
-	return upgrade.NewVMRealEnv(dir, "127.0.0.1:8765", "127.0.0.1:9527", filepath.Join(dir, "upgrader"))
+	return upgrade.NewVMRealEnv(dir, "127.0.0.1:8765", "127.0.0.1:9527", vmharness.UpgradeBinPath)
 }
 
 func openTaggedMachine(dir string, env *upgrade.VMRealEnv) (*upgrade.VMMachine, error) {
@@ -205,7 +200,7 @@ func openTaggedMachine(dir string, env *upgrade.VMRealEnv) (*upgrade.VMMachine, 
 	if env == nil {
 		env = newRealEnv(dir)
 	}
-	m, err := upgrade.ReopenVMMachine(dir, k, k, "arm64", upgrade.VMEnv(traceEnv{env}))
+	m, err := upgrade.ReopenVMMachine(dir, k, k, "arm64", env)
 	if err != nil {
 		return nil, err
 	}
@@ -215,22 +210,3 @@ func openTaggedMachine(dir string, env *upgrade.VMRealEnv) (*upgrade.VMMachine, 
 
 var _ = syscall.Kill
 var _ = filepath.Join
-
-type traceEnv struct{ *upgrade.VMRealEnv }
-
-func (t traceEnv) Observe() upgrade.VMSample {
-	o := t.VMRealEnv.Observe()
-	if f, err := os.OpenFile(t.VMRealEnv.Dir+"/.trace.log", os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600); err == nil {
-		fmt.Fprintf(f, "Obs pid=%d ino=%d sha=%.10s owned=%v listen=%s dh=%v baseDae=%d\n", o.Panel.PID, o.Exe.Ino, o.SHA, o.Owned, o.Listen, o.DaeHealthy, o.Base.Dae.PID)
-		f.Close()
-	}
-	return o
-}
-func (t traceEnv) Start(p upgrade.VMProof, id upgrade.FileIDExport) bool {
-	ok := t.VMRealEnv.Start(p, id)
-	if f, err := os.OpenFile(t.VMRealEnv.Dir+"/.trace.log", os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600); err == nil {
-		fmt.Fprintf(f, "Start ver=%s ok=%v id=%+v\n", p.Version, ok, id)
-		f.Close()
-	}
-	return ok
-}

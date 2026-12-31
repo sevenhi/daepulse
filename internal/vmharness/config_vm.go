@@ -22,6 +22,9 @@ import (
 
 const DefaultBaseDir = "/overlay/daepulse-vm"
 
+// UpgradeBinPath is the canonical installed path of daepulse-upgrader in the VM.
+const UpgradeBinPath = "/usr/libexec/daepulse-upgrader"
+
 // TestPubHex is ONLY injected via -ldflags -X into tagged harness binaries.
 // It has no default value and lives only in this build-tagged package.
 var TestPubHex string
@@ -176,7 +179,7 @@ func NewPanelServer(cfg *Config, oldProof, nextProof upgrade.VMProof, assetsOld,
 		Cfg: cfg, Dir: dir, Keys: keys, RecKeys: rec, Proofs: map[string]upgrade.VMProof{},
 		Assets: map[string]map[string][]byte{}, port: portNum(cfg.Addr),
 	}
-	ps.Env = upgrade.NewVMRealEnv(dir, cfg.Addr, cfg.DaeAddr, filepath.Join(dir, "upgrader"))
+	ps.Env = upgrade.NewVMRealEnv(dir, cfg.Addr, cfg.DaeAddr, UpgradeBinPath)
 	ps.Proofs[oldProof.Version] = oldProof
 	ps.Proofs[nextProof.Version] = nextProof
 	ps.Assets[oldProof.Version] = assetsOld

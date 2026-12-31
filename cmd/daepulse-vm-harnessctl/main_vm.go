@@ -64,14 +64,6 @@ func run(args []string) error {
 			act = "rollback"
 		}
 		return doAdmit(*dir, act, *sha, *job, *extraJSON)
-	case "health-diag":
-		m, err := openM(*dir)
-		if err != nil {
-			return err
-		}
-		defer m.Close()
-		fmt.Print(m.HealthExplain())
-		return nil
 	case "state":
 		m, err := openM(*dir)
 		if err != nil {

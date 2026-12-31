@@ -20,10 +20,6 @@ start_service() {
 	procd_close_instance
 }
 
-stop_service() {
-	"$BIN" --mode=boot-recover --dir="$VAULT" --timeout-sec=10
-}
-
 # Synchronous foreground boot(): S95 runs boot-recover and returns.
 # A terminal or idle state exits 0 immediately so procd never respawns.
 boot() {
