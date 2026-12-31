@@ -9,7 +9,10 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -26,15 +29,25 @@ type unread struct{}
 func (unread) Read([]byte) (int, error) { panic("read before admission") }
 
 type fakeUpgrade struct {
+	mu               sync.Mutex
+	hold, reject     bool
 	view             upgradeStatus
 	entered, release chan struct{}
 }
 
-func (f *fakeUpgrade) status(string) upgradeStatus { return f.view }
+func (f *fakeUpgrade) status(string) upgradeStatus { f.mu.Lock(); defer f.mu.Unlock(); return f.view }
 func (f *fakeUpgrade) accept(job, action, target string, parts map[string][]byte) bool {
 	if f.entered != nil {
 		close(f.entered)
 		<-f.release
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.reject {
+		return false
+	}
+	if !f.hold {
+		f.view = upgradeStatus{Job: job, Phase: "completed"}
 	}
 	return action != "offline" || len(parts) == 3
 }
@@ -52,7 +65,7 @@ func TestUpgradeContract(t *testing.T) {
 	admin := "Bearer " + cfg.Auth.AdminToken
 	send := func(h http.Handler, path string, body io.Reader, headers map[string]string) *httptest.ResponseRecorder {
 		method := "POST"
-		if path == "status" {
+		if strings.HasPrefix(path, "status") {
 			method = "GET"
 		}
 		r := httptest.NewRequest(method, "https://panel.test"+upgradePath+"/"+path, body)
@@ -119,10 +132,15 @@ func TestUpgradeContract(t *testing.T) {
 		mock.view = upgradeStatus{Phase: "idle"}
 	})
 	a.enabled = true
+	dir := t.TempDir()
+	if e := os.WriteFile(filepath.Join(dir, "operations.json"), []byte(`{"Phases":{}}`), 0600); e != nil {
+		t.Fatal(e)
+	}
+	a.journal = &operationStore{dir}
 	sum := sha256.Sum256([]byte("binary"))
 	target := hex.EncodeToString(sum[:])
 	headers := func(op string) map[string]string {
-		return map[string]string{"Authorization": admin, "Origin": "https://panel.test", "X-Upgrade-Request": "1", "X-Upgrade-Action": op, "X-Upgrade-Target": target}
+		return map[string]string{"X-Operation-ID": nonce(), "Authorization": admin, "Origin": "https://panel.test", "X-Upgrade-Request": "1", "X-Upgrade-Action": op, "X-Upgrade-Target": target}
 	}
 	prepare := func(op string) map[string]string {
 		h := headers(op)
@@ -136,6 +154,9 @@ func TestUpgradeContract(t *testing.T) {
 		if reply["confirm_token"] == "" || reply["job_id"] == "" {
 			t.Fatal("ticket")
 		}
+		if reply["job_id"] != h["X-Operation-ID"] {
+			t.Fatal("unbound operation")
+		}
 		h["X-Confirm-Token"] = reply["confirm_token"]
 		return h
 	}
@@ -145,10 +166,12 @@ func TestUpgradeContract(t *testing.T) {
 			h[k] = v
 			want(send(mux, "prepare-token", nil, h), 403)
 		}
-		for _, bad := range []string{"session", "action", "target", "ttl", "version"} {
+		for _, bad := range []string{"session", "action", "target", "ttl", "version", "operation"} {
 			h := prepare("upgrade")
 			path := "upgrade"
 			switch bad {
+			case "operation":
+				h["X-Operation-ID"] = nonce()
 			case "session":
 				h["Cookie"] = "daepulse_session=other"
 			case "action":
@@ -245,5 +268,56 @@ func TestUpgradeContract(t *testing.T) {
 				t.Errorf("%s got %d want %d", mode, w.Code, n)
 			}
 		}
+	})
+
+	t.Run("rejected-operation-after-reopen", func(t *testing.T) {
+		first := prepare("upgrade")
+		mock.reject = true
+		want(send(mux, "upgrade", nil, first), 409)
+		mock.reject = false
+		fresh := http.NewServeMux()
+		s.mountUpgrade(fresh, &upgradeAPI{enabled: true, trusted: true, controller: mock, journal: &operationStore{dir}})
+		w := send(fresh, "status?job_id="+first["X-Operation-ID"], nil, first)
+		want(w, 200)
+		if !strings.Contains(w.Body.String(), "aborted_rejected") {
+			t.Fatal(w.Body.String())
+		}
+		want(send(fresh, "prepare-token", nil, first), 409)
+		next := headers("upgrade")
+		w = send(fresh, "prepare-token", nil, next)
+		want(w, 200)
+		var ticket map[string]string
+		if err := json.Unmarshal(w.Body.Bytes(), &ticket); err != nil {
+			t.Fatal(err)
+		}
+		next["X-Confirm-Token"] = ticket["confirm_token"]
+		want(send(fresh, "upgrade", nil, next), 202)
+	})
+	t.Run("lost-202-and-restart", func(t *testing.T) {
+		mock.hold = true
+		first, second := prepare("upgrade"), prepare("upgrade")
+		id := first["X-Operation-ID"]
+		want(send(mux, "upgrade", nil, first), 202) // discard the response and reconstruct the API
+		want(send(mux, "upgrade", nil, second), 409)
+		want(send(mux, "upgrade", nil, first), 403)
+		again := &upgradeAPI{enabled: true, trusted: true, controller: mock, journal: &operationStore{dir}}
+		fresh := http.NewServeMux()
+		s.mountUpgrade(fresh, again)
+		mock.view = upgradeStatus{Phase: "idle"}
+		want(send(fresh, "prepare-token", nil, headers("upgrade")), 409)
+		w := send(fresh, "status?job_id="+id, nil, first)
+		want(w, 200)
+		if !strings.Contains(w.Body.String(), id) || !strings.Contains(w.Body.String(), "preparing") {
+			t.Fatal(w.Body.String())
+		}
+		mock.view = upgradeStatus{Phase: "completed", Job: nonce()}
+		want(send(fresh, "prepare-token", nil, headers("upgrade")), 409)
+		mock.view = upgradeStatus{Phase: "completed", Job: id}
+		want(send(fresh, "prepare-token", nil, first), 409)
+		want(send(fresh, "prepare-token", nil, headers("upgrade")), 200)
+		mock.view = upgradeStatus{Phase: "failed_manual_required", Job: id}
+		want(send(fresh, "prepare-token", nil, headers("upgrade")), 423)
+		mock.view = upgradeStatus{Phase: "idle"}
+		want(send(mux, "prepare-token", nil, headers("upgrade")), 423)
 	})
 }

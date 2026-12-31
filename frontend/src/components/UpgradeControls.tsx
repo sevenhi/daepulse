@@ -1,63 +1,29 @@
-import { useEffect, useState } from 'react';
-import { complete, manual, poll, reason, retain, status, submit, type Action, type Files, type Status } from './upgradeFlow';
+import { useUpgrade } from './UpgradeStatusProvider';
+import { useState } from 'react';
+import { complete, manual, reason, type Action, type Files } from './upgradeFlow';
 
 const labels = {upgrade:'在线升级', offline:'离线升级', rollback:'回滚面板'};
 const button = 'rounded-lg border px-3 py-2 font-semibold disabled:opacity-40 disabled:cursor-not-allowed';
 const input = 'min-w-0 rounded-lg border bg-transparent p-2';
 
-export function RecoveryAlert({state}: {state: Status}) {
-  return <div role="alert" className="rounded-lg bg-red-50 p-3 font-semibold text-red-800">
-    需要人工恢复。{state.manual_recovery_hint || '请联系管理员核验备份和面板健康。'}
-  </div>;
-}
-
 export function UpgradeControls({canCheck}: {canCheck:boolean}) {
-  const [state, set] = useState<Status>();
+  const {session,state,job,busy,unknown,message} = useUpgrade();
   const [files, setFiles] = useState<Files>({});
   const [digest, setDigest] = useState('');
   const [backup, setBackup] = useState('');
-  const [job, setJob] = useState('');
-  const [busy, setBusy] = useState(false);
-  const [unknown, setUnknown] = useState(false);
-  const [message, setMessage] = useState('');
-  const show = (s:Status) => set(old => retain(old, s));
-  useEffect(() => {
-    if (!canCheck) return;
-    const abort = new AbortController();
-    status('', abort.signal).then(s => {
-      if (!abort.signal.aborted) { show(s); setJob(s.job_id); }
-    }).catch(() => {});
-    return () => abort.abort();
-  }, [canCheck]);
   const why = canCheck ? reason(state) : '需要管理员权限。';
-  const locked = busy || unknown || !!why;
-  async function run(action:Action) {
+  const locked = !session || session.locked || !!why;
+  function run(action:Action) {
     if (locked) return;
-    setBusy(true);
-    setMessage('');
-    let pending = '';
-    try {
-      const id = await submit(action, action === 'rollback' ? backup : digest, files,
-        () => window.confirm('确认' + labels[action] + '？仅重启 DaePulse 面板，不操作 dae。失败时自动回滚，回滚失败须人工恢复。'),
-        id => { pending = id; setJob(id); });
-      if (id) setUnknown(!await poll(id, show));
-    } catch {
-      if (pending) setUnknown(true);
-      else setMessage('无法准备升级，请检查材料和管理员权限。');
-    } finally { setBusy(false); }
-  }
-  async function recover() {
-    setBusy(true);
-    try { show(await status(job, AbortSignal.timeout(10000))); setUnknown(false); }
-    catch { setUnknown(true); }
-    finally { setBusy(false); }
+    void session.run(action, action === 'rollback' ? backup : digest, files,
+      () => window.confirm('确认' + labels[action] + '？仅重启 DaePulse 面板，不操作 dae。失败时自动回滚，回滚失败须人工恢复。'));
   }
   return <div className="space-y-3 border-t pt-4 text-xs">
     <h3 className="text-sm font-semibold">面板升级与恢复</h3>
-    {state?.phase === manual ? <RecoveryAlert state={state} /> : <p role="status">{unknown ? '结果未知，请按任务编号只读查询。' : message || why || '仅重启面板，不操作 dae。'}</p>}
-    {job && <div className="flex flex-wrap items-center gap-2">
+    {state?.phase === manual ? <p className="text-red-700">{why}</p> : <p role="status">{busy ? '正在提交，请勿重复操作。' : unknown ? '结果未知，请刷新状态。' : message || why || '仅重启面板，不操作 dae。'}</p>}
+    {canCheck && session && <div className="flex flex-wrap items-center gap-2">
       <code className="break-all">{job}</code><span>{!unknown && state?.job_id === job ? state.phase : null}</span>
-      <button type="button" disabled={busy || state?.phase === manual} className={button} onClick={recover}>只读查询结果</button>
+      <button type="button" disabled={busy || state?.phase === manual} className={button} onClick={session?.refresh}>刷新状态（只读）</button>
     </div>}
     <div className="flex flex-wrap gap-2">
       <input aria-label="目标 SHA-256" placeholder="目标 ELF 的 SHA-256" disabled={locked} className={input+' grow'} value={digest} onChange={e=>setDigest(e.target.value.trim())}/>

@@ -1,0 +1,111 @@
+package server
+
+import (
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"sync"
+)
+
+// Only the offline harness supplies a private directory. No production path
+// is chosen here. The journal contains opaque operation IDs and phases only.
+type operationStore struct {
+	dir string
+}
+type operations struct {
+	Last   string
+	Phases map[string]string
+}
+
+// Serialize independent HTTP handler instances in the panel process. Atomic
+// replacement preserves the preceding snapshot across a panel restart.
+var operationMu sync.Mutex
+var errOperation = errors.New("upgrade operation unavailable")
+
+func (s *operationStore) update(change func(*operations) bool) (operations, error) {
+	operationMu.Lock()
+	defer operationMu.Unlock()
+	var o operations
+	if s == nil || s.dir == "" {
+		return o, errOperation
+	}
+	path := filepath.Join(s.dir, "operations.json")
+	raw, e := os.ReadFile(path)
+	if e != nil || json.Unmarshal(raw, &o) != nil || o.Phases == nil || o.Last != "" && o.Phases[o.Last] == "" {
+		return o, errOperation
+	}
+	if !change(&o) {
+		return o, nil
+	}
+	raw, e = json.Marshal(o)
+	if e != nil {
+		return o, e
+	}
+	f, e := os.CreateTemp(s.dir, "pending-")
+	if e != nil {
+		return o, e
+	}
+	defer os.Remove(f.Name())
+	_, e = f.Write(raw)
+	if e == nil {
+		e = f.Sync()
+	}
+	if closeErr := f.Close(); e != nil || closeErr != nil {
+		return o, errOperation
+	}
+	if e = os.Rename(f.Name(), path); e != nil {
+		return o, e
+	}
+	d, e := os.Open(s.dir)
+	if e != nil {
+		return o, e
+	}
+	defer d.Close()
+	return o, d.Sync()
+}
+func finished(phase string) bool {
+	switch phase {
+	case "completed", "rolled_back", "aborted_executor_exited", "aborted_arm_failed", "aborted_lock_timeout", "aborted_parent_not_stopped", "aborted_recovered", "aborted_rejected":
+		return true
+	}
+	return false
+}
+
+// An idle sample, a different job or a stale nonterminal observation cannot
+// clear ownership. Manual recovery is sticky across refreshes and restarts.
+func (s *operationStore) observe(view upgradeStatus) (operations, error) {
+	return s.update(func(o *operations) bool {
+		if o.Phases[o.Last] == "failed_manual_required" {
+			return false
+		}
+		if view.Phase == "failed_manual_required" {
+			if opaqueID.MatchString(view.Job) {
+				o.Last = view.Job
+			}
+			o.Phases[o.Last] = view.Phase
+			return true
+		}
+		if view.Job == "" || view.Job != o.Last || finished(o.Phases[o.Last]) || view.Phase == "idle" || view.Phase == "" || o.Phases[o.Last] == view.Phase {
+			return false
+		}
+		o.Phases[o.Last] = view.Phase
+		return true
+	})
+}
+func (o operations) locked() bool {
+	return o.Phases[o.Last] == "failed_manual_required" || o.Last != "" && !finished(o.Phases[o.Last])
+}
+func (s *operationStore) reserve(id string) bool {
+	accepted := false
+	_, e := s.update(func(o *operations) bool {
+		if o.locked() || o.Phases[id] != "" {
+			return false
+		}
+		o.Last = id
+		o.Phases[id] = "preparing"
+		accepted = true
+		return true
+	})
+	return e == nil && accepted
+}

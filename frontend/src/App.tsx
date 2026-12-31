@@ -1,3 +1,4 @@
+import { UpgradeStatusProvider } from './components/UpgradeStatusProvider';
 import { lazy, Suspense, useCallback, useEffect, useState } from 'react';
 import { apiFetch } from './api/client';
 import { Layout, type PageId } from './components/Layout';
@@ -99,7 +100,7 @@ export function App() {
   const connected = liveTick?.connected ?? overview?.connected ?? false;
 
   return (
-    <>
+    <UpgradeStatusProvider authenticated={admin.unlocked}>
       {admin.loaded && !admin.setupCompleted && (
         <SetupWizard
           onComplete={async () => {
@@ -219,7 +220,7 @@ export function App() {
           </Suspense>
         </Layout>
       )}
-    </>
+    </UpgradeStatusProvider>
   );
 }
 

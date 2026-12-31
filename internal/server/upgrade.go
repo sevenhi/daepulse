@@ -50,6 +50,7 @@ type confirmation struct {
 	expires                      time.Time
 }
 type upgradeAPI struct {
+	journal          *operationStore
 	enabled, trusted bool
 	controller       upgradeController
 	busy             atomic.Bool
@@ -90,8 +91,24 @@ func (a *upgradeAPI) snapshot(job string) upgradeStatus {
 	s := upgradeStatus{Phase: "idle", From: Version}
 	if a.controller != nil {
 		s = a.controller.status("")
-		if job != "" && s.Phase != "failed_manual_required" {
-			s = a.controller.status(job)
+		if a.journal != nil {
+			o, err := a.journal.observe(s)
+			if err != nil {
+				s = upgradeStatus{Phase: "unknown"}
+			} else {
+				if job == "" || o.Phases[o.Last] == "failed_manual_required" {
+					job = o.Last
+				}
+				if phase, ok := o.Phases[job]; ok {
+					if job != s.Job {
+						s = upgradeStatus{From: Version}
+					}
+					s.Job = job
+					s.Phase = phase
+				} else if job != "" {
+					s = upgradeStatus{Phase: "unknown", Job: job}
+				}
+			}
 		}
 	}
 	s.Enabled = a.enabled && a.controller != nil
@@ -100,7 +117,7 @@ func (a *upgradeAPI) snapshot(job string) upgradeStatus {
 	switch s.Phase {
 	case "failed_manual_required":
 		s.Hint = "请停止重试，联系管理员核验备份和面板健康后手动恢复。"
-	case "idle", "preparing", "prepared", "armed", "switching", "verifying", "rolling_back", "rollback_verifying", "boot_recovering", "completed", "rolled_back", "aborted_executor_exited", "aborted_arm_failed", "aborted_lock_timeout", "aborted_parent_not_stopped", "aborted_recovered":
+	case "idle", "preparing", "prepared", "armed", "switching", "verifying", "rolling_back", "rollback_verifying", "boot_recovering", "completed", "rolled_back", "aborted_executor_exited", "aborted_arm_failed", "aborted_lock_timeout", "aborted_parent_not_stopped", "aborted_recovered", "aborted_rejected":
 	default:
 		s.Phase = "unknown"
 	}
@@ -169,8 +186,14 @@ func (a *upgradeAPI) serve(w http.ResponseWriter, r *http.Request, action string
 		upgradeError(w, 403, "ERR_ORIGIN")
 		return
 	}
-	if a.snapshot("").Phase == "failed_manual_required" {
-		upgradeError(w, 409, "ERR_MANUAL_REQUIRED")
+	job := r.Header.Get("X-Operation-ID")
+	if !opaqueID.MatchString(job) || len(r.Header.Values("X-Operation-ID")) != 1 {
+		upgradeError(w, 400, "ERR_OPERATION_ID")
+		return
+	}
+	view := a.snapshot("")
+	if view.Phase == "failed_manual_required" || view.Phase == "unknown" || a.journal == nil {
+		upgradeError(w, 423, "ERR_MANUAL_REQUIRED")
 		return
 	}
 	now := time.Now()
@@ -189,7 +212,11 @@ func (a *upgradeAPI) serve(w http.ResponseWriter, r *http.Request, action string
 			upgradeError(w, 400, "ERR_TARGET")
 			return
 		}
-		token, job := nonce(), nonce()
+		if view.Phase != "idle" && !finished(view.Phase) || a.snapshot(job).Phase != "unknown" {
+			upgradeError(w, 409, "ERR_BUSY")
+			return
+		}
+		token := nonce()
 		a.mu.Lock()
 		if a.tokens == nil {
 			a.tokens = map[string]confirmation{}
@@ -197,6 +224,10 @@ func (a *upgradeAPI) serve(w http.ResponseWriter, r *http.Request, action string
 		for k, c := range a.tokens {
 			if !now.Before(c.expires) {
 				delete(a.tokens, k)
+			} else if c.job == job {
+				a.mu.Unlock()
+				upgradeError(w, 409, "ERR_DUPLICATE")
+				return
 			}
 		}
 		a.tokens[token] = confirmation{session, op, target, Version, job, now.Add(5 * time.Minute)}
@@ -209,7 +240,7 @@ func (a *upgradeAPI) serve(w http.ResponseWriter, r *http.Request, action string
 	c, ok := a.tokens[token]
 	delete(a.tokens, token)
 	a.mu.Unlock()
-	if !ok || c.session != session || c.action != action || c.target != target || c.version != Version || !now.Before(c.expires) {
+	if !ok || c.job != job || c.session != session || c.action != action || c.target != target || c.version != Version || !now.Before(c.expires) {
 		upgradeError(w, 403, "ERR_CONFIRMATION")
 		return
 	}
@@ -218,20 +249,31 @@ func (a *upgradeAPI) serve(w http.ResponseWriter, r *http.Request, action string
 		return
 	}
 	defer a.busy.Store(false)
+	if !a.journal.reserve(job) {
+		upgradeError(w, 409, "ERR_BUSY")
+		return
+	}
+	reject := func() { a.journal.observe(upgradeStatus{Job: job, Phase: "aborted_recovered"}) }
 	var parts map[string][]byte
 	if action == "offline" {
 		var status int
 		parts, status = readBundle(w, r)
 		if status != 0 {
+			reject()
 			upgradeError(w, status, "ERR_BUNDLE")
 			return
 		}
 		if hex.EncodeToString(parts["binary"]) != target {
+			reject()
 			upgradeError(w, 400, "ERR_DIGEST")
 			return
 		}
 	}
 	if !a.controller.accept(c.job, action, target, parts) {
+		if _, err := a.journal.observe(upgradeStatus{Job: job, Phase: "aborted_rejected"}); err != nil {
+			upgradeError(w, 503, "ERR_OPERATION_UNKNOWN")
+			return
+		}
 		upgradeError(w, 409, "ERR_BUSY")
 		return
 	}
