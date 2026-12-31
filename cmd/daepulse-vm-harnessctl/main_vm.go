@@ -59,7 +59,9 @@ func run(args []string) error {
 	case "init":
 		return doInit(*base, *dir, *keyFile)
 	case "admit", "rollback":
-		return doAdmit(*dir, sub, *sha, *job, *extraJSON)
+		act := "upgrade"
+		if sub == "rollback" { act = "rollback" }
+		return doAdmit(*dir, act, *sha, *job, *extraJSON)
 	case "state":
 		m, err := openM(*dir)
 		if err != nil {
