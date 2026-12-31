@@ -84,6 +84,9 @@ func (p *PanelServer) doAdmin(r AdminRequest) AdminResponse {
 		}
 	}
 	job := r.JobID
+	if job == "" {
+		job = RandHexID()
+	}
 	if r.Action == "rollback" {
 		job = r.JobID
 	}

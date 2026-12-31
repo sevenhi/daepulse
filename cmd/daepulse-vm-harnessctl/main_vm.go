@@ -295,14 +295,17 @@ func gitCommit() string {
 }
 
 func doAdmit(dir, action, sha, job, extra string) error {
-	var opt struct {
-		Token  string `json:"token"`
-		Origin string `json:"origin"`
-		Auth   bool   `json:"auth"`
-		BackupSHA string `json:"backup_sha"`
+	if job == "" {
+		job = vmharness.RandHexID()
 	}
+	opt := struct {
+		Token     string `json:"token"`
+		Origin    string `json:"origin"`
+		Auth      bool   `json:"auth"`
+		BackupSHA string `json:"backup_sha"`
+	}{Origin: upgrade.VMOriginAddr(), Auth: true}
 	if extra != "" {
-		json.Unmarshal([]byte(extra), &opt)
+		_ = json.Unmarshal([]byte(extra), &opt)
 	}
 	if opt.Origin == "" {
 		opt.Origin = upgrade.VMOriginAddr()

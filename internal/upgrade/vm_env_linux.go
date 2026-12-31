@@ -254,10 +254,10 @@ func (e *VMRealEnv) Start(p VMProof, id fileID) bool {
 	e.mu.Lock()
 	e.lastStart = procP
 	e.mu.Unlock()
-	// Wait briefly for listener so healthy() can probe immediately.
-	for i := 0; i < 60; i++ {
+	// Wait for listener so healthy() can probe immediately (TCG cold start can take several seconds).
+	for i := 0; i < 200; i++ {
 		if len(procTCPInodes(portOf(e.Addr))) > 0 {
-			break
+			return true
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
