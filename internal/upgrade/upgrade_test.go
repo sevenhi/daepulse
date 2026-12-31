@@ -40,7 +40,7 @@ func TestAdmission(t *testing.T) {
 	pub, key, _ := ed25519.GenerateKey(nil)
 	keys := []ed25519.PublicKey{pub}
 	entry := `{"name":"app","os":"linux","arch":"amd64","size":1,"sha256":"` + strings.Repeat("a", 64) + `"}`
-	raw := `{"schema_version":1,"repo":"sevenhi/daepulse","version":"1.0.0","tag":"v1.0.0","published_at":"2026-12-01T00:00:00Z","commit":"` + strings.Repeat("b", 40) + `","assets":[` + entry + `]}`
+	raw := `{"key_id":"` + digest(pub) + `","schema_version":1,"repo":"sevenhi/daepulse","version":"1.0.0","tag":"v1.0.0","published_at":"2026-12-01T00:00:00Z","commit":"` + strings.Repeat("b", 40) + `","assets":[` + entry + `]}`
 	check := func(s, version string, signature []byte) error {
 		_, _, e := verify(keys, []byte(s), signature, tag, version, "amd64")
 		return e
@@ -183,7 +183,7 @@ func TestStatic(t *testing.T) {
 	pub, key, _ := ed25519.GenerateKey(nil)
 	keys := []ed25519.PublicKey{pub}
 	a := asset{"app", "linux", "amd64", int64(len(data)), fmt.Sprintf("%x", sha256.Sum256(data))}
-	raw, _ := json.Marshal(manifest{1, repo, tag, "1.0.0", commit, time.Now().UTC(), nil, []asset{a}})
+	raw, _ := json.Marshal(manifest{1, repo, tag, "1.0.0", commit, time.Now().UTC(), nil, []asset{a}, digest(pub)})
 	sig := ed25519.Sign(key, raw)
 	download := func(bin []byte) (Bundle, error) {
 		objects := [][]byte{raw, sig, bin}
