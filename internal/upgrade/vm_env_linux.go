@@ -22,12 +22,12 @@ import (
 // VMRealEnv implements environment against real Linux processes, /proc and
 // loopback HTTP inside the isolated VM. Tag-gated only.
 type VMRealEnv struct {
-	Dir        string // vault directory
-	Addr       string // panel HTTP address, e.g. 127.0.0.1:8765
-	DaeAddr    string // fake dae HTTP address, e.g. 127.0.0.1:9527
+	Dir         string // vault directory
+	Addr        string // panel HTTP address, e.g. 127.0.0.1:8765
+	DaeAddr     string // fake dae HTTP address, e.g. 127.0.0.1:9527
 	UpgraderBin string
-	DaeBin     string
-	UseProcd   bool
+	DaeBin      string
+	UseProcd    bool
 
 	mu        sync.Mutex
 	lastStart process
@@ -60,9 +60,13 @@ func (e *VMRealEnv) Alive(p VMProcess) bool {
 		return false
 	}
 	b, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", p.PID))
-	if err != nil { return false }
+	if err != nil {
+		return false
+	}
 	l, r := strings.IndexByte(string(b), '('), strings.LastIndexByte(string(b), ')')
-	if l < 0 || r < l || r+2 >= len(b) || (b[r+2] != 'S' && b[r+2] != 'R') { return false }
+	if l < 0 || r < l || r+2 >= len(b) || (b[r+2] != 'S' && b[r+2] != 'R') {
+		return false
+	}
 	cur, err := procProcess(int(p.PID))
 	return err == nil && cur.Ticks == p.Ticks && cur.Boot == p.Boot
 }
@@ -287,34 +291,43 @@ func (e *VMRealEnv) Instance() VMProcess {
 }
 
 type daeBaselineResp struct {
-	PID      int      `json:"pid"`
-	Boot     string   `json:"boot"`
-	Ticks    int64    `json:"ticks"`
-	Config   [4]string `json:"config"`
-	Listen   string   `json:"listen"`
-	Ready    bool     `json:"ready"`
+	PID    int       `json:"pid"`
+	Boot   string    `json:"boot"`
+	Ticks  int64     `json:"ticks"`
+	Config [4]string `json:"config"`
+	Listen string    `json:"listen"`
+	Ready  bool      `json:"ready"`
+}
+
+var daeHTTPClient = &http.Client{
+	Timeout: 10 * time.Second,
+	Transport: &http.Transport{
+		Proxy:               nil,
+		MaxIdleConns:        8,
+		MaxIdleConnsPerHost: 4,
+		IdleConnTimeout:     30 * time.Second,
+	},
 }
 
 func (e *VMRealEnv) queryDae() (daeBaselineResp, bool) {
 	var out daeBaselineResp
 	if e.DaeAddr == "" {
-		// No separate dae process: report synthetic ready baseline from tracked pid.
 		return out, false
 	}
-	client := &http.Client{Timeout: 6 * time.Second, Transport: &http.Transport{Proxy: nil}}
-	r, err := client.Get("http://" + e.DaeAddr + "/baseline")
-	if err != nil || r.StatusCode != 200 {
-		if r != nil {
+	for attempt := 0; attempt < 3; attempt++ {
+		r, err := daeHTTPClient.Get("http://" + e.DaeAddr + "/baseline")
+		if err == nil && r.StatusCode == 200 {
+			b, rerr := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+			r.Body.Close()
+			if rerr == nil && json.Unmarshal(b, &out) == nil && out.Ready {
+				return out, true
+			}
+		} else if r != nil {
 			r.Body.Close()
 		}
-		return out, false
+		time.Sleep(300 * time.Millisecond)
 	}
-	defer r.Body.Close()
-	b, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
-	if err != nil || json.Unmarshal(b, &out) != nil || !out.Ready {
-		return out, false
-	}
-	return out, true
+	return out, false
 }
 
 func (e *VMRealEnv) Baseline() (VMBaseline, bool) {
@@ -399,4 +412,3 @@ func (e *VMRealEnv) httpGet(path string) reply {
 	b, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 	return reply{Code: resp.StatusCode, MIME: resp.Header.Get("Content-Type"), Body: b}
 }
-
