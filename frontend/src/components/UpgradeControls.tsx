@@ -20,10 +20,10 @@ export function UpgradeControls({canCheck}: {canCheck:boolean}) {
   }
   return <div className="space-y-3 border-t pt-4 text-xs">
     <h3 className="text-sm font-semibold">面板升级与恢复</h3>
-    {state?.phase === manual ? <p className="text-red-700">{why}</p> : <p role="status">{busy ? '正在提交，请勿重复操作。' : unknown ? '结果未知，请按任务编号只读查询。' : message || why || '仅重启面板，不操作 dae。'}</p>}
-    {job && <div className="flex flex-wrap items-center gap-2">
+    {state?.phase === manual ? <p className="text-red-700">{why}</p> : <p role="status">{busy ? '正在提交，请勿重复操作。' : unknown ? '结果未知，请刷新状态。' : message || why || '仅重启面板，不操作 dae。'}</p>}
+    {canCheck && session && <div className="flex flex-wrap items-center gap-2">
       <code className="break-all">{job}</code><span>{!unknown && state?.job_id === job ? state.phase : null}</span>
-      <button type="button" disabled={busy || state?.phase === manual} className={button} onClick={session?.refresh}>只读查询结果</button>
+      <button type="button" disabled={busy || state?.phase === manual} className={button} onClick={session?.refresh}>刷新状态（只读）</button>
     </div>}
     <div className="flex flex-wrap gap-2">
       <input aria-label="目标 SHA-256" placeholder="目标 ELF 的 SHA-256" disabled={locked} className={input+' grow'} value={digest} onChange={e=>setDigest(e.target.value.trim())}/>

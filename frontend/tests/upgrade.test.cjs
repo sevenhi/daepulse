@@ -58,6 +58,9 @@ test('disabled UI, root status only, cross-tab messages never carry credentials'
 
 test('missing files or cancellation send nothing; three actions bind ID before first POST',async t=>{
   const events=[];
+  const budgets=[];
+  const timer=globalThis.setTimeout;
+  t.mock.method(globalThis,"setTimeout",(fn,ms,...args)=>{budgets.push(ms);return timer(fn,ms,...args)});
   let operation;
   t.mock.method(globalThis,'fetch',async(path,opts)=>{
     const job_id=opts.headers.get('X-Operation-ID');
@@ -76,6 +79,7 @@ test('missing files or cancellation send nothing; three actions bind ID before f
   for(const action of ['upgrade','rollback','offline']){
     const op=await flow.submit(action,'test',{binary:file,manifest:file,signature:file},
       ()=>{events.push('confirm');return true},job=>events.push(job));
+    assert.deepEqual(budgets.splice(0),[15000,{upgrade:60000,rollback:30000,offline:180000}[action]]);
     assert.deepEqual(events.splice(0),['confirm','/api/system/upgrade/prepare-token',op,'/api/system/upgrade/'+action]);
   }
 });
@@ -144,4 +148,62 @@ test('late completed response cannot unlock a newer active snapshot',async()=>{
   await s.refresh();
   resolve({...active,phase:'completed'});await stale;
   assert.ok(s.locked);assert.equal(s.view.state.phase,'verifying');
+});
+
+for (const stage of ['prepare','execute']) for (const timing of ['fast','slow','idle']) {
+  test('two tabs converge after '+stage+' conflict, '+timing,async t=>{
+    let view=ready,posts=0;
+    const read=async()=>view;
+    const store=storage();
+    const winner=new UpgradeSession(storage(),read);
+    const loser=new UpgradeSession(store,read);
+    await Promise.all([winner.refresh(),loser.refresh()]);
+    t.mock.method(globalThis,'fetch',async(path,opts)=>{
+      posts++;
+      if(posts===1 || (posts===3 && stage==='execute')) return prepared(opts);
+      if(posts===2){
+        view={...active,job_id:opts.headers.get('X-Operation-ID')};
+        return Response.json(view,{status:202});
+      }
+      if(timing==='fast') view={...view,phase:'completed'};
+      if(timing==='idle') view=ready;
+      return new Response(null,{status:409});
+    });
+    for(const tab of [winner,loser]) await tab.run('upgrade','digest',{},()=>true);
+    assert.equal(loser.locked,timing!=='fast');
+    assert.equal(loser.view.job,timing==='idle'?'':winner.view.job);
+    const reload=new UpgradeSession(store,read);
+    await reload.refresh();
+    assert.equal(reload.locked,timing!=='fast');
+    view={...active,job_id:winner.view.job,phase:'completed'};
+    for(const tab of [winner,loser,reload]){
+      await tab.refresh();
+      assert.equal(tab.locked,false);
+    }
+    assert.equal(posts,stage==='prepare'?3:4);
+  });
+}
+
+test('global B supersedes a delayed terminal lookup for A across tabs',async()=>{
+  let resolve;
+  const old={...active,phase:'completed'};
+  const next={...active,job_id:'b'.repeat(32)};
+  let view=active;
+  const first=new UpgradeSession(storage(),async job=>job?new Promise(r=>{resolve=r}):view);
+  const second=new UpgradeSession(storage(),async()=>view);
+  await first.refresh();
+  view=ready;
+  const stale=first.refresh();
+  await Promise.resolve();
+  view=next;
+  await Promise.all([second.refresh(),first.refresh()]);
+  resolve(old);
+  await stale;
+  assert.equal(first.view.job,second.view.job);
+  assert.ok(first.locked && second.locked);
+  view=failure;
+  await first.refresh();
+  view=old;
+  await first.refresh();
+  assert.equal(first.view.state.phase,flow.manual);
 });

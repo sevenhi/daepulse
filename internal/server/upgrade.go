@@ -117,7 +117,7 @@ func (a *upgradeAPI) snapshot(job string) upgradeStatus {
 	switch s.Phase {
 	case "failed_manual_required":
 		s.Hint = "请停止重试，联系管理员核验备份和面板健康后手动恢复。"
-	case "idle", "preparing", "prepared", "armed", "switching", "verifying", "rolling_back", "rollback_verifying", "boot_recovering", "completed", "rolled_back", "aborted_executor_exited", "aborted_arm_failed", "aborted_lock_timeout", "aborted_parent_not_stopped", "aborted_recovered":
+	case "idle", "preparing", "prepared", "armed", "switching", "verifying", "rolling_back", "rollback_verifying", "boot_recovering", "completed", "rolled_back", "aborted_executor_exited", "aborted_arm_failed", "aborted_lock_timeout", "aborted_parent_not_stopped", "aborted_recovered", "aborted_rejected":
 	default:
 		s.Phase = "unknown"
 	}
@@ -270,6 +270,10 @@ func (a *upgradeAPI) serve(w http.ResponseWriter, r *http.Request, action string
 		}
 	}
 	if !a.controller.accept(c.job, action, target, parts) {
+		if _, err := a.journal.observe(upgradeStatus{Job: job, Phase: "aborted_rejected"}); err != nil {
+			upgradeError(w, 503, "ERR_OPERATION_UNKNOWN")
+			return
+		}
 		upgradeError(w, 409, "ERR_BUSY")
 		return
 	}

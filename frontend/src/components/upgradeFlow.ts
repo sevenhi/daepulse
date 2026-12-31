@@ -70,7 +70,7 @@ async function post(path: string, headers: Headers, id: string, timeout: number,
 }
 
 export async function submit(action: Action, target: string, files: Files, confirm: () => boolean,
-  remember: (id: string) => void, timeout = 15000) {
+  remember: (id: string) => void, timeout?: number) {
   if (action === 'offline' && !complete(files)) return;
   if (!confirm()) return;
   const id = operationID();
@@ -83,9 +83,9 @@ export async function submit(action: Action, target: string, files: Files, confi
   }
   const headers = new Headers({'X-Upgrade-Request':'1','X-Upgrade-Action':action,
     'X-Upgrade-Target':target,'X-Operation-ID':id});
-  const prepared = await post('prepare-token', headers, id, timeout);
+  const prepared = await post('prepare-token', headers, id, timeout ?? 15000);
   headers.set('X-Confirm-Token', prepared.confirm_token);
   remember(id);
-  await post(action, headers, id, timeout, body);
+  await post(action, headers, id, timeout ?? {upgrade:60000, offline:180000, rollback:30000}[action], body);
   return id;
 }

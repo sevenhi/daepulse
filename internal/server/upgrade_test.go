@@ -30,7 +30,7 @@ func (unread) Read([]byte) (int, error) { panic("read before admission") }
 
 type fakeUpgrade struct {
 	mu               sync.Mutex
-	hold             bool
+	hold, reject     bool
 	view             upgradeStatus
 	entered, release chan struct{}
 }
@@ -43,6 +43,9 @@ func (f *fakeUpgrade) accept(job, action, target string, parts map[string][]byte
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.reject {
+		return false
+	}
 	if !f.hold {
 		f.view = upgradeStatus{Job: job, Phase: "completed"}
 	}
@@ -267,6 +270,29 @@ func TestUpgradeContract(t *testing.T) {
 		}
 	})
 
+	t.Run("rejected-operation-after-reopen", func(t *testing.T) {
+		first := prepare("upgrade")
+		mock.reject = true
+		want(send(mux, "upgrade", nil, first), 409)
+		mock.reject = false
+		fresh := http.NewServeMux()
+		s.mountUpgrade(fresh, &upgradeAPI{enabled: true, trusted: true, controller: mock, journal: &operationStore{dir}})
+		w := send(fresh, "status?job_id="+first["X-Operation-ID"], nil, first)
+		want(w, 200)
+		if !strings.Contains(w.Body.String(), "aborted_rejected") {
+			t.Fatal(w.Body.String())
+		}
+		want(send(fresh, "prepare-token", nil, first), 409)
+		next := headers("upgrade")
+		w = send(fresh, "prepare-token", nil, next)
+		want(w, 200)
+		var ticket map[string]string
+		if err := json.Unmarshal(w.Body.Bytes(), &ticket); err != nil {
+			t.Fatal(err)
+		}
+		next["X-Confirm-Token"] = ticket["confirm_token"]
+		want(send(fresh, "upgrade", nil, next), 202)
+	})
 	t.Run("lost-202-and-restart", func(t *testing.T) {
 		mock.hold = true
 		first, second := prepare("upgrade"), prepare("upgrade")

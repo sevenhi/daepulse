@@ -66,7 +66,7 @@ func (s *operationStore) update(change func(*operations) bool) (operations, erro
 }
 func finished(phase string) bool {
 	switch phase {
-	case "completed", "rolled_back", "aborted_executor_exited", "aborted_arm_failed", "aborted_lock_timeout", "aborted_parent_not_stopped", "aborted_recovered":
+	case "completed", "rolled_back", "aborted_executor_exited", "aborted_arm_failed", "aborted_lock_timeout", "aborted_parent_not_stopped", "aborted_recovered", "aborted_rejected":
 		return true
 	}
 	return false

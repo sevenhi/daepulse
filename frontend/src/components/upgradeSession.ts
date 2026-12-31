@@ -4,7 +4,7 @@ export type View = { state?: Status; job: string; busy: boolean; unknown: boolea
 const key = 'daepulse.pending-operation';
 export const initial: View = { job:'', busy:false, unknown:false, message:'' };
 
-// One instance at the application root. Only an opaque operation ID is
+// One instance at the application root. Only an opaque ID or conflict marker is
 // persisted. Cross-tab messages are invalidations, never state transitions.
 export class UpgradeSession {
   view = initial;
@@ -15,9 +15,12 @@ export class UpgradeSession {
   private listeners = new Set<() => void>();
   notify = () => {};
   constructor(private storage: Pick<Storage,'getItem'|'setItem'|'removeItem'>,
-    private read = status, private timeout = 15000) {
+    private read = status, private timeout?: number) {
     const id = storage.getItem(key);
-    if (id && /^[0-9a-f]{32}$/.test(id)) this.remember(id);
+    if (id === 'conflict') {
+      this.conflict = true;
+      this.update({unknown:true});
+    } else if (id && /^[0-9a-f]{32}$/.test(id)) this.remember(id);
   }
   subscribe = (fn:()=>void) => { this.listeners.add(fn); return () => {this.listeners.delete(fn);}; };
   snapshot = () => this.view;
@@ -42,8 +45,10 @@ export class UpgradeSession {
     if (seq !== this.sequence) return;
     if (this.conflict) {
       if (!s.job_id || s.phase === 'idle' || s.phase === 'unknown') return;
-      if (s.job_id !== this.pending && terminal(s.phase)) return;
+
       this.conflict = false;
+      this.remember(s.job_id);
+    } else if (s.job_id && s.job_id !== this.pending && !terminal(s.phase) && s.phase !== 'idle' && s.phase !== 'unknown') {
       this.remember(s.job_id);
     }
     if (this.pending) {
@@ -54,20 +59,23 @@ export class UpgradeSession {
         this.sequence++;
         this.notify();
       }
-    } else if (s.job_id && !terminal(s.phase) && s.phase !== 'idle') {
-      this.remember(s.job_id);
+
     }
     this.update({state:s,job:s.job_id,unknown:false,message:''});
+  }
+  private async query(seq:number, signal:AbortSignal) {
+    const global = await this.read('',signal);
+    this.observe(global,seq);
+    if (seq === this.sequence && this.pending && global.job_id !== this.pending &&
+        (global.phase === 'idle' || terminal(global.phase))) {
+      this.observe(await this.read(this.pending,signal),seq);
+    }
   }
   refresh = async () => {
     if (this.view.state?.phase === manual) return;
     const seq = ++this.sequence;
     try {
-      const global = await this.read('',AbortSignal.timeout(10000));
-      this.observe(global,seq);
-      if (seq === this.sequence && this.pending && global.job_id !== this.pending) {
-        this.observe(await this.read(this.pending,AbortSignal.timeout(10000)),seq);
-      }
+      await this.query(seq,AbortSignal.timeout(10000));
     } catch {
       if (seq === this.sequence) this.update({unknown:!!this.pending, message:'状态读取失败，请重新查询。'});
     }
@@ -88,8 +96,11 @@ export class UpgradeSession {
       if (error instanceof RequestFailure && [409,423].includes(error.code)) {
         // A rejected submission may belong to another active job. Only
         // authoritative status can identify it. Never broadcast a token.
+        this.sequence++;
+        this.pending = '';
+        this.storage.setItem(key,'conflict');
         this.conflict = true;
-        this.update({message:'服务端已有任务，正在核实状态。'});
+        this.update({job:'',unknown:true,message:'服务端已有任务，正在核实状态。'});
         this.notify();
         await this.refresh();
       } else if (!this.pending) {
@@ -114,9 +125,8 @@ export class UpgradeSession {
       if (signal.aborted || this.pending!==id || now()>=end) break;
       const seq=++this.sequence;
       try {
-        const s=await this.read(id,AbortSignal.timeout(Math.max(1,Math.ceil(end-now()))));
+        await this.query(seq,AbortSignal.any([signal,AbortSignal.timeout(Math.max(1,Math.ceil(end-now())))]));
         if (signal.aborted) return;
-        this.observe(s,seq);
         delay=1000;
       } catch { delay=Math.min(4000,delay*2); }
     }
