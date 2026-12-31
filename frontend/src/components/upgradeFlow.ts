@@ -11,8 +11,7 @@ export type Status = {
 
 const root = '/api/system/upgrade/';
 export const manual = 'failed_manual_required';
-const terminal = (phase: string) => ['completed', 'rolled_back', manual].includes(phase) || phase.startsWith('aborted_');
-export const retain = (old: Status | undefined, next: Status) => old?.phase === manual ? old : next;
+export const terminal = (phase: string) => ['completed', 'rolled_back', manual].includes(phase) || phase.startsWith('aborted_');
 
 export function reason(s?: Status) {
   if (!s) return '未能确认升级权限，操作已禁用。';
@@ -38,10 +37,43 @@ export async function status(job = '', signal?: AbortSignal): Promise<Status> {
   return data;
 }
 
+export class RequestFailure extends Error {
+  constructor(public stage: 'prepare' | 'execute', public code = 0) { super(stage); }
+}
+
+export function operationID() {
+  return Array.from(crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2, '0')).join('');
+}
+
+// Bound both transport and response decoding. Even a transport which ignores
+// abort must not progress from a late prepare response to an execution POST.
+async function post(path: string, headers: Headers, id: string, timeout: number, body?: FormData) {
+  const stage = path === 'prepare-token' ? 'prepare' : 'execute';
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const limit = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => { controller.abort(); reject(new RequestFailure(stage)); }, timeout);
+  });
+  try {
+    const request = async () => {
+      const response = await fetch(root + path, {method:'POST', mode:'same-origin', redirect:'error',
+        signal:controller.signal, headers:new Headers(headers), body});
+      if (response.status !== (stage === 'prepare' ? 200 : 202)) throw new RequestFailure(stage, response.status);
+      const data = await response.json();
+      if (data.job_id !== id || (stage === 'prepare' && !data.confirm_token)) throw new RequestFailure(stage);
+      return data;
+    };
+    return await Promise.race([request(), limit]);
+  } catch (e) {
+    throw e instanceof RequestFailure ? e : new RequestFailure(stage);
+  } finally { clearTimeout(timer); }
+}
+
 export async function submit(action: Action, target: string, files: Files, confirm: () => boolean,
-  remember: (id: string) => void) {
+  remember: (id: string) => void, timeout = 15000) {
   if (action === 'offline' && !complete(files)) return;
   if (!confirm()) return;
+  const id = operationID();
   let body: FormData | undefined;
   if (action === 'offline') {
     const hash = await crypto.subtle.digest('SHA-256', await files.binary!.arrayBuffer());
@@ -49,39 +81,11 @@ export async function submit(action: Action, target: string, files: Files, confi
     body = new FormData();
     for (const key of ['binary', 'manifest', 'signature'] as const) body.append(key, files[key]!, key);
   }
-  const headers = new Headers({'X-Upgrade-Request':'1','X-Upgrade-Action':action,'X-Upgrade-Target':target});
-  const post = (path: string, payload?: FormData) => fetch(root + path, {
-    method:'POST', mode:'same-origin', redirect:'error', headers: new Headers(headers), body:payload,
-  });
-  const prepared = await post('prepare-token');
-  if (!prepared.ok) throw Error('prepare');
-  const {confirm_token, job_id} = await prepared.json();
-  if (!confirm_token || !job_id) throw Error('prepare');
-  remember(job_id);
-  headers.set('X-Confirm-Token', confirm_token);
-  const response = await post(action, body);
-  if (response.status !== 202 || (await response.json()).job_id !== job_id) throw Error('submit');
-  return job_id as string;
-}
-
-export async function poll(job: string, show: (s: Status) => void, now = () => performance.now(),
-  sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms)), read = status) {
-  const until = now() + 60000;
-  let delay = 1000;
-  while (now() < until) {
-    await sleep(Math.min(delay, until - now()));
-    const left = until - now();
-    if (left <= 0) break;
-    try {
-      const s = await read(job, AbortSignal.timeout(Math.ceil(left)));
-      if (s.phase === manual) { show(s); return true; }
-      if (now() >= until) break;
-      show(s);
-      if (terminal(s.phase)) return true;
-      delay = 1000;
-    } catch {
-      delay = Math.min(4000, delay * 2);
-    }
-  }
-  return false;
+  const headers = new Headers({'X-Upgrade-Request':'1','X-Upgrade-Action':action,
+    'X-Upgrade-Target':target,'X-Operation-ID':id});
+  const prepared = await post('prepare-token', headers, id, timeout);
+  headers.set('X-Confirm-Token', prepared.confirm_token);
+  remember(id);
+  await post(action, headers, id, timeout, body);
+  return id;
 }

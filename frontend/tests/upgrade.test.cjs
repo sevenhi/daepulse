@@ -12,83 +12,136 @@ function load(file, resolve = require) {
   return mod.exports;
 }
 const flow = load('upgradeFlow.ts');
-const { UpgradeControls, RecoveryAlert } = load('UpgradeControls.tsx');
-const ready = {phase:'idle', execution_enabled:true, trust_anchor_configured:true, available_backups:[]};
+const {UpgradeControls}=load('UpgradeControls.tsx');
+const {RecoveryAlert}=load('UpgradeStatusProvider.tsx');
+const {UpgradeSession}=load('upgradeSession.ts');
+const ready={phase:'idle',execution_enabled:true,trust_anchor_configured:true,available_backups:[],job_id:''};
+const id='a'.repeat(32);
+const active={...ready,job_id:id,phase:'verifying'};
+const failure={...active,phase:flow.manual,execution_enabled:false};
+function storage(){
+  const values=new Map();
+  return {values,getItem:k=>values.get(k),setItem:(k,v)=>values.set(k,v),removeItem:k=>values.delete(k)};
+}
+function prepared(opts){
+  return Response.json({confirm_token:'private',job_id:opts.headers.get('X-Operation-ID')});
+}
 
-test('disabled by default and only local status on mount', async t => {
+test('disabled UI, root status only, cross-tab messages never carry credentials',async t=>{
   const calls=[];
-  t.mock.method(globalThis,'fetch',async (path,opts)=>{
-    calls.push([path,opts.method||'GET',opts.mode]);
-    return Response.json(ready);
+  t.mock.method(globalThis,'fetch',async(path,opts)=>{
+    calls.push([path,opts.method||'GET',opts.mode]);return Response.json(ready);
   });
   const html=renderToStaticMarkup(createElement(UpgradeControls,{canCheck:true}));
   assert.equal((html.match(/<button[^>]*disabled/g)||[]).length,3);
   assert.match(html,/操作已禁用/);
-  assert.deepEqual(calls,[]);
-  // Execute the actual mount effect under a hook harness. No browser or network.
-  const effects = [];
-  const mockReact = {useEffect: fn => effects.push(fn), useState: initial => [initial, () => {}]};
-  const mounted = load('UpgradeControls.tsx', name => name === 'react' ? mockReact : require(name));
-  mounted.UpgradeControls({canCheck:true});
-  const cleanup = effects.map(fn => fn());
-  await new Promise(resolve => setImmediate(resolve));
-  cleanup.forEach(fn => fn?.());
-  assert.deepEqual(calls,[['/api/system/upgrade/status','GET','same-origin']]);
   assert.match(flow.reason({...ready,execution_enabled:false}),/未开放/);
   assert.match(flow.reason({...ready,trust_anchor_configured:false}),/公钥/);
-  assert.equal(flow.reason(ready),'');
+  const effects=[],messages=[];
+  let channel,session;
+  globalThis.window={sessionStorage:storage(),addEventListener(){},removeEventListener(){}};
+  const old=globalThis.BroadcastChannel;
+  globalThis.BroadcastChannel=class{constructor(){channel=this}postMessage(m){messages.push(m)}close(){}};
+  t.after(()=>{delete globalThis.window;globalThis.BroadcastChannel=old});
+  const hooks={...require('react'),useEffect:fn=>effects.push(fn),useState:init=>[session=init()],useSyncExternalStore:(_,get)=>get()};
+  const provider=load('UpgradeStatusProvider.tsx',name=>name==='react'?hooks:require(name));
+  provider.UpgradeStatusProvider({authenticated:true});
+  const cleanup=effects.map(fn=>fn());
+  await new Promise(r=>setImmediate(r));
+  assert.deepEqual(calls,[['/api/system/upgrade/status','GET','same-origin']]);
+  session.notify();assert.deepEqual(messages,['refresh']);
+  channel.onmessage({data:{phase:'completed',confirm_token:'private'}});
+  await new Promise(r=>setImmediate(r));
+  assert.equal(session.view.state.phase,'idle');
+  cleanup.forEach(fn=>fn?.());
 });
 
-test('missing files and cancelled confirmation never POST; confirmation precedes ticket and submission', async t=>{
+test('missing files or cancellation send nothing; three actions bind ID before first POST',async t=>{
   const events=[];
-  t.mock.method(globalThis,'fetch',async (path,opts)=>{
+  let operation;
+  t.mock.method(globalThis,'fetch',async(path,opts)=>{
+    const job_id=opts.headers.get('X-Operation-ID');
+    assert.match(job_id,/^[a-f0-9]{32}$/);
     events.push(path);
-    assert.equal(opts.method,'POST');
-    if(path.endsWith('prepare-token'))return Response.json({confirm_token:'once',job_id:'job'});
-    assert.equal(opts.headers.get('X-Confirm-Token'),'once');
+    if(path.endsWith('prepare-token')){operation=job_id;return prepared(opts)}
+    assert.equal(operation,job_id);
+    assert.equal(opts.headers.get('X-Confirm-Token'),'private');
     if(path.endsWith('offline'))assert.deepEqual([...opts.body.keys()],['binary','manifest','signature']);
-    return Response.json({job_id:'job'},{status:202});
+    return Response.json({job_id},{status:202});
   });
-  for(const action of ['upgrade','rollback']) await flow.submit(action,'test',{},()=>false,()=>{});
   const file=new File(['abc'],'test');
   await flow.submit('offline','',{binary:file,manifest:file},()=>true,()=>{});
+  await flow.submit('upgrade','test',{},()=>false,()=>{});
   assert.deepEqual(events,[]);
   for(const action of ['upgrade','rollback','offline']){
-    const id=await flow.submit(action,'test',{binary:file,manifest:file,signature:file},
-      ()=>{events.push('confirm');return true},id=>events.push(id));
-    assert.equal(id,'job');
-    assert.deepEqual(events.splice(0),['confirm','/api/system/upgrade/prepare-token','job','/api/system/upgrade/'+action]);
+    const op=await flow.submit(action,'test',{binary:file,manifest:file,signature:file},
+      ()=>{events.push('confirm');return true},job=>events.push(job));
+    assert.deepEqual(events.splice(0),['confirm','/api/system/upgrade/prepare-token',op,'/api/system/upgrade/'+action]);
   }
 });
 
-test('reconnect uses 1,2,4 seconds and returns on completion',async()=>{
-  let ms=0;const delays=[];let tries=0;
-  const ok=await flow.poll('job',()=>{},()=>ms,async d=>{ms+=d;delays.push(d)},async job=>{
-    assert.equal(job,'job');if(++tries<3)throw Error();return {phase:'completed'};
+for(const fault of ['prepare','execute','lost202']){
+  test(fault+' locks before POST, no duplicate; reload resolves same operation',async t=>{
+    const store=storage();
+    let view=ready,posts=0;
+    const read=async()=>view;
+    const session=new UpgradeSession(store,read,15);
+    await session.refresh();
+    t.mock.method(globalThis,'fetch',async(path,opts)=>{
+      assert.ok(session.locked);posts++;
+      if(path.endsWith('prepare-token')&&fault!=='prepare')return prepared(opts);
+      if(fault==='lost202')throw Error('lost');
+      return new Promise(()=>{});
+    });
+    const run=()=>session.run('upgrade','digest',{},()=>true);
+    await Promise.all([run(),run()]);
+    assert.equal(posts,fault==='prepare'?1:2);
+    if(fault==='prepare'){
+      assert.match(session.view.message,/尚未发送执行/);assert.equal(store.values.size,0);return;
+    }
+    assert.ok(session.locked&&session.view.unknown);
+    const op=session.view.job;
+    assert.deepEqual([...store.values.values()],[op]);
+    const refreshed=new UpgradeSession(store,read);
+    await refreshed.refresh();assert.ok(refreshed.locked);
+    view={...active,phase:'completed'};await refreshed.refresh();assert.ok(refreshed.locked);
+    view={...active,job_id:op};await refreshed.refresh();assert.ok(refreshed.locked);
+    view={...view,phase:'completed'};await refreshed.refresh();assert.ok(!refreshed.locked);
+    assert.equal(posts,2);
   });
-  assert.ok(ok);assert.deepEqual(delays,[1000,2000,4000]);
+}
+
+test('1/2/4 backoff and 60s unknown retain lock until exact terminal',async()=>{
+  let ms=0,offline=false;
+  const delays=[];
+  const s=new UpgradeSession(storage(),async()=>{if(offline)throw Error();return active});
+  await s.refresh();offline=true;
+  await s.follow(new AbortController().signal,()=>ms,async d=>{delays.push(d);ms+=d});
+  assert.equal(ms,60000);assert.deepEqual(delays.slice(0,4),[1000,2000,4000,4000]);
+  assert.ok(s.locked&&s.view.unknown);
 });
 
-test('60s unknown and manual recovery are GET-only, never retry POST',async t=>{
-  let ms=0,online=false;
-  t.mock.method(globalThis,'fetch',async(path,opts)=>{
-    assert.equal(path,'/api/system/upgrade/status?job_id=job');
-    assert.equal(opts.method||'GET','GET');
-    if(!online)throw Error('offline');
-    return Response.json({...ready,job_id:'job',phase:flow.manual,execution_enabled:false});
+for(const code of [409,423]){
+  test(code+' refreshes root and keeps manual alert across stale replies and idle',async t=>{
+    let view=ready;
+    const s=new UpgradeSession(storage(),async()=>view);
+    await s.refresh();
+    t.mock.method(globalThis,'fetch',async()=>{view=failure;return new Response(null,{status:code})});
+    await s.run('upgrade','digest',{},()=>true);
+    view=ready;await s.refresh();
+    assert.ok(s.locked);assert.equal(s.view.state.phase,flow.manual);
+    const html=renderToStaticMarkup(createElement(RecoveryAlert,{state:s.view.state}));
+    assert.match(html,/role="alert"/);assert.match(html,/text-red-800/);assert.doesNotMatch(html,/button/);
   });
-  assert.equal(await flow.poll('job',()=>{},()=>ms,async d=>{ms+=d}),false);
-  assert.equal(ms,60000);
-  online=true;
-  const failure=await flow.status('job');
-  const retained = flow.retain(failure,ready);
-  assert.equal(retained,failure);
-  const alert = renderToStaticMarkup(createElement(RecoveryAlert,{state:retained}));
-  assert.match(alert,/role="alert"/);
-  assert.match(alert,/text-red-800/);
-  assert.match(alert,/需要人工恢复/);
-  assert.match(flow.reason(failure),/人工恢复/);
-  let reads=0;
-  assert.ok(await flow.poll('job',()=>{},()=>ms,async d=>{ms+=d},async()=>{reads++;return failure}));
-  assert.equal(reads,1);
+}
+test('late completed response cannot unlock a newer active snapshot',async()=>{
+  let resolve;
+  const s=new UpgradeSession(storage(),async()=>active);
+  await s.refresh();
+  s.read=()=>new Promise(r=>{resolve=r});
+  const stale=s.refresh();
+  s.read=async()=>active;
+  await s.refresh();
+  resolve({...active,phase:'completed'});await stale;
+  assert.ok(s.locked);assert.equal(s.view.state.phase,'verifying');
 });
