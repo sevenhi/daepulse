@@ -378,11 +378,20 @@ var sharedHTTPClient = &http.Client{
 }
 
 func (e *VMRealEnv) httpGet(path string) reply {
+	t0 := time.Now()
 	req, err := http.NewRequest("GET", "http://"+e.Addr+path, nil)
 	if err != nil {
 		return reply{Code: 0}
 	}
 	resp, err := sharedHTTPClient.Do(req)
+	if f, ferr := os.OpenFile(e.Dir+"/.http.log", os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600); ferr == nil {
+		if err != nil {
+			fmt.Fprintf(f, "httpGet %s ERR=%v dt=%v\n", path, err, time.Since(t0))
+		} else {
+			fmt.Fprintf(f, "httpGet %s status=%d dt=%v\n", path, resp.StatusCode, time.Since(t0))
+		}
+		f.Close()
+	}
 	if err != nil {
 		return reply{Code: 0}
 	}
