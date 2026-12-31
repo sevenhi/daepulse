@@ -602,7 +602,7 @@ func (w *VMMachine) ExpectedLive() (string, string, string) {
 		p = s.Old
 	}
 	if s.Phase.open() {
-		return s.Phase.String(), p.Version, ""
+		return string(s.Phase), p.Version, ""
 	}
-	return s.Phase.String(), p.Version, p.SHA
+	return string(s.Phase), p.Version, p.SHA
 }
