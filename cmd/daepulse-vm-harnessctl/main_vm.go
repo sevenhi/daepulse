@@ -436,7 +436,7 @@ func doAdmit(dir, action, sha, job, extra string) error {
 		"token": opt.Token, "action": action, "target_sha": sha, "job_id": job,
 		"backup_sha": opt.BackupSHA, "origin": opt.Origin, "auth": opt.Auth, "session": "vm-session",
 	})
-	client := &http.Client{Timeout: 45 * time.Second}
+	client := &http.Client{Timeout: 110 * time.Second}
 	resp, err := client.Post("http://"+addr+"/__admin/admit", "application/json", bytes.NewReader(payload))
 	if err != nil {
 		return err
