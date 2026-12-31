@@ -114,6 +114,10 @@ func (p *PanelServer) doAdmin(r AdminRequest) AdminResponse {
 		ob := p.Env.Observe()
 		extra := fmt.Sprintf(" parent=%v/%v obs.Panel=%v/%v obsSHA=%s curSHA=%s obsExe=%+v liveExe=%+v obsBaseEq=%v daeHealthy=%v",
 			parent.PID, parent.Ticks, ob.Panel.PID, ob.Panel.Ticks, ob.SHA, curProof.SHA, ob.Exe, m.LiveFileID(), ob.Base == baselineOfLiveEnv(p), ob.DaeHealthy)
+		_, lid, _ := m.ReadLiveSHA()
+		sr, serr := m.State()
+		_ = sr
+		extra += fmt.Sprintf(" mReadId=%+v phase=%v serr=%v", sr.Phase, lid, serr)
 		body += extra
 	}
 	resp := AdminResponse{Status: code, Body: body, Phase: phase, JobID: job}
