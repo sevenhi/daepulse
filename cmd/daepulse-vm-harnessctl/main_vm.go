@@ -58,6 +58,75 @@ func run(args []string) error {
 		return doPack(*base, *keyFile)
 	case "init":
 		return doInit(*base, *dir, *keyFile)
+	case "ack-test":
+		// Test real acknowledge() handshake against current vault phase.
+		// -extra {"job":"...","nonce":"...","uuid":"...","pid":123}
+		var spec struct {
+			Job, Nonce, UUID string
+			PID              int
+		}
+		_ = json.Unmarshal([]byte(*extraJSON), &spec)
+		m, err := openM(*dir)
+		if err != nil {
+			return err
+		}
+		defer m.Close()
+		pid := spec.PID
+		if pid == 0 {
+			pid = os.Getpid()
+		}
+		p, _ := upgrade.VMProcProcess(pid)
+		a := upgrade.VMAck{Job: spec.Job, Nonce: spec.Nonce, Worker: upgrade.VMExecutor{Proc: p, UUID: spec.UUID}}
+		err = m.Acknowledge(a)
+		fmt.Printf(`{"ack_err":%q}`+"\n", errString(err))
+		return nil
+	case "statfs":
+		fd, err := syscall.Open(*dir, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
+		if err != nil {
+			return err
+		}
+		defer syscall.Close(fd)
+		free, total, dev, err := upgrade.VMStatfs(fd)
+		if err != nil {
+			return err
+		}
+		var fst syscall.Stat_t
+		_ = syscall.Fstat(fd, &fst)
+		fmt.Printf(`{"free":%d,"total":%d,"st_dev":%d,"dir_dev":%d}`+"\n", free, total, dev, fst.Dev)
+		return nil
+	case "lock-info":
+		st, err := os.Lstat(filepath.Join(*dir, "upgrade.lock"))
+		if err != nil {
+			return err
+		}
+		var nlink uint64
+		if sys, ok := st.Sys().(*syscall.Stat_t); ok {
+			nlink = uint64(sys.Nlink)
+		}
+		m, merr := openM(*dir)
+		busy := false
+		if merr == nil {
+			busy = m.LockBusy()
+			m.Close()
+		}
+		fmt.Printf(`{"is_symlink":%v,"nlink":%d,"mode":"%s","busy":%v}`+"\n", st.Mode()&os.ModeSymlink != 0, nlink, st.Mode().Perm(), busy)
+		return nil
+	case "seal-info":
+		// Read whether negative seal marker failed-<nonce> exists on disk.
+		sst, _ := os.ReadFile(filepath.Join(*dir, "upgrade-state.json"))
+		_ = sst
+		m, err := openM(*dir)
+		if err != nil {
+			return err
+		}
+		defer m.Close()
+		s, err := m.State()
+		if err != nil {
+			return err
+		}
+		_, serr := os.Stat(filepath.Join(*dir, "failed-"+s.Nonce))
+		fmt.Printf(`{"nonce":"%s","phase":"%s","sealed":%v}`+"\n", s.Nonce, s.Phase, serr == nil)
+		return nil
 	case "admit", "rollback":
 		act := "upgrade"
 		if sub == "rollback" {
@@ -384,3 +453,10 @@ func copyFile(src, dst string, mode os.FileMode) error {
 }
 
 var _ = syscall.Getpid
+
+func errString(e error) string {
+	if e == nil {
+		return ""
+	}
+	return e.Error()
+}
