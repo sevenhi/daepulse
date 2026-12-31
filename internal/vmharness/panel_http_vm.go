@@ -3,11 +3,11 @@
 package vmharness
 
 import (
-	"os"
 	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"os"
 	"strings"
 
 	upgrade "github.com/sevenhi/daepulse/internal/upgrade"
@@ -110,16 +110,6 @@ func (p *PanelServer) doAdmin(r AdminRequest) AdminResponse {
 	if aerr != nil {
 		body += " err:" + aerr.Error()
 	}
-	if code != 202 {
-		ob := p.Env.Observe()
-		extra := fmt.Sprintf(" parent=%v/%v obs.Panel=%v/%v obsSHA=%s curSHA=%s obsExe=%+v liveExe=%+v obsBaseEq=%v daeHealthy=%v",
-			parent.PID, parent.Ticks, ob.Panel.PID, ob.Panel.Ticks, ob.SHA, curProof.SHA, ob.Exe, m.LiveFileID(), ob.Base == baselineOfLiveEnv(p), ob.DaeHealthy)
-		_, lid, _ := m.ReadLiveSHA()
-		sr, serr := m.State()
-		_ = sr
-		extra += fmt.Sprintf(" lockerr=%s mReadId=%+v phase=%v serr=%v", m.DiagLockErr(), lid, sr.Phase, serr)
-		body += extra
-	}
 	resp := AdminResponse{Status: code, Body: body, Phase: phase, JobID: job}
 	if code == 202 {
 		var parsed struct {
@@ -164,8 +154,6 @@ func (p *PanelServer) binaryForProof(pr upgrade.VMProof) []byte {
 func readFileBytes(path string) ([]byte, error) {
 	return os.ReadFile(path)
 }
-
-
 
 func (p *PanelServer) assetsForSHA(sha string) map[string][]byte {
 	for v, pr := range p.Proofs {

@@ -9,7 +9,6 @@ import (
 	"errors"
 	"net/http"
 	"os"
-	"strconv"
 	"path/filepath"
 	"sync"
 	"syscall"
@@ -27,13 +26,13 @@ var (
 )
 
 const (
-	VMPhaseIdle      = string(idle)
-	VMPhaseComplete  = string(complete)
-	VMPhaseRolled    = string(rolled)
-	VMPhaseManual    = string(manual)
-	VMModeLockName   = lockName
-	VMStateName      = stateName
-	VMOrigin         = origin
+	VMPhaseIdle     = string(idle)
+	VMPhaseComplete = string(complete)
+	VMPhaseRolled   = string(rolled)
+	VMPhaseManual   = string(manual)
+	VMModeLockName  = lockName
+	VMStateName     = stateName
+	VMOrigin        = origin
 )
 
 func VMOriginAddr() string { return origin }
@@ -101,29 +100,31 @@ type LocatorExport = locator
 type VMReply = reply
 
 type VMState struct {
-	Phase             string
-	Resume            string
-	Job, Nonce, Action string
-	Worker            VMExecutor
-	Parent            VMProcess
-	Started           VMProcess
-	Attempts          int
-	History           []string
+	Phase                       string
+	Resume                      string
+	Job, Nonce, Action          string
+	Worker                      VMExecutor
+	Parent                      VMProcess
+	Started                     VMProcess
+	Attempts                    int
+	History                     []string
 	Until, StopAfter, BootUntil time.Time
-	LiveSHA           string
-	NextSHA           string
-	OldSHA            string
-	OldVersion        string
-	NextVersion       string
+	LiveSHA                     string
+	NextSHA                     string
+	OldSHA                      string
+	OldVersion                  string
+	NextVersion                 string
 }
 
-func toProc(p process) VMProcess { return VMProcess{p.Boot, p.PID, p.Ticks} }
+func toProc(p process) VMProcess   { return VMProcess{p.Boot, p.PID, p.Ticks} }
 func fromProc(p VMProcess) process { return process{p.Boot, p.PID, p.Ticks} }
 
 func fromBase(b VMBaseline) baseline { return baseline{fromProc(b.Dae), b.Config, b.Listen} }
 func toBase(b baseline) VMBaseline   { return VMBaseline{toProc(b.Dae), b.Config, b.Listen} }
 func fromExec(x VMExecutor) executor { return executor{fromProc(x.Proc), x.UUID} }
-func toExec(x executor) VMExecutor   { return VMExecutor{VMProcess{x.Proc.Boot, x.Proc.PID, x.Proc.Ticks}, x.UUID} }
+func toExec(x executor) VMExecutor {
+	return VMExecutor{VMProcess{x.Proc.Boot, x.Proc.PID, x.Proc.Ticks}, x.UUID}
+}
 
 type VMEnv interface {
 	Now() time.Time
@@ -142,18 +143,21 @@ type VMEnv interface {
 
 type vmEnvAdapter struct{ E VMEnv }
 
-func (a vmEnvAdapter) now() time.Time                      { return a.E.Now() }
-func (a vmEnvAdapter) advance(d time.Duration)             { a.E.Advance(d) }
-func (a vmEnvAdapter) alive(p process) bool                { return a.E.Alive(toProc(p)) }
-func (a vmEnvAdapter) upgrader(x executor) bool            { return a.E.Upgrader(toExec(x)) }
-func (a vmEnvAdapter) launch(j, n string) ack              { r := a.E.Launch(j, n); return ack{r.Job, r.Nonce, fromExec(r.Worker)} }
+func (a vmEnvAdapter) now() time.Time           { return a.E.Now() }
+func (a vmEnvAdapter) advance(d time.Duration)  { a.E.Advance(d) }
+func (a vmEnvAdapter) alive(p process) bool     { return a.E.Alive(toProc(p)) }
+func (a vmEnvAdapter) upgrader(x executor) bool { return a.E.Upgrader(toExec(x)) }
+func (a vmEnvAdapter) launch(j, n string) ack {
+	r := a.E.Launch(j, n)
+	return ack{r.Job, r.Nonce, fromExec(r.Worker)}
+}
 func (a vmEnvAdapter) stop(p process, d time.Duration) bool { return a.E.Stop(toProc(p), d) }
-func (a vmEnvAdapter) quiet() bool                         { return a.E.Quiet() }
-func (a vmEnvAdapter) supervisedWithoutPendingStop() bool  { return a.E.SupervisedWithoutPendingStop() }
+func (a vmEnvAdapter) quiet() bool                          { return a.E.Quiet() }
+func (a vmEnvAdapter) supervisedWithoutPendingStop() bool   { return a.E.SupervisedWithoutPendingStop() }
 func (a vmEnvAdapter) start(p proof, id fileID) bool {
 	return a.E.Start(VMProof{p.Raw, p.Sig, p.Version, p.SHA, p.Commit}, id)
 }
-func (a vmEnvAdapter) instance() process       { return fromProc(a.E.Instance()) }
+func (a vmEnvAdapter) instance() process          { return fromProc(a.E.Instance()) }
 func (a vmEnvAdapter) baseline() (baseline, bool) { b, ok := a.E.Baseline(); return fromBase(b), ok }
 func (a vmEnvAdapter) observe() sample {
 	o := a.E.Observe()
@@ -309,7 +313,7 @@ func syscallOpenLock(dirfd int, dirpath string) (*os.File, fileID, error) {
 	return f, fileID{st.Dev, st.Ino}, nil
 }
 
-func (w *VMMachine) Close() { w.v.close() }
+func (w *VMMachine) Close()      { w.v.close() }
 func (w *VMMachine) Dir() string { return w.v.dir.Name() }
 
 func fromProof(p VMProof) proof { return proof{p.Raw, p.Sig, p.Version, p.SHA, p.Commit} }
@@ -332,7 +336,9 @@ func (w *VMMachine) Admit(ctx context.Context, r VMRequest) (int, string, string
 	}, rec)
 	_ = http.StatusOK
 	_ = code
-	if rec.code == 0 { rec.code = code }
+	if rec.code == 0 {
+		rec.code = code
+	}
 	return rec.code, rec.body, rec.header.Get("Content-Type"), nil
 }
 
@@ -368,9 +374,9 @@ func (w *VMMachine) Execute(a VMAck) error {
 func (w *VMMachine) Recover(job string, x VMExecutor) error {
 	return w.m.recover(job, fromExec(x))
 }
-func (w *VMMachine) Watch() error { return w.m.watch() }
+func (w *VMMachine) Watch() error                        { return w.m.watch() }
 func (w *VMMachine) Supervise(ctx context.Context) error { return w.m.supervise(ctx) }
-func (w *VMMachine) ObserveParent(job string) error { return w.m.observeParent(job) }
+func (w *VMMachine) ObserveParent(job string) error      { return w.m.observeParent(job) }
 func (w *VMMachine) Startup(expected VMProof, deadline time.Time) error {
 	return w.m.startup(fromProof(expected), deadline)
 }
@@ -519,11 +525,8 @@ func (w *VMMachine) SetWorkerSpawner(upx, dir string, keys, recKeys []ed25519.Pu
 		}
 		defer sub.close()
 		cm := &machine{v: sub, env: w.m.env}
-		_, e := cm.acknowledge(a)
-		if e != nil {
-			_ = os.WriteFile(loc.Path+"/dispatch-err.txt", []byte("acknowledge: "+e.Error()), 0600)
-		}
-		return e
+		_, aerr := cm.acknowledge(a)
+		return aerr
 	}
 }
 
@@ -588,13 +591,6 @@ func (w *VMMachine) InstallInitialPanel(bin []byte) error {
 	return e
 }
 
-func (w *VMMachine) DiagLockErr() string {
-	f, e := w.v.lock()
-	if e != nil { return e.Error() }
-	defer f.Close()
-	return "OK"
-}
-
 func (w *VMMachine) EnterBarrier() (func(), error) { return w.m.enter() }
 func (w *VMMachine) ExpectedLive() (string, string, string) {
 	s, e := w.v.load()
@@ -610,27 +606,3 @@ func (w *VMMachine) ExpectedLive() (string, string, string) {
 	}
 	return string(s.Phase), p.Version, p.SHA
 }
-
-func (w *VMMachine) DiagUpgrader(a VMAck) (bool, string) {
-	p := a.Worker.Proc
-	exe := procExePath(int(p.PID))
-	alive := w.m.env.alive(fromProc(p))
-	up := w.m.env.upgrader(fromExec(a.Worker))
-	return up, "exe=" + exe + " alive=" + boolStr(alive)
-}
-func boolStr(b bool) string { if b { return "true" }; return "false" }
-
-func (w *VMMachine) DebugLoad() string {
-	b, id, e := w.v.read(stateName, 0600)
-	mark, lock, lerr := w.v.read(lockName, 0600)
-	return "readErr=" + errStr(e) + " lockReadErr=" + errStr(lerr) +
-		" markEqWitness=" + boolStr(string(mark) == string(witness(id, b))) +
-		" lockEqLockID=" + boolStr(lock == w.v.lockID) +
-		" pendingExists=" + boolStr(pendingExists(w.v, mark)) + " len=" + itoa(len(b))
-}
-func pendingExists(v *vault, mark []byte) bool {
-	_, _, err := v.read("pending-"+string(mark), 0600)
-	return !errors.Is(err, syscall.ENOENT)
-}
-func errStr(e error) string { if e == nil { return "nil" }; return e.Error() }
-func itoa(n int) string { return strconv.Itoa(n) }

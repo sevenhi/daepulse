@@ -4,13 +4,13 @@ package main
 
 import (
 	"context"
+	"crypto/ed25519"
 	"encoding/json"
 	"flag"
 	"fmt"
 	"os"
 	"path/filepath"
 	"syscall"
-	"crypto/ed25519"
 	"time"
 
 	"github.com/sevenhi/daepulse/internal/upgrade"
@@ -161,7 +161,6 @@ func harnessMain(args []string) error {
 			return err
 		}
 		defer m.Close()
-		fmt.Println("DEBUGLOAD", m.DebugLoad())
 		s, err := m.State()
 		if err != nil {
 			return err
@@ -198,7 +197,7 @@ func pubKeys() []ed25519.PublicKey {
 }
 
 func newRealEnv(dir string) *upgrade.VMRealEnv {
-	return upgrade.NewVMRealEnv(dir, "127.0.0.1:8765", "127.0.0.1:9527", "/usr/libexec/daepulse-upgrader")
+	return upgrade.NewVMRealEnv(dir, "127.0.0.1:8765", "127.0.0.1:9527", filepath.Join(dir, "upgrader"))
 }
 
 func openTaggedMachine(dir string, env *upgrade.VMRealEnv) (*upgrade.VMMachine, error) {

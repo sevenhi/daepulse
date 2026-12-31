@@ -133,7 +133,7 @@ func mimeFor(path string) string {
 type PanelServer struct {
 	Cfg     *Config
 	Dir     string
-	Proofs  map[string]upgrade.VMProof // version -> signed proof
+	Proofs  map[string]upgrade.VMProof   // version -> signed proof
 	Assets  map[string]map[string][]byte // version -> path -> bytes
 	Keys    []ed25519.PublicKey
 	RecKeys []ed25519.PublicKey
@@ -193,24 +193,26 @@ func portNum(addr string) int {
 // panelEnv adapts PanelServer to VMEnv (used when panel itself calls recover/watch).
 type panelEnv struct{ Panel *PanelServer }
 
-func (e *panelEnv) Now() time.Time               { return upgrade.VMMonoNow() }
-func (e *panelEnv) Advance(d time.Duration)      { time.Sleep(d) }
+func (e *panelEnv) Now() time.Time                 { return upgrade.VMMonoNow() }
+func (e *panelEnv) Advance(d time.Duration)        { time.Sleep(d) }
 func (e *panelEnv) Alive(p upgrade.VMProcess) bool { return vmAlive(p) }
 func (e *panelEnv) Upgrader(x upgrade.VMExecutor) bool {
-	return vmAlive(x.Proc) && strings.Contains(procExe(int(x.Proc.PID)), "daepulse-upgrader")
+	return e.Panel.Env.Upgrader(x)
 }
 func (e *panelEnv) Launch(job, nonce string) upgrade.VMAck { return e.Panel.Env.Launch(job, nonce) }
 func (e *panelEnv) Stop(p upgrade.VMProcess, t time.Duration) bool {
 	return e.Panel.Env.Stop(p, t)
 }
 func (e *panelEnv) Quiet() bool { return e.Panel.Env.Quiet() }
-func (e *panelEnv) SupervisedWithoutPendingStop() bool { return e.Panel.Env.SupervisedWithoutPendingStop() }
+func (e *panelEnv) SupervisedWithoutPendingStop() bool {
+	return e.Panel.Env.SupervisedWithoutPendingStop()
+}
 func (e *panelEnv) Start(p upgrade.VMProof, id upgradeFileID) bool {
 	return e.Panel.Env.Start(p, id)
 }
-func (e *panelEnv) Instance() upgrade.VMProcess { return e.Panel.Env.Instance() }
+func (e *panelEnv) Instance() upgrade.VMProcess          { return e.Panel.Env.Instance() }
 func (e *panelEnv) Baseline() (upgrade.VMBaseline, bool) { return e.Panel.Env.Baseline() }
-func (e *panelEnv) Observe() upgrade.VMSample { return e.Panel.Env.Observe() }
+func (e *panelEnv) Observe() upgrade.VMSample            { return e.Panel.Env.Observe() }
 
 type upgradeFileID = upgrade.FileIDExport
 
