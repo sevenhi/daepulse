@@ -151,14 +151,26 @@ func vmFstatat(dirfd int, path string, st *syscall.Stat_t) error {
 
 func init() {
 	lockSafetyCheck = func(f *os.File) error {
-		if err := EnsureParentChain(filepath.Dir(f.Name())); err != nil {
-			return err
+		name := f.Name()
+		if !filepath.IsAbs(name) {
+			// vault.open sets relative Name; read actual path from /proc/self/fdinfo.
+			info, rerr := os.ReadFile(fmt.Sprintf("/proc/self/fdinfo/%d", f.Fd()))
+			if rerr == nil {
+				for _, ln := range strings.Split(string(info), "\n") {
+					if strings.HasPrefix(ln, "Name:") {
+						name = strings.TrimSpace(strings.TrimPrefix(ln, "Name:"))
+					}
+				}
+			}
+		}
+		if !filepath.IsAbs(name) || EnsureParentChain(filepath.Dir(name)) != nil {
+			return errors.New("lock parent chain untrusted")
 		}
 		var fst, lst syscall.Stat_t
 		if syscall.Fstat(int(f.Fd()), &fst) != nil {
 			return errors.New("lock fstat failed")
 		}
-		if vmFstatat(-100, f.Name(), &lst) != nil {
+		if vmFstatat(-100, name, &lst) != nil {
 			return errors.New("lock fstatat failed")
 		}
 		if fst.Dev != lst.Dev || fst.Ino != lst.Ino || fst.Nlink != 1 || lst.Mode&syscall.S_IFMT != syscall.S_IFREG {
