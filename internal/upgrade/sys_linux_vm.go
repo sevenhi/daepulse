@@ -44,7 +44,9 @@ func VerifyHarnessSentinel() error {
 
 // EnsureParentChain walks every component of an absolute directory path from
 // '/' and verifies each is owned by uid 0 and not group/world-writable.
-func EnsureParentChain(path string) error {
+func EnsureParentChain(path string) error { return parentChainErr(path) }
+
+func parentChainErr(path string) error {
 	clean := filepath.Clean(path)
 	if !strings.HasPrefix(clean, "/") {
 		return errors.New("path must be absolute")
@@ -163,8 +165,11 @@ func init() {
 				}
 			}
 		}
-		if !filepath.IsAbs(name) || EnsureParentChain(filepath.Dir(name)) != nil {
-			return errors.New("lock parent chain untrusted")
+		if !filepath.IsAbs(name) {
+			return fmt.Errorf("not abs: %q", name)
+		}
+		if err := parentChainErr(filepath.Dir(name)); err != nil {
+			return fmt.Errorf("chain %s: %v", filepath.Dir(name), err)
 		}
 		var fst, lst syscall.Stat_t
 		if syscall.Fstat(int(f.Fd()), &fst) != nil {
