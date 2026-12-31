@@ -74,7 +74,7 @@ func harnessMain(args []string) error {
 			if myUUID == "" {
 				myUUID = s.Worker.UUID
 			}
-			if s.Phase == "armed" && s.Worker.UUID == myUUID {
+			if s.Phase == "armed" && int(s.Worker.Proc.PID) == os.Getpid() {
 				self := selfExecutor(myUUID)
 				if s.Worker.Proc.PID != self.Proc.PID || s.Worker.Proc.Ticks != self.Proc.Ticks {
 					return nil

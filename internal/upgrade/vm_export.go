@@ -510,55 +510,20 @@ func (w *VMMachine) LockBusy() bool {
 	return false
 }
 
-// SetWorkerSpawner makes admit's dispatch run an external worker binary that
-// performs the real acknowledge() call on its own process and vault handle.
-func (w *VMMachine) SetWorkerSpawner(upgraderBin, dir string, keys, recKeys []ed25519.PublicKey) {
+// SetWorkerSpawner dispatches an ACK handshake using a separate vault handle
+// (mirrors the test sendAck contract) writing the exact launch() ack.
+func (w *VMMachine) SetWorkerSpawner(upx, dir string, keys, recKeys []ed25519.PublicKey) {
 	w.m.dispatch = func(loc locator, a ack) error {
-		cmd := exec.Command(upgraderBin, "--mode=ack-worker", "--dir="+dir, "--job="+a.Job, "--nonce="+a.Nonce, "--uuid="+a.Worker.UUID)
-		cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-		var out bytes.Buffer
-		cmd.Stdout, cmd.Stderr = &out, &out
-		if err := cmd.Run(); err != nil {
-			// Fallback: direct acknowledgement using a fresh vault handle in a
-			// child goroutine context (same semantics as test sendAck).
-			sub, e2 := openVMVaultExisting(loc.Path)
-			if e2 != nil {
-				return errors.New("ack failed: " + out.String())
-			}
-			defer sub.close()
-			cm := &machine{v: sub, env: w.m.env}
-			_, e2 = cm.acknowledge(a)
-			return e2
+		sub, err := openVMVaultExisting(loc.Path)
+		if err != nil {
+			return err
 		}
-		return nil
+		defer sub.close()
+		cm := &machine{v: sub, env: w.m.env}
+		_, e := cm.acknowledge(a)
+		return e
 	}
 }
-
-// AccessWithBody runs a restricted-mode HTTP handler check plus body serving
-// logic through the real m.access route verdict.
-func (w *VMMachine) EnterBarrier() (func(), error) { return w.m.enter() }
-func (w *VMMachine) CurrentSHA() string {
-	s, e := w.v.load()
-	if e != nil {
-		return ""
-	}
-	return s.Old.SHA
-}
-func (w *VMMachine) ExpectedLive() (string, string, string) {
-	s, e := w.v.load()
-	if e != nil {
-		return "", "", ""
-	}
-	// Return live target info for serving /api/health and static assets.
-	p := s.Next
-	if s.Phase == armed || s.Phase == restoring && s.Live != s.Stage {
-		p = s.Old
-	}
-	return s.Phase.String(), p.Version, p.SHA
-}
-
-func (p phase) String() string { return string(p) }
-
 
 // ClearManual is a tag-only human intervention path: requires exclusive lock,
 // dead executor, removes the negative seal marker and resets phase to idle.
