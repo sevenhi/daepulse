@@ -120,25 +120,6 @@ func currentMonoNS() (int64, string) {
 	return ns, boot
 }
 
-func init() {
-	vaultDirPerm = func(st syscall.Stat_t) bool { return st.Uid == 0 && st.Mode&0022 == 0 }
-	monoNow = func() time.Time {
-		ns, _ := currentMonoNS()
-		monoMu.Lock()
-		off := monoWallOff
-		monoMu.Unlock()
-		return time.Unix(0, ns+off)
-	}
-	clockBootID = readBootID
-	monoOffset = func() time.Duration {
-		_, _ = currentMonoNS()
-		monoMu.Lock()
-		defer monoMu.Unlock()
-		return time.Duration(monoWallOff)
-	}
-}
-
-// vmFstatat is a tiny helper to keep syscall interface explicit.
 func vmFstatat(dirfd int, path string, st *syscall.Stat_t) error {
 	p, err := syscall.BytePtrFromString(path)
 	if err != nil {
@@ -152,36 +133,37 @@ func vmFstatat(dirfd int, path string, st *syscall.Stat_t) error {
 }
 
 func init() {
-	lockSafetyCheck = func(f *os.File) error {
-		name := f.Name()
-		if !filepath.IsAbs(name) {
-			// vault.open sets relative Name; read actual path from /proc/self/fdinfo.
-			info, rerr := os.ReadFile(fmt.Sprintf("/proc/self/fdinfo/%d", f.Fd()))
-			if rerr == nil {
-				for _, ln := range strings.Split(string(info), "\n") {
-					if strings.HasPrefix(ln, "Name:") {
-						name = strings.TrimSpace(strings.TrimPrefix(ln, "Name:"))
-					}
-				}
-			}
-		}
-		if !filepath.IsAbs(name) {
-			return fmt.Errorf("not abs: %q", name)
-		}
-		if err := parentChainErr(filepath.Dir(name)); err != nil {
-			return fmt.Errorf("chain %s: %v", filepath.Dir(name), err)
+	vaultDirPerm = func(st syscall.Stat_t) bool { return st.Uid == 0 && st.Mode&0022 == 0 }
+	lockSafetyCheck = func(f, dir *os.File) error {
+		dirName := dir.Name()
+		if !filepath.IsAbs(dirName) || parentChainErr(dirName) != nil {
+			return errors.New("lock parent chain untrusted")
 		}
 		var fst, lst syscall.Stat_t
 		if syscall.Fstat(int(f.Fd()), &fst) != nil {
 			return errors.New("lock fstat failed")
 		}
-		if vmFstatat(-100, name, &lst) != nil {
-			return errors.New("lock fstatat failed")
+		if err := vmFstatat(int(dir.Fd()), lockName, &lst); err != nil {
+			return errors.New("lock fstatat via dirfd failed")
 		}
 		if fst.Dev != lst.Dev || fst.Ino != lst.Ino || fst.Nlink != 1 || lst.Mode&syscall.S_IFMT != syscall.S_IFREG {
 			return errors.New("lock identity mismatch")
 		}
 		return nil
+	}
+	monoNow = func() time.Time {
+		ns, _ := currentMonoNS()
+		monoMu.Lock()
+		off := monoWallOff
+		monoMu.Unlock()
+		return time.Unix(0, ns+off)
+	}
+	clockBootID = readBootID
+	monoOffset = func() time.Duration {
+		_, _ = currentMonoNS()
+		monoMu.Lock()
+		defer monoMu.Unlock()
+		return time.Duration(monoWallOff)
 	}
 }
 

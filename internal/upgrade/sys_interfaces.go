@@ -13,7 +13,7 @@ var vaultDirPerm = func(st syscall.Stat_t) bool {
 	return st.Mode&0777 == 0700 && st.Uid == uint32(os.Geteuid())
 }
 
-var lockSafetyCheck = func(*os.File) error { return nil }
+var lockSafetyCheck = func(f, dir *os.File) error { return nil }
 
 // monoNow returns a timestamp suitable for lease/timeout comparisons within
 // one boot. Default keeps wall-clock time.Now.

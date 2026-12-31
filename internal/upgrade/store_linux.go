@@ -96,7 +96,7 @@ func (v *vault) acquire(mode int) (*os.File, error) {
 		f.Close()
 		return nil, busy
 	}
-	if e := lockSafetyCheck(f); e != nil {
+	if e := lockSafetyCheck(f, v.dir); e != nil {
 		f.Close()
 		return nil, e
 	}
