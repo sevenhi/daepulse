@@ -23,17 +23,17 @@ type AssetBundle struct {
 }
 
 type BundleMeta struct {
-	OldVersion string
+	OldVersion  string
 	NextVersion string
-	OldProof   upgrade.VMProof
-	NextProof  upgrade.VMProof
-	OldBinFile string
+	OldProof    upgrade.VMProof
+	NextProof   upgrade.VMProof
+	OldBinFile  string
 	NextBinFile string
-	OldWeb     map[string]string
-	NextWeb    map[string]string
-	AssetsOld  map[string][]byte
-	AssetsNext map[string][]byte
-	Config     Config
+	OldWeb      map[string]string
+	NextWeb     map[string]string
+	AssetsOld   map[string][]byte
+	AssetsNext  map[string][]byte
+	Config      Config
 }
 
 func BundleMetaPath(dir string) string { return filepath.Join(dir, "bundle.json") }
@@ -78,6 +78,10 @@ func NewPanelServerFromMeta(dir string) (*PanelServer, string, error) {
 // built via go build -overlay as ./cmd/daepulse, its ELF provenance matches
 // path github.com/sevenhi/daepulse/cmd/daepulse.
 func RunPanelMain() {
+	// Fuse MUST run before flag.Parse: --help under FlagSet/ExitOnError exits 0
+	// and must never bypass the sentinel check.
+	CheckSentinelAndDie()
+
 	// Allow custom args after --serve when spawned by state machine env.Start.
 	dirFlag := flag.String("dir", DefaultBaseDir+"/vault", "vault directory")
 	addrFlag := flag.String("addr", "", "listen address")
@@ -85,8 +89,6 @@ func RunPanelMain() {
 	serveFlag := flag.Bool("serve", false, "serve mode")
 	flag.Parse()
 	_ = serveFlag
-
-	CheckSentinelAndDie()
 	// When spawned by vault rename, executable path is <dir>/panel, so --dir may
 	// default to filepath.Dir(os.Executable()).
 	dir := *dirFlag
