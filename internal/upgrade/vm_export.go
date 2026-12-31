@@ -590,3 +590,19 @@ func (w *VMMachine) DiagLockErr() string {
 	defer f.Close()
 	return "OK"
 }
+
+func (w *VMMachine) EnterBarrier() (func(), error) { return w.m.enter() }
+func (w *VMMachine) ExpectedLive() (string, string, string) {
+	s, e := w.v.load()
+	if e != nil {
+		return "", "", ""
+	}
+	p := s.Next
+	if s.Phase == armed || s.Phase == restoring && s.Live != s.Stage {
+		p = s.Old
+	}
+	if s.Phase.open() {
+		return s.Phase.String(), p.Version, ""
+	}
+	return s.Phase.String(), p.Version, p.SHA
+}
