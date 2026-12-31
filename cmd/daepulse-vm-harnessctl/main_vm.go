@@ -166,6 +166,35 @@ func run(args []string) error {
 		fmt.Printf("{\"startup_err\":%q}\n", errString(err))
 		if err != nil { return fmt.Errorf("%v", err) }
 		return nil
+	case "hold-lock":
+		// Fault injection helper: hold exclusive flock on upgrade.lock for -boot-until-sec seconds
+		// (simulates wedged writer holding lock past job deadline so watchdog writes failed-<nonce> veto).
+		sec := int(*bootUntilSec)
+		if sec <= 0 { sec = 20 }
+		f, err := os.OpenFile(filepath.Join(*dir, "upgrade.lock"), os.O_RDWR, 0600)
+		if err != nil { return err }
+		defer f.Close()
+		if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil { return err }
+		fmt.Printf("holding lock pid=%d sec=%d\n", os.Getpid(), sec)
+		time.Sleep(time.Duration(sec) * time.Second)
+		return nil
+	case "gate-enter":
+		// Calls real machine m.enter() (gate barrier + LOCK_SH lease) for -boot-until-sec seconds.
+		sec := int(*bootUntilSec)
+		if sec <= 0 { sec = 5 }
+		m, err := openM(*dir)
+		if err != nil { return err }
+		defer m.Close()
+		rel, err := m.Enter()
+		if err != nil {
+			fmt.Printf("{\"enter_err\":%q}\n", errString(err))
+			return err
+		}
+		fmt.Printf("entered gate pid=%d\n", os.Getpid())
+		time.Sleep(time.Duration(sec) * time.Second)
+		rel()
+		fmt.Println("released gate")
+		return nil
 	case "admit", "rollback":
 		act := "upgrade"
 		if sub == "rollback" {
