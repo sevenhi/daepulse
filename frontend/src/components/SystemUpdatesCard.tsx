@@ -1,3 +1,4 @@
+import { UpgradeControls } from './UpgradeControls';
 import { RefreshCw, ShieldCheck } from 'lucide-react';
 import { formatBytes, formatTime } from '../api/client';
 import type { SystemComponentUpdate, SystemUpdateStatus, SystemUpdatesResponse } from '../types/api';
@@ -123,7 +124,7 @@ export function SystemUpdatesCard({
             系统与核心版本
           </h2>
           <p className="text-xs muted-text mt-1">
-            只读版本诊断（Slice 1）：仅展示本地版本、路径与空间信息，不下载、不安装、不重启、不回滚；一键升级与回滚将在后续受保护阶段提供。
+            只读版本诊断默认使用本地信息。点击“检查更新”仅查询官方发布信息，不会安装或重启。
           </p>
         </div>
         <button
@@ -162,6 +163,7 @@ export function SystemUpdatesCard({
           {loading ? '正在读取本地版本信息…' : '尚未读取本地版本信息，请点击“检查更新”。'}
         </p>
       )}
+      <UpgradeControls canCheck={canCheck} />
     </section>
   );
 }

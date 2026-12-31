@@ -1,0 +1,249 @@
+package server
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"io"
+	"mime/multipart"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/sevenhi/daepulse/internal/config"
+	"github.com/sevenhi/daepulse/internal/state"
+)
+
+type zeros struct{}
+
+func (zeros) Read(p []byte) (int, error) { clear(p); return len(p), nil }
+
+type unread struct{}
+
+func (unread) Read([]byte) (int, error) { panic("read before admission") }
+
+type fakeUpgrade struct {
+	view             upgradeStatus
+	entered, release chan struct{}
+}
+
+func (f *fakeUpgrade) status(string) upgradeStatus { return f.view }
+func (f *fakeUpgrade) accept(job, action, target string, parts map[string][]byte) bool {
+	if f.entered != nil {
+		close(f.entered)
+		<-f.release
+	}
+	return action != "offline" || len(parts) == 3
+}
+func TestUpgradeContract(t *testing.T) {
+	cfg := config.Default()
+	cfg.Storage.DataDir = t.TempDir()
+	cfg.Auth.AdminToken = "test-admin-upgrade"
+	cfg.Auth.ViewerToken = "test-viewer-upgrade"
+	st, e := state.Open(cfg.Storage.DataDir)
+	if e != nil {
+		t.Fatal(e)
+	}
+	s := New(cfg, st, nil)
+	defer s.Close()
+	admin := "Bearer " + cfg.Auth.AdminToken
+	send := func(h http.Handler, path string, body io.Reader, headers map[string]string) *httptest.ResponseRecorder {
+		method := "POST"
+		if path == "status" {
+			method = "GET"
+		}
+		r := httptest.NewRequest(method, "https://panel.test"+upgradePath+"/"+path, body)
+		for k, v := range headers {
+			r.Header.Set(k, v)
+		}
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		return w
+	}
+	want := func(w *httptest.ResponseRecorder, n int) {
+		t.Helper()
+		if w.Code != n {
+			t.Fatalf("%d want %d: %s", w.Code, n, w.Body.String())
+		}
+	}
+	mock := &fakeUpgrade{view: upgradeStatus{Phase: "idle"}}
+	now := time.Now()
+	a := &upgradeAPI{controller: mock, clock: func() time.Time { return now }}
+	mux := http.NewServeMux()
+	s.mountUpgrade(mux, a)
+	t.Run("auth-first-and-no-body", func(t *testing.T) {
+		for _, path := range []string{"status", "prepare-token", "upgrade", "offline", "rollback"} {
+			for _, credential := range []string{"", "Bearer " + cfg.Auth.ViewerToken} {
+				want(send(s.Handler(), path, unread{}, map[string]string{"Authorization": credential}), 401)
+			}
+			if path == "status" {
+				continue
+			}
+			for _, h := range []http.Handler{s.Handler(), mux} {
+				w := send(h, path+"?execution_enabled=true", unread{}, map[string]string{"Authorization": admin})
+				want(w, 503)
+				if !strings.Contains(w.Body.String(), "ERR_UPGRADE_EXECUTION_DISABLED") {
+					t.Fatal(path)
+				}
+			}
+			a.enabled = true
+			w := send(mux, path, unread{}, map[string]string{"Authorization": admin})
+			want(w, 503)
+			if !strings.Contains(w.Body.String(), "ERR_TRUST_ANCHOR_UNCONFIGURED") {
+				t.Fatal(path)
+			}
+			a.enabled = false
+		}
+		if len(a.tokens) != 0 || UpgradeExecutionEnabled {
+			t.Fatal()
+		}
+	})
+	a.trusted = true
+	t.Run("whitelist-disabled-manual", func(t *testing.T) {
+		mock.view = upgradeStatus{Phase: "failed_manual_required", Job: nonce(), From: Version, To: "/secret", Hint: "secret", Code: "secret", Backups: []upgradeBackup{{nonce(), Version, now, "abcdef12"}, {"secret", "secret", now, "secret"}}}
+		for range 2 {
+			w := send(mux, "status", nil, map[string]string{"Authorization": admin})
+			want(w, 200)
+			var data map[string]any
+			if json.Unmarshal(w.Body.Bytes(), &data) != nil || len(data) != 9 || data["execution_enabled"] != false || data["trust_anchor_configured"] != true || data["phase"] != "failed_manual_required" || data["manual_recovery_hint"] == nil || strings.Contains(w.Body.String(), "secret") {
+				t.Fatal(w.Body.String())
+			}
+			backups := data["available_backups"].([]any)
+			if len(backups) != 1 || len(backups[0].(map[string]any)) != 4 {
+				t.Fatal()
+			}
+		}
+		mock.view = upgradeStatus{Phase: "idle"}
+	})
+	a.enabled = true
+	sum := sha256.Sum256([]byte("binary"))
+	target := hex.EncodeToString(sum[:])
+	headers := func(op string) map[string]string {
+		return map[string]string{"Authorization": admin, "Origin": "https://panel.test", "X-Upgrade-Request": "1", "X-Upgrade-Action": op, "X-Upgrade-Target": target}
+	}
+	prepare := func(op string) map[string]string {
+		h := headers(op)
+		if op == "rollback" {
+			h["X-Upgrade-Target"] = nonce()
+		}
+		w := send(mux, "prepare-token", nil, h)
+		want(w, 200)
+		var reply map[string]string
+		json.Unmarshal(w.Body.Bytes(), &reply)
+		if reply["confirm_token"] == "" || reply["job_id"] == "" {
+			t.Fatal("ticket")
+		}
+		h["X-Confirm-Token"] = reply["confirm_token"]
+		return h
+	}
+	t.Run("csrf-binding-replay", func(t *testing.T) {
+		for k, v := range map[string]string{"Origin": "https://evil.test", "Referer": "http://panel.test/", "X-Upgrade-Request": ""} {
+			h := headers("upgrade")
+			h[k] = v
+			want(send(mux, "prepare-token", nil, h), 403)
+		}
+		for _, bad := range []string{"session", "action", "target", "ttl", "version"} {
+			h := prepare("upgrade")
+			path := "upgrade"
+			switch bad {
+			case "session":
+				h["Cookie"] = "daepulse_session=other"
+			case "action":
+				path = "rollback"
+			case "target":
+				h["X-Upgrade-Target"] = strings.Repeat("0", 64)
+			case "ttl":
+				now = now.Add(5 * time.Minute)
+			case "version":
+				k := h["X-Confirm-Token"]
+				c := a.tokens[k]
+				c.version = "old"
+				a.tokens[k] = c
+			}
+			want(send(mux, path, nil, h), 403)
+			clean := headers("upgrade")
+			clean["X-Confirm-Token"] = h["X-Confirm-Token"]
+			want(send(mux, "upgrade", nil, clean), 403)
+		}
+		h := prepare("rollback")
+		want(send(mux, "rollback", nil, h), 202)
+		want(send(mux, "rollback", nil, h), 403)
+	})
+	t.Run("concurrency", func(t *testing.T) {
+		mock.entered = make(chan struct{})
+		mock.release = make(chan struct{})
+		h := prepare("upgrade")
+		second := prepare("upgrade")
+		done := make(chan *httptest.ResponseRecorder, 1)
+		go func() { done <- send(mux, "upgrade", nil, h) }()
+		<-mock.entered
+		want(send(mux, "upgrade", nil, second), 409)
+		want(send(mux, "upgrade", nil, h), 403)
+		close(mock.release)
+		want(<-done, 202)
+		mock.entered = nil
+	})
+	t.Run("stream-bounds", func(t *testing.T) {
+		var prefix bytes.Buffer
+		mw := multipart.NewWriter(&prefix)
+		mw.CreateFormFile("binary", "ignored")
+		h := prepare("offline")
+		h["Content-Type"] = mw.FormDataContentType()
+		want(send(mux, "offline", io.MultiReader(&prefix, io.LimitReader(zeros{}, (64<<20)+1), strings.NewReader("\r\n--"+mw.Boundary()+"--\r\n")), h), 413)
+		for _, mode := range []string{"ok", "missing", "duplicate", "malformed", "overhead", "manifest", "signature", "binary", "encoding", "digest"} {
+			h := prepare("offline")
+			var buf bytes.Buffer
+			mw := multipart.NewWriter(&buf)
+			for _, k := range []string{"binary", "manifest", "signature"} {
+				if mode == "missing" && k == "signature" {
+					continue
+				}
+				part, _ := mw.CreateFormFile(k, "../../ignored")
+				if mode == k && k != "binary" {
+					part.Write(make([]byte, 65537))
+				} else if mode == "digest" && k == "binary" {
+					part.Write([]byte("wrong"))
+				} else {
+					part.Write([]byte(k))
+				}
+			}
+			if mode == "duplicate" {
+				mw.WriteField("manifest", "duplicate")
+			}
+			mw.Close()
+			h["Content-Type"] = mw.FormDataContentType()
+			n := 400
+			switch mode {
+			case "ok":
+				n = 202
+			case "overhead":
+				buf.Write(make([]byte, overhead))
+				n = 413
+			case "manifest", "signature":
+				n = 413
+			case "binary":
+				n = 413
+				r := httptest.NewRequest("POST", "https://panel.test"+upgradePath+"/offline", unread{})
+				r.ContentLength = bundleLimit + 1
+				for k, v := range h {
+					r.Header.Set(k, v)
+				}
+				w := httptest.NewRecorder()
+				mux.ServeHTTP(w, r)
+				want(w, n)
+				continue
+			case "malformed":
+				buf.Truncate(20)
+			case "encoding":
+				h["Content-Encoding"] = "gzip"
+			}
+			w := send(mux, "offline", &buf, h)
+			if w.Code != n {
+				t.Errorf("%s got %d want %d", mode, w.Code, n)
+			}
+		}
+	})
+}
