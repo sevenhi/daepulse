@@ -519,6 +519,9 @@ func (w *VMMachine) SetWorkerSpawner(upx, dir string, keys, recKeys []ed25519.Pu
 		defer sub.close()
 		cm := &machine{v: sub, env: w.m.env}
 		_, e := cm.acknowledge(a)
+		if e != nil {
+			_ = os.WriteFile(loc.Path+"/dispatch-err.txt", []byte("acknowledge: "+e.Error()), 0600)
+		}
 		return e
 	}
 }
@@ -606,3 +609,12 @@ func (w *VMMachine) ExpectedLive() (string, string, string) {
 	}
 	return string(s.Phase), p.Version, p.SHA
 }
+
+func (w *VMMachine) DiagUpgrader(a VMAck) (bool, string) {
+	p := a.Worker.Proc
+	exe := procExePath(int(p.PID))
+	alive := w.m.env.alive(fromProc(p))
+	up := w.m.env.upgrader(fromExec(a.Worker))
+	return up, "exe=" + exe + " alive=" + boolStr(alive)
+}
+func boolStr(b bool) string { if b { return "true" }; return "false" }
