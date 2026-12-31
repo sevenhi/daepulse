@@ -7,9 +7,11 @@ import (
 	"crypto/ed25519"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"syscall"
 	"time"
@@ -379,6 +381,47 @@ func (w *VMMachine) Supervise(ctx context.Context) error { return w.m.supervise(
 func (w *VMMachine) ObserveParent(job string) error      { return w.m.observeParent(job) }
 func (w *VMMachine) Startup(expected VMProof, deadline time.Time) error {
 	return w.m.startup(fromProof(expected), deadline)
+}
+
+// HealthExplain is a read-only diagnostic for tag-only VM harness runs.
+func (w *VMMachine) HealthExplain() string {
+	s, e := w.v.load()
+	if e != nil {
+		return "load err " + e.Error()
+	}
+	b, _, _ := w.v.read("panel", 0555)
+	out := ""
+	for _, item := range []struct {
+		tag string
+		p   proof
+	}{{"old", s.Old}, {"next", s.Next}} {
+		p := item.p
+		o := w.m.env.observe()
+		okObs := o.Panel.valid() && o.Panel.Boot == s.Base.Dae.Boot && o.DaeHealthy && o.Base == s.Base && o.Listen == s.Base.Listen && o.Socket != 0 && slices.Contains(o.Owned, o.Socket) && o.Exe == s.Live && o.SHA == p.SHA && o.Get != nil
+		res := item.tag + ": obsOK=" + fmt.Sprint(okObs)
+		if okObs {
+			web, ce := p.check(w.m.recoveryKeys, b, "0.0.0", w.arch)
+			if ce != nil {
+				res += " checkErr=" + ce.Error()
+			} else {
+				rh := o.Get("/api/health")
+				rw := o.Get("/")
+				ro := o.Get("/api/overview")
+				ri := o.Get("/icon.svg")
+				rm := o.Get("/manifest.webmanifest")
+				acc := w.m.access("GET", o.SHA, "/api/health", true, false)
+				var h struct{ Version string }
+				_ = json.Unmarshal(rh.Body, &h)
+				res += fmt.Sprintf(" webOK=%v acc=%d h=%d/%s expV=%s o=%d w=%d i=%d m=%d sEqPanel=%v pEqParent=%v",
+					CheckWeb(web, o.Get), acc, rh.Code, h.Version, p.Version, ro.Code, rw.Code, ri.Code, rm.Code, s.Started == o.Panel, o.Panel == s.Parent)
+			}
+		} else {
+			res += fmt.Sprintf(" [pValid=%v bootEq=%v dh=%v baseEq=%v listenEq=%v sock=%d ownedOK=%v exeEq=%v shaEq=%v]",
+				o.Panel.valid(), o.Panel.Boot == s.Base.Dae.Boot, o.DaeHealthy, o.Base == s.Base, o.Listen == s.Base.Listen, o.Socket, slices.Contains(o.Owned, o.Socket), o.Exe == s.Live, o.SHA == p.SHA)
+		}
+		out += res + "\n"
+	}
+	return out
 }
 
 func (w *VMMachine) State() (VMState, error) {

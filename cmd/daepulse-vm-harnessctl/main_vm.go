@@ -3,9 +3,9 @@
 package main
 
 import (
-	"crypto/sha256"
 	"bytes"
 	"crypto/ed25519"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"flag"
@@ -60,8 +60,18 @@ func run(args []string) error {
 		return doInit(*base, *dir, *keyFile)
 	case "admit", "rollback":
 		act := "upgrade"
-		if sub == "rollback" { act = "rollback" }
+		if sub == "rollback" {
+			act = "rollback"
+		}
 		return doAdmit(*dir, act, *sha, *job, *extraJSON)
+	case "health-diag":
+		m, err := openM(*dir)
+		if err != nil {
+			return err
+		}
+		defer m.Close()
+		fmt.Print(m.HealthExplain())
+		return nil
 	case "state":
 		m, err := openM(*dir)
 		if err != nil {
@@ -121,9 +131,6 @@ func openM(dir string) (*upgrade.VMMachine, error) {
 }
 
 func upgraderPath() string {
-	if ex, err := os.Executable(); err == nil {
-		return ex
-	}
 	return "/usr/libexec/daepulse-upgrader"
 }
 
@@ -149,17 +156,27 @@ func doPack(baseDir, keyFile string) error {
 		"/": page, "/assets/app-vm.js": jsBody, "/icon.svg": iconSVG, "/manifest.webmanifest": manifestJSON,
 	}
 	binOld, err := buildPanelELF(baseDir, "old", commit)
-	if err != nil { return err }
+	if err != nil {
+		return err
+	}
 	binNext, err := buildPanelELF(baseDir, "next", commit)
-	if err != nil { return err }
+	if err != nil {
+		return err
+	}
 	os.WriteFile(filepath.Join(baseDir, "old-panel.bin"), binOld, 0555)
 	os.WriteFile(filepath.Join(baseDir, "next-panel.bin"), binNext, 0555)
 	webMap := map[string]string{}
-	for k, v := range webFiles { webMap[k] = digestHex(v) }
+	for k, v := range webFiles {
+		webMap[k] = digestHex(v)
+	}
 	oldP, err := upgrade.MakeVMProof(priv, "0.4.0", commit, binOld, webMap)
-	if err != nil { return err }
+	if err != nil {
+		return err
+	}
 	nextP, err := upgrade.MakeVMProof(priv, "0.5.0", commit, binNext, webMap)
-	if err != nil { return err }
+	if err != nil {
+		return err
+	}
 
 	return savePack(baseDir, commit, pub, oldP, nextP, webFiles)
 }
@@ -167,7 +184,8 @@ func doPack(baseDir, keyFile string) error {
 func savePack(baseDir string, commit string, pub ed25519.PublicKey, oldP, nextP upgrade.VMProof, webFiles map[string][]byte) error {
 	binOld, _ := os.ReadFile(filepath.Join(baseDir, "old-panel.bin"))
 	binNew, _ := os.ReadFile(filepath.Join(baseDir, "next-panel.bin"))
-	_ = binOld; _ = binNew
+	_ = binOld
+	_ = binNew
 	meta := vmharnessBuildMeta("0.4.0", "0.5.0", commit, hex.EncodeToString(pub), oldP, nextP, webFiles)
 	return vmharness.SavePackMeta(baseDir, meta)
 }
@@ -185,17 +203,23 @@ func doInit(base, dir, keyFile string) error {
 		return err
 	}
 	pub, err := vmharness.PublicKey(&meta.Config)
-	if err != nil { return err }
+	if err != nil {
+		return err
+	}
 	pubs, _ := pubKeys()
 	if len(pubs) == 0 || !bytes.Equal(pubs[0], pub) {
 		return fmt.Errorf("bundle pub key mismatch injected TestPubHex")
 	}
-	if err := os.MkdirAll(dir, 0700); err != nil { return err }
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return err
+	}
 	os.Chmod(dir, 0700)
 	upSrc := "/usr/libexec/daepulse-upgrader"
 	if err := copyFile(upSrc, filepath.Join(dir, "upgrader"), 0555); err != nil {
 		// fallback to self dir copy
-		if err := copyFile("/bin/daepack-upgrader", filepath.Join(dir, "upgrader"), 0555); err != nil { return err }
+		if err := copyFile("/bin/daepack-upgrader", filepath.Join(dir, "upgrader"), 0555); err != nil {
+			return err
+		}
 	}
 	copyFile(filepath.Join(base, "old-panel.bin"), filepath.Join(dir, "old-panel.bin"), 0555)
 	copyFile(filepath.Join(base, "next-panel.bin"), filepath.Join(dir, "next-panel.bin"), 0555)
@@ -206,13 +230,21 @@ func doInit(base, dir, keyFile string) error {
 	os.WriteFile(filepath.Join(dir, "bin-0.5.0"), bn, 0555)
 
 	meta.Config.Dir = dir
-	if meta.Config.DaeAddr == "" { meta.Config.DaeAddr = "127.0.0.1:9527" }
-	if meta.Config.Addr == "" { meta.Config.Addr = "127.0.0.1:8765" }
-	if err := vmharness.SaveBundleMeta(dir, meta); err != nil { return err }
+	if meta.Config.DaeAddr == "" {
+		meta.Config.DaeAddr = "127.0.0.1:9527"
+	}
+	if meta.Config.Addr == "" {
+		meta.Config.Addr = "127.0.0.1:8765"
+	}
+	if err := vmharness.SaveBundleMeta(dir, meta); err != nil {
+		return err
+	}
 
 	// Fresh vault: remove prior state only when dir has no stateName.
 	m, err := upgrade.NewVMMachine(dir, pubs, pubs, "arm64", upgrade.NewVMRealEnv(dir, meta.Config.Addr, meta.Config.DaeAddr, filepath.Join(dir, "upgrader")))
-	if err != nil { return err }
+	if err != nil {
+		return err
+	}
 	if err := m.InstallInitialPanel(bo); err != nil {
 		m.Close()
 		return err
@@ -226,13 +258,15 @@ func vmharnessBuildMeta(ov, nv, commit, pubHex string, oldP, nextP upgrade.VMPro
 	return vmharness.BundleMeta{
 		OldVersion: ov, NextVersion: nv, OldProof: oldP, NextProof: nextP,
 		OldBinFile: "old-panel.bin", NextBinFile: "next-panel.bin",
-		Config: vmharness.Config{Addr: "127.0.0.1:8765", DaeAddr: "127.0.0.1:9527", Version: ov, OldVersion: ov, Commit: commit, PubHex: pubHex, OldWeb: webMapFrom(web)},
+		Config:    vmharness.Config{Addr: "127.0.0.1:8765", DaeAddr: "127.0.0.1:9527", Version: ov, OldVersion: ov, Commit: commit, PubHex: pubHex, OldWeb: webMapFrom(web)},
 		AssetsOld: web, AssetsNext: web,
 	}
 }
 func webMapFrom(m map[string][]byte) map[string]string {
 	out := map[string]string{}
-	for k, v := range m { out[k] = digestHex(v) }
+	for k, v := range m {
+		out[k] = digestHex(v)
+	}
 	return out
 }
 
@@ -263,7 +297,9 @@ func main() { _ = vmVariant; vmharness.RunPanelMain() }
 		return nil, fmt.Errorf("build panel: %v %s", err, outB)
 	}
 	f, err := os.OpenFile(out, os.O_RDWR, 0)
-	if err != nil { return nil, fmt.Errorf("open after build: %w", err) }
+	if err != nil {
+		return nil, fmt.Errorf("open after build: %w", err)
+	}
 	defer f.Close()
 	fi, _ := f.Stat()
 	buf := make([]byte, fi.Size())
