@@ -26,7 +26,9 @@ type release struct {
 	Assets []assetInfo
 }
 
-func gh(max int64, args ...string) []byte {
+var gh = runGH
+
+func runGH(max int64, args ...string) []byte {
 	c := exec.Command("gh", args...)
 	r := must(c.StdoutPipe())
 	done(c.Start())
@@ -116,7 +118,7 @@ func inventory(r release, signed bool) map[string]assetInfo {
 func artifactIdentity(run, attempt, id, digest string, actualID, actualRun int64, name, actualDigest string) {
 	check(number(id) == actualID && number(run) == actualRun && name == "release-"+run+"-"+attempt && actualDigest == "sha256:"+digest && len(digest) == 64, "artifact identity")
 }
-func prepare(dir, tag, commit string) {
+func prepare(dir, tag, commit string) string {
 	env := os.Getenv
 	run, attempt, id, digest := env("GITHUB_RUN_ID"), env("GITHUB_RUN_ATTEMPT"), env("ARTIFACT_ID"), env("BUNDLE_SHA256")
 	var a struct {
@@ -144,42 +146,50 @@ func prepare(dir, tag, commit string) {
 	done(json.Unmarshal(gh(1<<20, "api", api+"/releases", "-f", "tag_name="+tag, "-f", "target_commitish="+commit, "-F", "draft=true"), &r))
 	check(r.ID > 0, "draft id")
 	unique([]release{r}, tag, commit, r.ID)
+	// Pin the POST responses before consulting the mutable draft.
+	uploaded := r
+	check(len(r.Assets) == 0, "nonempty draft")
 	for _, k := range names {
-		gh(1<<20, "api", fmt.Sprintf("https://uploads.github.com/repos/%s/releases/%d/assets?name=%s", repo, r.ID, k), "--input", filepath.Join(dir, k), "-H", "Content-Type: application/octet-stream", "-X", "POST")
+		var x assetInfo
+		done(json.Unmarshal(gh(1<<20, "api", fmt.Sprintf("https://uploads.github.com/repos/%s/releases/%d/assets?name=%s", repo, r.ID, k), "--input", filepath.Join(dir, k), "-H", "Content-Type: application/octet-stream", "-X", "POST"), &x))
+		check(x.Name == k && x.Size == int64(len(f[k])) && x.Digest == "sha256:"+hash(f[k]), "upload receipt")
+		uploaded.Assets = append(uploaded.Assets, x)
 	}
-	m := inventory(snapshot(tag, commit, r.ID), false)
-	for k, x := range m {
-		check(x.Digest == "sha256:"+hash(f[k]), "upload digest")
-	}
-	fmt.Println("Draft", r.ID, "manifest", hash(f[manifest]), "inventory", hash(must(json.Marshal(m))))
+	m := inventory(uploaded, false)
+	check(maps.Equal(m, inventory(snapshot(tag, commit, r.ID), false)), "upload changed")
+	token := prepareReceipt(tag, commit, r.ID, hash(f[manifest]), inventoryHash(m))
+	fmt.Printf("prepare-v1 %s %s %d %s %s %s %s\n", tag, commit, r.ID, hash(f[manifest]), inventoryHash(m), token, must(json.Marshal(m)))
+	return token
 }
-func publish(f files, expected, original string, before map[string]assetInfo, verifyAll func(), again func() map[string]assetInfo, send func()) {
-	check(hash(f[manifest]) == expected, "cold manifest")
-	unsigned := maps.Clone(before)
-	delete(unsigned, signature)
-	check(hash(must(json.Marshal(unsigned))) == original, "cold asset identity")
-	for k, x := range before {
-		check(x.Digest == "sha256:"+hash(f[k]) && x.Size == int64(len(f[k])), "download digest")
-	}
-	verifyAll()
-	check(maps.Equal(before, again()), "draft changed")
-	send()
+func inventoryHash(m map[string]assetInfo) string { return hash(must(json.Marshal(m))) }
+func prepareReceipt(tag, commit string, id int64, manifestHash, inventory string) string {
+	return hash([]byte(fmt.Sprintf("prepare-v1 %s %s %d %s %s", tag, commit, id, manifestHash, inventory)))
 }
-func finalize(tag, commit string) {
+func signatureReceipt(id int64, x assetInfo) string {
+	return fmt.Sprintf("%d:%d:%s", id, x.ID, x.Digest)
+}
+func finalize(tag, commit string, verifyAll func(files, string, string)) {
 	id := number(os.Getenv("DRAFT_ID"))
+	expected, original := os.Getenv("EXPECTED_MANIFEST"), os.Getenv("EXPECTED_INVENTORY")
+	check(prepareReceipt(tag, commit, id, expected, original) == os.Getenv("PREPARE_RECEIPT"), "prepare receipt")
 	current := func() map[string]assetInfo {
-		r := snapshot(tag, commit, id)
 		guard(tag, commit)
-		return inventory(r, true)
+		return inventory(snapshot(tag, commit, id), true)
 	}
 	before := current()
+	unsigned := maps.Clone(before)
+	delete(unsigned, signature)
+	check(inventoryHash(unsigned) == original, "cold asset identity")
+	check(signatureReceipt(id, before[signature]) == os.Getenv("SIGNATURE_RECEIPT"), "signature receipt")
 	f := files{}
 	for k, x := range before {
 		f[k] = gh(x.Size, "api", fmt.Sprintf("%s/releases/assets/%d", api, x.ID), "-H", "Accept: application/octet-stream")
+		check(x.Digest == "sha256:"+hash(f[k]) && x.Size == int64(len(f[k])), "download digest")
 	}
-	publish(f, os.Getenv("EXPECTED_MANIFEST"), os.Getenv("EXPECTED_INVENTORY"), before, func() { verify(f, tag, commit) }, current, func() {
-		gh(1<<20, "api", fmt.Sprintf("%s/releases/%d", api, id), "-X", "PATCH", "-F", "draft=false")
-	})
+	check(hash(f[manifest]) == expected, "cold manifest")
+	verifyAll(f, tag, commit)
+	check(maps.Equal(before, current()), "draft changed")
+	gh(1<<20, "api", fmt.Sprintf("%s/releases/%d", api, id), "-X", "PATCH", "-F", "draft=false")
 }
 func targetOK(commit, actual, status string) {
 	check(commit == actual && (status == "ahead" || status == "identical"), "tag drift or not main ancestor")

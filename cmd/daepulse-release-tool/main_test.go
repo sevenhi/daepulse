@@ -6,29 +6,40 @@ import (
 	"crypto/ed25519"
 	"debug/buildinfo"
 	"encoding/json"
+	"fmt"
 	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/sevenhi/daepulse/internal/upgrade"
 )
 
-// Route negative cases through the same final gate and count actual calls to
-// its publication callback. A panic after publication must still fail the test.
-func reject(t *testing.T, name string, fn func()) {
+func reject(t *testing.T, name, want string, fn func()) {
 	t.Helper()
 	t.Run(name, func(t *testing.T) {
-		calls := 0
-		defer func() {
-			if recover() == nil || calls != 0 {
-				t.Fatalf("expected rejection before publish, calls=%d", calls)
+		original := gh
+		patches := 0
+		gh = func(_ int64, args ...string) []byte {
+			if slices.Contains(args, "PATCH") {
+				patches++
 			}
+			panic("unexpected gh in unit check")
+		}
+		defer func() {
+			gh = original
+			if patches != 0 {
+				t.Errorf("PATCH=%d", patches)
+			}
+			e := recover()
+			if e == nil || fmt.Sprint(e) != want {
+				t.Fatalf("want %q got %v", want, e)
+			}
+			t.Logf("reason=%q PATCH=%d", want, patches)
 		}()
-		f := files{manifest: []byte("sample")}
-		m := map[string]assetInfo{}
-		publish(f, hash(f[manifest]), hash([]byte("{}")), m, fn, func() map[string]assetInfo { return m }, func() { calls++ })
+		fn()
 	})
 }
 
@@ -63,7 +74,22 @@ func TestGates(t *testing.T) {
 		"artifact":        func() { artifactIdentity("11", "1", "22", digest, 23, 11, "release-11-1", "sha256:"+digest) },
 		"run":             func() { artifactIdentity("11", "1", "22", digest, 22, 12, "release-11-1", "sha256:"+digest) },
 	} {
-		reject(t, name, fn)
+		want := "artifact identity"
+		switch name {
+		case "old-workflow":
+			want = "unreviewed release code"
+		case "tag", "server", "package":
+			want = "source versions"
+		case "old-run", "fork":
+			want = "repository/tag/rerun"
+		case "branch", "push-finalize", "cross-event":
+			want = "event/ref"
+		case "ancestry", "drift":
+			want = "tag drift or not main ancestor"
+		case "old-draft", "published", "duplicate-draft":
+			want = "release conflict"
+		}
+		reject(t, name, want, fn)
 	}
 }
 
@@ -87,77 +113,18 @@ func TestArchive(t *testing.T) {
 	}
 	raw := bundle(f, names, false)
 	unpack(raw, hash(raw))
-	reject(t, "wrong-digest", func() { unpack(raw, hash(nil)) })
+	reject(t, "wrong-digest", "archive digest", func() { unpack(raw, hash(nil)) })
 	for name, path := range map[string]string{"duplicate": names[1], "escape": "../a", "extra": "unexpected", "absolute": "/x", "backslash": `..\app`, "symlink": names[0]} {
 		paths := append([]string{}, names...)
 		paths[0] = path
 		b := bundle(f, paths, name == "symlink")
-		reject(t, name, func() { unpack(b, hash(b)) })
+		reject(t, name, "unsafe zip", func() { unpack(b, hash(b)) })
 	}
-	reject(t, "extra-entry", func() { b := bundle(f, append(names, "x"), false); unpack(b, hash(b)) })
+	reject(t, "extra-entry", "zip entries", func() { b := bundle(f, append(names, "x"), false); unpack(b, hash(b)) })
 	f[sums] = make([]byte, 1025)
-	reject(t, "oversized", func() { b := bundle(f, names, false); unpack(b, hash(b)) })
+	reject(t, "oversized", "unsafe zip", func() { b := bundle(f, names, false); unpack(b, hash(b)) })
 }
 
-func TestPublication(t *testing.T) {
-	f := files{}
-	var r release
-	for k := range allowed(true) {
-		f[k] = []byte(k)
-		r.Assets = append(r.Assets, assetInfo{int64(len(r.Assets) + 1), k, "sha256:" + hash(f[k]), "uploaded", int64(len(k))})
-	}
-	before := inventory(r, true)
-	unsigned := maps.Clone(before)
-	delete(unsigned, signature)
-	cold := hash(must(json.Marshal(unsigned)))
-	for _, name := range []string{"manifest", "cold-swap", "late-swap", "signature-swap", "digest", "extra", "ok"} {
-		t.Run(name, func(t *testing.T) {
-			calls := 0
-			defer func() {
-				e := recover()
-				if name == "ok" {
-					if e != nil || calls != 1 {
-						t.Fatal(e, calls)
-					}
-				} else if e == nil || calls != 0 {
-					t.Fatal("failed open", calls)
-				}
-			}()
-			expected := hash(f[manifest])
-			first := maps.Clone(before)
-			last := maps.Clone(before)
-			switch name {
-			case "manifest":
-				expected = hash(nil)
-			case "cold-swap":
-				x := first[sums]
-				x.ID++
-				first[sums] = x
-				last = first
-			case "late-swap", "signature-swap":
-				k := sums
-				if name == "signature-swap" {
-					k = signature
-				}
-				x := last[k]
-				x.ID++
-				last[k] = x
-			case "digest":
-				x := first[signature]
-				x.Digest = hash(nil)
-				first[signature] = x
-			case "extra":
-				bad := r
-				bad.Assets = append(bad.Assets, assetInfo{Name: "extra"})
-				inventory(bad, true)
-			}
-			publish(f, expected, cold, first, func() {}, func() map[string]assetInfo { return last }, func() { calls++ })
-		})
-	}
-}
-
-// Opt in with a clean repository and binaries built outside it. Test keys
-// never enter the production verifier or a workflow input.
 func TestOfflineRelease(t *testing.T) {
 	dir := os.Getenv("DAEPULSE_TEST_BINARIES")
 	if dir == "" {
@@ -193,7 +160,7 @@ func TestOfflineRelease(t *testing.T) {
 	m := must(upgrade.ParseRelease(f[manifest], tag))
 	t.Logf("commit=%s assets=%d web=%d", commit, len(m.Assets), len(m.Web))
 	done(os.Chmod(path, 0644))
-	reject(t, "permissions", func() { sign(f, tag, commit, path, pub) })
+	reject(t, "permissions", "seed must be 0600 and 32 bytes", func() { sign(f, tag, commit, path, pub) })
 	done(os.Chmod(path, 0600))
 	f[signature] = sign(f, tag, commit, path, pub)
 	write(filepath.Join(out, signature), f[signature])
@@ -203,33 +170,22 @@ func TestOfflineRelease(t *testing.T) {
 		check(hash(k) == must(upgrade.ParseRelease(f[manifest], tag)).KeyID, "key id")
 		validate(f, tag, commit)
 	}
-	var r release
-	for n, b := range f {
-		r.Assets = append(r.Assets, assetInfo{int64(len(r.Assets) + 1), n, "sha256:" + hash(b), "uploaded", int64(len(b))})
-	}
-	inv := inventory(r, true)
-	unsigned := maps.Clone(inv)
-	delete(unsigned, signature)
-	calls := 0
-	publish(f, hash(f[manifest]), hash(must(json.Marshal(unsigned))), inv, func() { testVerify(pub) }, func() map[string]assetInfo { return inv }, func() { calls++ })
-	if calls != 1 {
-		t.Fatal(calls)
-	}
-	reject(t, "production-disabled", func() { verify(f, tag, commit) })
-	reject(t, "wrong-public", func() { testVerify(make([]byte, 32)) })
+	exerciseGH(t, tag, commit, raw, f, pub)
+	reject(t, "production-disabled", "upgrade disabled: no production signing keys", func() { verify(f, tag, commit) })
+	reject(t, "wrong-public", "test signature", func() { testVerify(make([]byte, 32)) })
 	f[signature][0] ^= 1
-	reject(t, "signature", func() { testVerify(pub) })
+	reject(t, "signature", "test signature", func() { testVerify(pub) })
 	f[signature][0] ^= 1
 	f[names[0]][0] ^= 1
-	reject(t, "byte", func() { validate(f, tag, commit) })
+	reject(t, "byte", "identity or checksums", func() { validate(f, tag, commit) })
 	f[names[0]][0] ^= 1
 	for _, a := range m.Assets {
 		b := f[a.Name]
 		web := embedded(b, a.Arch, commit)
-		i := bytes.Index(b, web["/"])
+		i := bytes.Index(b, web["/icon.svg"])
 		check(i >= 0, "index")
 		b[i] ^= 1
-		reject(t, "embed-"+a.Arch, func() { check(maps.Equal(embedded(b, a.Arch, commit).fingerprints(), m.Web), "web") })
+		reject(t, "embed-"+a.Arch, "web", func() { check(maps.Equal(embedded(b, a.Arch, commit).fingerprints(), m.Web), "web") })
 		b[i] ^= 1
 	}
 	dirty := file(filepath.Join(dir, "dirty"), limit)
@@ -239,5 +195,184 @@ func TestOfflineRelease(t *testing.T) {
 		settings[s.Key] = s.Value
 	}
 	check(settings["vcs.modified"] == "true", "expected dirty fixture")
-	reject(t, "dirty", func() { embedded(dirty, "amd64", settings["vcs.revision"]) })
+	reject(t, "dirty", "build provenance mismatch", func() { embedded(dirty, "amd64", settings["vcs.revision"]) })
+}
+
+// Fake only the gh process boundary. All Git reads, ZIP handling, asset
+// downloads, receipt checks and the decision to issue PATCH run in-process.
+func exerciseGH(t *testing.T, tag, commit string, raw []byte, f files, pub ed25519.PublicKey) {
+	old := gh
+	defer func() { gh = old }()
+	digest := hash(raw)
+	for k, v := range map[string]string{"GITHUB_RUN_ID": "11", "GITHUB_RUN_ATTEMPT": "1", "ARTIFACT_ID": "22", "BUNDLE_SHA256": digest, "DRAFT_ID": "42"} {
+		t.Setenv(k, v)
+	}
+	encode := func(v any) []byte { return must(json.Marshal(v)) }
+	var draft release
+	var mode, last string
+	var patches, reads int
+	makeAsset := func(k string, id int64) assetInfo {
+		return assetInfo{id, k, "sha256:" + hash(f[k]), "uploaded", int64(len(f[k]))}
+	}
+	gh = func(max int64, args ...string) []byte {
+		path := args[1]
+		prev := last
+		last = path
+		if slices.Contains(args, "PATCH") {
+			patches++
+			check(prev == api+"/releases/42" && path == prev && slices.Contains(args, "draft=false"), "PATCH order")
+			return nil
+		}
+		switch {
+		case path == api+"/actions/artifacts/22":
+			name := "release-11-1"
+			if mode == "attempt" {
+				name = "release-11-2"
+			}
+			return encode(map[string]any{"id": 22, "name": name, "digest": "sha256:" + digest, "workflow_run": map[string]any{"id": 11, "head_sha": commit}})
+		case path == api+"/actions/artifacts/22/zip":
+			if mode == "archive" {
+				return raw[1:]
+			}
+			return raw
+		case path == "--paginate":
+			if draft.ID == 0 {
+				return []byte("[[]]")
+			}
+			return encode([][]release{{draft}})
+		case path == api+"/releases":
+			check(draft.ID == 0 && slices.Contains(args, "draft=true") && slices.Contains(args, "tag_name="+tag) && slices.Contains(args, "target_commitish="+commit), "create")
+			draft = release{ID: 42, Tag: tag, Target: commit, Draft: true}
+			return encode(draft)
+		case strings.HasPrefix(path, "https://uploads.github.com/"+api+"/releases/42/assets?name="):
+			_, k, _ := strings.Cut(path, "?name=")
+			check(bytes.Equal(file(args[3], limit), f[k]), "upload bytes")
+			x := makeAsset(k, int64(len(draft.Assets)+1))
+			draft.Assets = append(draft.Assets, x)
+			if mode == "upload-swap" && x.ID == 4 {
+				draft.Assets[0].ID = 90
+			}
+			return encode(x)
+		case path == api+"/git/ref/tags/"+tag:
+			sha := commit
+			if mode == "drift" {
+				sha = strings.Repeat("b", 40)
+			}
+			return encode(map[string]any{"ref": "refs/tags/" + tag, "object": map[string]string{"type": "commit", "sha": sha}})
+		case path == api+"/compare/"+commit+"...main?per_page=1":
+			if mode == "ancestry" {
+				return []byte(`{"status":"diverged"}`)
+			}
+			return []byte(`{"status":"identical"}`)
+		case path == api+"/releases/42":
+			reads++
+			if mode == "race" && reads == 2 {
+				draft.Assets[4].ID = 99
+			}
+			return encode(draft)
+		case strings.HasPrefix(path, api+"/releases/assets/"):
+			for _, x := range draft.Assets {
+				if path == fmt.Sprintf("%s/releases/assets/%d", api, x.ID) {
+					b := f[x.Name]
+					if mode == "download" && x.Name == sums {
+						b = bytes.Clone(b)
+						b[0] ^= 1
+					}
+					return b
+				}
+			}
+		}
+		panic("unexpected gh " + path)
+	}
+	run := func(t *testing.T, want string, fn func()) {
+		patches, reads = 0, 0
+		defer func() {
+			e := recover()
+			n := 0
+			if want == "" {
+				n = 1
+			}
+			if patches != n || (want == "" && e != nil) || (want != "" && (e == nil || fmt.Sprint(e) != want)) {
+				t.Fatalf("want %q PATCH=%d got %v PATCH=%d", want, n, e, patches)
+			}
+			t.Logf("reason=%q PATCH=%d", want, patches)
+		}()
+		fn()
+	}
+	token := prepare(filepath.Join(t.TempDir(), "out"), tag, commit)
+	check(patches == 0, "prepare published")
+	unsigned := draft
+	for name, want := range map[string]string{"attempt": "artifact identity", "archive": "archive digest", "old-draft": "release conflict", "upload-swap": "upload changed"} {
+		t.Run("prepare-"+name, func(t *testing.T) {
+			mode = name
+			draft = release{}
+			if name == "old-draft" {
+				draft = unsigned
+			}
+			run(t, want, func() { prepare(filepath.Join(t.TempDir(), "out"), tag, commit) })
+		})
+	}
+	sig := makeAsset(signature, 5)
+	t.Setenv("EXPECTED_MANIFEST", hash(f[manifest]))
+	t.Setenv("EXPECTED_INVENTORY", inventoryHash(inventory(unsigned, false)))
+	t.Setenv("PREPARE_RECEIPT", token)
+	t.Setenv("SIGNATURE_RECEIPT", signatureReceipt(42, sig))
+	for name, want := range map[string]string{
+		"ok":               "",
+		"unsigned-id":      "cold asset identity",
+		"signature-id":     "signature receipt",
+		"signature-digest": "signature receipt",
+		"receipt-draft":    "signature receipt",
+		"refill":           "prepare receipt",
+		"manifest-refill":  "prepare receipt",
+		"race":             "draft changed",
+		"download":         "download digest",
+		"drift":            "tag drift or not main ancestor",
+		"ancestry":         "tag drift or not main ancestor",
+		"published":        "release conflict",
+		"extra":            "asset metadata",
+		"empty-anchor":     upgrade.ErrDisabled.Error(),
+		"wrong-key":        "test signature",
+	} {
+		t.Run("finalize-"+name, func(t *testing.T) {
+			mode = name
+			draft = unsigned
+			draft.Assets = append(slices.Clone(unsigned.Assets), sig)
+			key := pub
+			switch name {
+			case "unsigned-id":
+				draft.Assets[0].ID = 99
+			case "signature-id":
+				draft.Assets[4].ID = 99
+			case "signature-digest":
+				draft.Assets[4].Digest = "sha256:" + hash(nil)
+			case "receipt-draft":
+				t.Setenv("SIGNATURE_RECEIPT", signatureReceipt(43, sig))
+			case "refill":
+				// Recompute the single approval input from a substituted inventory.
+				forged := inventory(unsigned, false)
+				x := forged[sums]
+				x.ID = 99
+				forged[sums] = x
+				t.Setenv("EXPECTED_INVENTORY", inventoryHash(forged))
+			case "manifest-refill":
+				t.Setenv("EXPECTED_MANIFEST", hash(nil))
+			case "published":
+				draft.Draft = false
+			case "extra":
+				draft.Assets = append(draft.Assets, makeAsset("other", 6))
+			case "wrong-key":
+				key = make([]byte, 32)
+			}
+			verifier := func(b files, tag, commit string) {
+				check(ed25519.Verify(key, b[manifest], b[signature]), "test signature")
+				check(hash(key) == must(upgrade.ParseRelease(b[manifest], tag)).KeyID, "key id")
+				validate(b, tag, commit)
+			}
+			if name == "empty-anchor" {
+				verifier = verify
+			}
+			run(t, want, func() { finalize(tag, commit, verifier) })
+		})
+	}
 }

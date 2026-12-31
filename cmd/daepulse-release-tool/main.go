@@ -310,7 +310,7 @@ func main() {
 		if a[0] == "prepare" {
 			prepare(dir, tag, commit)
 		} else {
-			finalize(tag, commit)
+			finalize(tag, commit, verify)
 		}
 	case "assert-and-manifest":
 		generate(dir, tag, commit, a[4])
@@ -331,7 +331,8 @@ func main() {
 		for k, x := range m {
 			check(x.Digest == "sha256:"+hash(f[k]) && x.Size == int64(len(f[k])), "draft asset mismatch")
 		}
-		fmt.Println("manifest", hash(f[manifest]), "inventory", hash(must(json.Marshal(m))))
+		check(prepareReceipt(tag, commit, r.ID, hash(f[manifest]), inventoryHash(m)) == a[6], "prepare receipt")
+		fmt.Println("prepare receipt confirmed")
 	case "sign-offline":
 		write(filepath.Join(dir, signature), sign(load(dir, false), tag, commit, a[4], file(a[5], 32)))
 	case "verify-release":

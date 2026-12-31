@@ -8,6 +8,8 @@ on:
       expected_commit: {required: true, type: string}
       draft_release_id: {required: true, type: string}
       expected_manifest_sha256: {required: true, type: string}
+      prepare_receipt: {required: true, type: string}
+      signature_receipt: {required: true, type: string}
       expected_inventory_sha256: {required: true, type: string}
 permissions: {}
 concurrency:
@@ -47,6 +49,8 @@ jobs:
           test -z "$(git status --porcelain)"
           (cd frontend && npm ci --no-audit --no-fund && node --test && npm run build)
           git restore internal/web/dist/.gitkeep
+          go vet ./...
+          go test -race -count=1 ./...
           out="$RUNNER_TEMP/release-out"
           mkdir "$out"
           for arch in amd64 arm64; do
@@ -95,4 +99,6 @@ jobs:
           TARGET_SHA: ${{ inputs.expected_commit }}
           DRAFT_ID: ${{ inputs.draft_release_id }}
           EXPECTED_MANIFEST: ${{ inputs.expected_manifest_sha256 }}
+          PREPARE_RECEIPT: ${{ inputs.prepare_receipt }}
+          SIGNATURE_RECEIPT: ${{ inputs.signature_receipt }}
           EXPECTED_INVENTORY: ${{ inputs.expected_inventory_sha256 }}
