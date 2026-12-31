@@ -620,3 +620,10 @@ func (w *VMMachine) InstallInitialPanel(bin []byte) error {
 	_, e := w.v.create("panel", bin, 0555)
 	return e
 }
+
+func (w *VMMachine) DiagLockErr() string {
+	f, e := w.v.lock()
+	if e != nil { return e.Error() }
+	defer f.Close()
+	return "OK"
+}

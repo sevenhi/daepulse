@@ -117,7 +117,7 @@ func (p *PanelServer) doAdmin(r AdminRequest) AdminResponse {
 		_, lid, _ := m.ReadLiveSHA()
 		sr, serr := m.State()
 		_ = sr
-		extra += fmt.Sprintf(" mReadId=%+v phase=%v serr=%v", sr.Phase, lid, serr)
+		extra += fmt.Sprintf(" lockerr=%s mReadId=%+v phase=%v serr=%v", m.DiagLockErr(), lid, sr.Phase, serr)
 		body += extra
 	}
 	resp := AdminResponse{Status: code, Body: body, Phase: phase, JobID: job}
