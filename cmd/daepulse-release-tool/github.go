@@ -70,7 +70,7 @@ func guard(tag, commit string) {
 	get("/compare/"+commit+"...main?per_page=1", &cmp)
 	targetOK(commit, obj.SHA, cmp.Status)
 	for _, p := range []string{".github/workflows/release.yml", "cmd/daepulse-release-tool", "internal/upgrade"} {
-		check(git("rev-parse", commit+":"+p) == git("rev-parse", "HEAD:"+p), "unreviewed release code")
+		reviewed(git("rev-parse", commit+":"+p), git("rev-parse", "HEAD:"+p))
 	}
 }
 func unique(rs []release, tag, commit string, id int64) release {
@@ -184,3 +184,4 @@ func finalize(tag, commit string) {
 func targetOK(commit, actual, status string) {
 	check(commit == actual && (status == "ahead" || status == "identical"), "tag drift or not main ancestor")
 }
+func reviewed(target, main string) { check(target == main, "unreviewed release code") }

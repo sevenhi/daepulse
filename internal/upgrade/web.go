@@ -30,7 +30,8 @@ func validWeb(raw []byte) bool {
 	return e == nil
 }
 
-type reply struct {
+type reply = WebReply
+type WebReply struct {
 	Code int
 	MIME string
 	Body []byte
@@ -59,9 +60,11 @@ var vitePage = regexp.MustCompile(`^<!doctype html>
 $`)
 var simplePage = regexp.MustCompile(`^<!doctype html><html><body><script src="(/assets/[A-Za-z0-9_-]+\.js)"></script></body></html>$`)
 
+func webOK(web map[string]string, get func(string) reply) bool { return CheckWeb(web, get) }
+
 // get is a single fixed-origin, no-follow observation from the supervisor.
 // Reject late responses even if the observer exhausted its transport budget.
-func webOK(web map[string]string, get func(string) reply) bool {
+func CheckWeb(web map[string]string, get func(string) WebReply) bool {
 	deadline := time.Now().Add(10 * time.Second)
 	budget := 16 << 20
 	raw, e := json.Marshal(web)

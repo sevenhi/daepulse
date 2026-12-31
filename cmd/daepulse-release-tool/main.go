@@ -102,7 +102,10 @@ func (f files) add(name string, b []byte) {
 }
 func (f files) fingerprints() map[string]string {
 	out := map[string]string{}
+	budget := 16 << 20
 	for p, b := range f {
+		budget -= len(b)
+		check(budget >= 0, "web budget")
 		out[p] = hash(b)
 	}
 	check(upgrade.CheckWebFiles(out, func(p, _ string) []byte { return f[p] }), "web references")
@@ -222,6 +225,28 @@ func load(dir string, signed bool) files {
 }
 func unpack(raw []byte, expected string) files {
 	check(hash(raw) == expected, "archive digest")
+	// A bounded central directory prevents allocation of millions of entries
+	// before archive/zip can return its file list. Accept single-disk ZIP and ZIP64.
+	check(len(raw) >= 22, "truncated zip")
+	end := raw[len(raw)-22:]
+	u16 := binary.LittleEndian.Uint16
+	u32 := binary.LittleEndian.Uint32
+	u64 := binary.LittleEndian.Uint64
+	check(u32(end) == 0x06054b50 && u32(end[4:]) == 0 && u16(end[20:]) == 0, "zip trailer")
+	pos := uint64(len(raw) - 22)
+	size, offset := uint64(u32(end[12:])), uint64(u32(end[16:]))
+	if u16(end[10:]) == 65535 || size == 0xffffffff || offset == 0xffffffff {
+		check(pos >= 76, "zip64 length")
+		locator := raw[pos-20 : pos]
+		pos -= 76
+		trailer := raw[pos : pos+56]
+		check(u32(locator) == 0x07064b50 && u32(locator[4:]) == 0 && u64(locator[8:]) == pos && u32(locator[16:]) == 1, "zip64 locator")
+		check(u32(trailer) == 0x06064b50 && u64(trailer[4:]) == 44 && u64(trailer[16:]) == 0 && u64(trailer[24:]) == 4 && u64(trailer[32:]) == 4, "zip64 entries")
+		size, offset = u64(trailer[40:]), u64(trailer[48:])
+	} else {
+		check(u16(end[8:]) == 4 && u16(end[10:]) == 4, "zip entries")
+	}
+	check(size <= 64<<10 && offset <= pos && pos-offset == size, "zip directory")
 	z := must(zip.NewReader(bytes.NewReader(raw), int64(len(raw))))
 	a := allowed(false)
 	check(len(z.File) == len(a), "zip count")
@@ -238,13 +263,22 @@ func unpack(raw []byte, expected string) files {
 }
 func sign(f files, tag, commit, path string, pub ed25519.PublicKey) []byte {
 	validate(f, tag, commit)
-	check(hash(pub) == must(upgrade.ParseRelease(f[manifest], tag)).KeyID && len(pub) == 32, "independent key")
+	m := must(upgrade.ParseRelease(f[manifest], tag))
+	check(hash(pub) == m.KeyID && len(pub) == 32, "independent key")
+	// The cold checkout and its build inputs are reviewed independently of the bundle.
+	check(strings.TrimSpace(git("rev-parse", "HEAD")) == commit && git("status", "--porcelain") == "", "cold checkout")
+	check(maps.Equal(dist("internal/web/dist").fingerprints(), m.Web), "cold web build")
 	var seed []byte
 	if path == "-" {
 		seed = read(os.Stdin, 32)
 	} else {
-		check(must(os.Lstat(path)).Mode() == 0600, "seed must be 0600")
-		seed = file(path, 32)
+		st := must(os.Lstat(path))
+		check(st.Mode() == 0600 && st.Size() == 32, "seed must be 0600 and 32 bytes")
+		input := must(os.Open(path))
+		defer input.Close()
+		actual := must(input.Stat())
+		check(os.SameFile(st, actual) && actual.Mode() == 0600, "seed changed")
+		seed = read(input, 32)
 	}
 	defer clear(seed)
 	check(len(seed) == 32, "seed length")
