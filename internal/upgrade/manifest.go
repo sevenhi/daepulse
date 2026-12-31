@@ -144,3 +144,6 @@ func verify(keys []ed25519.PublicKey, raw, sig []byte, tag, current, arch string
 	}
 	return m, a, nil
 }
+
+// TrustAnchorConfigured reports key availability independently of execution policy.
+func TrustAnchorConfigured() bool { return len(productionKeys()) != 0 }

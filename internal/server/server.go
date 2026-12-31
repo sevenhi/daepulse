@@ -26,6 +26,7 @@ import (
 	"github.com/sevenhi/daepulse/internal/subscriptions"
 	"github.com/sevenhi/daepulse/internal/systemupdates"
 	"github.com/sevenhi/daepulse/internal/telemetry"
+	"github.com/sevenhi/daepulse/internal/upgrade"
 )
 
 const Version = "0.3.1"
@@ -192,6 +193,7 @@ func (s *Server) routes() {
 
 	// Read-only system/core version diagnostics (Slice 1)
 	m.HandleFunc("GET /api/system/updates", s.requireAdmin(s.handleSystemUpdates))
+	s.mountUpgrade(m, &upgradeAPI{enabled: UpgradeExecutionEnabled, trusted: upgrade.TrustAnchorConfigured()})
 
 	// Overview & SSE & History
 	m.HandleFunc("GET /api/overview", s.requireRead(s.handleOverview))

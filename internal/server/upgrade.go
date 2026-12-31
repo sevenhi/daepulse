@@ -1,0 +1,318 @@
+package server
+
+import (
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"io"
+	"mime"
+	"mime/multipart"
+	"net/http"
+	"net/url"
+	"regexp"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/sevenhi/daepulse/internal/auth"
+)
+
+// No production controller is linked. Only tests construct a runnable API.
+const UpgradeExecutionEnabled = false
+const upgradePath = "/api/system/upgrade"
+
+type upgradeBackup struct {
+	ID      string    `json:"backup_id"`
+	Version string    `json:"version"`
+	Created time.Time `json:"created_at"`
+	Prefix  string    `json:"sha256_prefix"`
+}
+type upgradeStatus struct {
+	Trusted bool            `json:"trust_anchor_configured"`
+	Enabled bool            `json:"execution_enabled"`
+	Phase   string          `json:"phase"`
+	Job     string          `json:"job_id"`
+	From    string          `json:"from_version"`
+	To      string          `json:"to_version"`
+	Code    string          `json:"error_code"`
+	Backups []upgradeBackup `json:"available_backups"`
+	Hint    string          `json:"manual_recovery_hint,omitempty"`
+}
+type upgradeController interface {
+	status(job string) upgradeStatus
+	accept(job, action, target string, parts map[string][]byte) bool
+}
+type confirmation struct {
+	session                      [32]byte
+	action, target, version, job string
+	expires                      time.Time
+}
+type upgradeAPI struct {
+	enabled, trusted bool
+	controller       upgradeController
+	busy             atomic.Bool
+	mu               sync.Mutex
+	tokens           map[string]confirmation
+	clock            func() time.Time
+}
+
+func (s *Server) mountUpgrade(m *http.ServeMux, a *upgradeAPI) {
+	for _, action := range []string{"status", "prepare-token", "upgrade", "offline", "rollback"} {
+		method := "POST"
+		if action == "status" {
+			method = "GET"
+		}
+		m.HandleFunc(method+" "+upgradePath+"/"+action, func(w http.ResponseWriter, r *http.Request) {
+			// LAN-open access alone cannot authorize upgrade operations.
+			st := s.store.Snapshot()
+			st.AuthMode = ""
+			if !auth.IsAuthorized(r, st, s.cfg.Auth.AdminToken) {
+				upgradeError(w, 401, "ERR_ADMIN_REQUIRED")
+				return
+			}
+			a.serve(w, r, action)
+		})
+	}
+}
+func upgradeError(w http.ResponseWriter, n int, code string) {
+	writeJSON(w, n, map[string]string{"error_code": code})
+}
+func nonce() string { var buf [16]byte; rand.Read(buf[:]); return hex.EncodeToString(buf[:]) }
+
+var digestPattern = regexp.MustCompile("^[a-f0-9]{64}$")
+var opaqueID = regexp.MustCompile("^[a-f0-9]{32}$")
+var displayVersion = regexp.MustCompile("^[0-9]+[.][0-9]+[.][0-9]+$")
+var prefixPattern = regexp.MustCompile("^[a-f0-9]{8,12}$")
+
+func (a *upgradeAPI) snapshot(job string) upgradeStatus {
+	s := upgradeStatus{Phase: "idle", From: Version}
+	if a.controller != nil {
+		s = a.controller.status("")
+		if job != "" && s.Phase != "failed_manual_required" {
+			s = a.controller.status(job)
+		}
+	}
+	s.Enabled = a.enabled && a.controller != nil
+	s.Trusted = a.trusted
+	s.Hint = ""
+	switch s.Phase {
+	case "failed_manual_required":
+		s.Hint = "请停止重试，联系管理员核验备份和面板健康后手动恢复。"
+	case "idle", "preparing", "prepared", "armed", "switching", "verifying", "rolling_back", "rollback_verifying", "boot_recovering", "completed", "rolled_back", "aborted_executor_exited", "aborted_arm_failed", "aborted_lock_timeout", "aborted_parent_not_stopped", "aborted_recovered":
+	default:
+		s.Phase = "unknown"
+	}
+	if !opaqueID.MatchString(s.Job) {
+		s.Job = ""
+	}
+	if !displayVersion.MatchString(s.From) {
+		s.From = ""
+	}
+	if !displayVersion.MatchString(s.To) {
+		s.To = ""
+	}
+	switch s.Code {
+	case "ERR_VERIFICATION_FAILED", "ERR_ROLLBACK_FAILED", "ERR_MANUAL_REQUIRED":
+	default:
+		s.Code = ""
+	}
+	clean := []upgradeBackup{}
+	for _, b := range s.Backups {
+		if opaqueID.MatchString(b.ID) && displayVersion.MatchString(b.Version) && prefixPattern.MatchString(b.Prefix) {
+			clean = append(clean, b)
+		}
+	}
+	s.Backups = clean
+	return s
+}
+func sameOrigin(r *http.Request) bool {
+	scheme := "http"
+	if r.TLS != nil {
+		scheme = "https"
+	}
+	if r.Header.Get("X-Upgrade-Request") != "1" {
+		return false
+	}
+	found := false
+	for _, key := range []string{"Origin", "Referer"} {
+		values := r.Header.Values(key)
+		if len(values) == 0 {
+			continue
+		}
+		if len(values) != 1 {
+			return false
+		}
+		u, e := url.Parse(values[0])
+		if e != nil || u.Scheme != scheme || !strings.EqualFold(u.Host, r.Host) || u.User != nil || key == "Origin" && values[0] != scheme+"://"+r.Host {
+			return false
+		}
+		found = true
+	}
+	return found
+}
+func (a *upgradeAPI) serve(w http.ResponseWriter, r *http.Request, action string) {
+	if action == "status" {
+		writeJSON(w, 200, a.snapshot(r.URL.Query().Get("job_id")))
+		return
+	}
+	if !a.enabled || a.controller == nil {
+		upgradeError(w, 503, "ERR_UPGRADE_EXECUTION_DISABLED")
+		return
+	}
+	if !a.trusted {
+		upgradeError(w, 503, "ERR_TRUST_ANCHOR_UNCONFIGURED")
+		return
+	}
+	if !sameOrigin(r) {
+		upgradeError(w, 403, "ERR_ORIGIN")
+		return
+	}
+	if a.snapshot("").Phase == "failed_manual_required" {
+		upgradeError(w, 409, "ERR_MANUAL_REQUIRED")
+		return
+	}
+	now := time.Now()
+	if a.clock != nil {
+		now = a.clock()
+	}
+	cookie := ""
+	if c, e := r.Cookie(auth.CookieName); e == nil {
+		cookie = c.Value
+	}
+	session := sha256.Sum256([]byte(r.Header.Get("Authorization") + "\x00" + cookie))
+	target := r.Header.Get("X-Upgrade-Target")
+	if action == "prepare-token" {
+		op := r.Header.Get("X-Upgrade-Action")
+		if !((op == "upgrade" || op == "offline") && digestPattern.MatchString(target) || op == "rollback" && opaqueID.MatchString(target)) {
+			upgradeError(w, 400, "ERR_TARGET")
+			return
+		}
+		token, job := nonce(), nonce()
+		a.mu.Lock()
+		if a.tokens == nil {
+			a.tokens = map[string]confirmation{}
+		}
+		for k, c := range a.tokens {
+			if !now.Before(c.expires) {
+				delete(a.tokens, k)
+			}
+		}
+		a.tokens[token] = confirmation{session, op, target, Version, job, now.Add(5 * time.Minute)}
+		a.mu.Unlock()
+		writeJSON(w, 200, map[string]string{"confirm_token": token, "job_id": job})
+		return
+	}
+	token := r.Header.Get("X-Confirm-Token")
+	a.mu.Lock()
+	c, ok := a.tokens[token]
+	delete(a.tokens, token)
+	a.mu.Unlock()
+	if !ok || c.session != session || c.action != action || c.target != target || c.version != Version || !now.Before(c.expires) {
+		upgradeError(w, 403, "ERR_CONFIRMATION")
+		return
+	}
+	if !a.busy.CompareAndSwap(false, true) {
+		upgradeError(w, 409, "ERR_BUSY")
+		return
+	}
+	defer a.busy.Store(false)
+	var parts map[string][]byte
+	if action == "offline" {
+		var status int
+		parts, status = readBundle(w, r)
+		if status != 0 {
+			upgradeError(w, status, "ERR_BUNDLE")
+			return
+		}
+		if hex.EncodeToString(parts["binary"]) != target {
+			upgradeError(w, 400, "ERR_DIGEST")
+			return
+		}
+	}
+	if !a.controller.accept(c.job, action, target, parts) {
+		upgradeError(w, 409, "ERR_BUSY")
+		return
+	}
+	writeJSON(w, 202, map[string]string{"job_id": c.job})
+}
+
+const overhead = 256 << 10
+const bundleLimit = 64<<20 + 64<<10 + 4<<10 + overhead
+
+type countedBody struct {
+	io.Reader
+	n int64
+}
+
+func (c *countedBody) Read(p []byte) (int, error) {
+	n, e := c.Reader.Read(p)
+	c.n += int64(n)
+	return n, e
+}
+func readBundle(w http.ResponseWriter, r *http.Request) (map[string][]byte, int) {
+	if r.ContentLength > bundleLimit {
+		return nil, 413
+	}
+	mt, params, e := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if e != nil || mt != "multipart/form-data" || params["boundary"] == "" || r.Header.Get("Content-Encoding") != "" {
+		return nil, 400
+	}
+	body := &countedBody{Reader: http.MaxBytesReader(w, r.Body, bundleLimit)}
+	reader := multipart.NewReader(body, params["boundary"])
+	limits := map[string]int64{"binary": 64 << 20, "manifest": 64 << 10, "signature": 4 << 10}
+	parts := map[string][]byte{}
+	var payload int64
+	failure := func(err error) (map[string][]byte, int) {
+		var large *http.MaxBytesError
+		if errors.As(err, &large) || errors.Is(err, multipart.ErrMessageTooLarge) || body.n-payload > overhead {
+			return nil, 413
+		}
+		return nil, 400
+	}
+	for {
+		part, err := reader.NextRawPart()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return failure(err)
+		}
+		name := part.FormName()
+		limit := limits[name]
+		if limit == 0 || parts[name] != nil || part.Header.Get("Content-Encoding") != "" || part.Header.Get("Content-Transfer-Encoding") != "" {
+			return nil, 400
+		}
+		// The mock receives the ELF digest only. Never stage or retain executable bytes.
+		var data []byte
+		var size int64
+		limited := io.LimitReader(part, limit+1)
+		if name == "binary" {
+			h := sha256.New()
+			size, err = io.Copy(h, limited)
+			data = h.Sum(nil)
+		} else {
+			data, err = io.ReadAll(limited)
+			size = int64(len(data))
+		}
+		payload += size
+		if size > limit || body.n-payload > overhead+4096 {
+			return nil, 413
+		}
+		if err != nil || size == 0 {
+			return failure(err)
+		}
+		parts[name] = data
+	}
+	if _, err := io.Copy(io.Discard, body); err != nil {
+		return failure(err)
+	}
+	if body.n-payload > overhead {
+		return nil, 413
+	}
+	if len(parts) != 3 {
+		return nil, 400
+	}
+	return parts, 0
+}

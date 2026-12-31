@@ -81,8 +81,8 @@ test('system updates card renders two read-only rows and explicit check button',
   assert.match(html, /512 MB/);
   assert.match(html, /2<\/span> 个 · 最新/);
   assert.match(html, /只读版本诊断/);
-  assert.match(html, /后续受保护阶段/);
-  assert.equal((html.match(/<button/g) || []).length, 1);
+  assert.match(html, /不会安装或重启/);
+  assert.equal((html.match(/<button/g) || []).length, 4);
   assert.doesNotMatch(html, /下载安装|立即升级|一键回滚/);
 });
 
