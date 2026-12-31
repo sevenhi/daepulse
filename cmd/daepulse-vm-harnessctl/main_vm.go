@@ -147,6 +147,25 @@ func run(args []string) error {
 		code := m.Access(opt.Method, opt.SHA, opt.Path, opt.Local, opt.Auth)
 		fmt.Printf(`{"access":%d}`+"\n", code)
 		return nil
+	case "startup-tick":
+		m, err := openM(*dir)
+		if err != nil { return err }
+		defer m.Close()
+		bm, err := vmharness.LoadBundleMeta(*dir)
+		if err != nil { return err }
+		var pr upgrade.VMProof
+		if *sha != "" {
+			for _, x := range []upgrade.VMProof{bm.OldProof, bm.NextProof} {
+				if x.SHA == *sha { pr = x }
+			}
+		}
+		if pr.SHA == "" { pr = bm.OldProof }
+		dl := time.Now().Add(time.Duration(*bootUntilSec + 30) * time.Second)
+		if *bootUntilSec == 0 { dl = time.Now().Add(20 * time.Second) }
+		err = m.Startup(pr, dl)
+		fmt.Printf("{\"startup_err\":%q}\n", errString(err))
+		if err != nil { return fmt.Errorf("%v", err) }
+		return nil
 	case "admit", "rollback":
 		act := "upgrade"
 		if sub == "rollback" {
