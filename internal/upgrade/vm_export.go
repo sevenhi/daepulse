@@ -9,7 +9,10 @@ import (
 	"errors"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -188,17 +191,7 @@ func NewVMMachine(dir string, keys []ed25519.PublicKey, recoveryKeys []ed25519.P
 		env:          vmEnvAdapter{env},
 	}
 	m.dispatch = func(loc locator, a ack) error {
-		// The executor process itself writes the ACK using its own vault handle.
-		// Dispatch over HTTP/pipe is done by caller via VMDispatch hook on parent;
-		// default direct acknowledgement matches sendAck semantics.
-		sub, e := openVMVaultAtID(loc.Path, loc)
-		if e != nil {
-			return e
-		}
-		defer sub.close()
-		cm := &machine{v: sub, env: vmEnvAdapter{env}}
-		_, e = cm.acknowledge(a)
-		return e
+		return spawnACKChild(loc.Path, a)
 	}
 	return &VMMachine{m: m, v: v, keys: keys, arch: arch}, nil
 }
@@ -493,6 +486,13 @@ func (w *VMMachine) InjectBootUntilForTest(t time.Time) error {
 	if e != nil {
 		return e
 	}
+	if bid := nowBootID(); bid != "" {
+		// Keep persisted CLOCK_BOOTTIME lease deadline and job-deadline record
+		// consistent so subsequent same-boot comparisons use the monotonic clock.
+		if err := w.v.rebindDeadline(&s, t); err != nil {
+			return err
+		}
+	}
 	s.BootUntil = t
 	return w.v.save(s)
 }
@@ -517,16 +517,116 @@ func (w *VMMachine) LockBusy() bool {
 
 // SetWorkerSpawner dispatches an ACK handshake using a separate vault handle
 // (mirrors the test sendAck contract) writing the exact launch() ack.
+// ACKDispatchTrace records the last independent ACK child process handshake.
+type ACKDispatchTrace struct {
+	ChildPID     int    `json:"child_pid"`
+	WorkerPID    int64  `json:"worker_pid"`
+	Job          string `json:"job"`
+	UpgraderBin  string `json:"upgrader_bin"`
+	Fault        string `json:"fault"`
+	StartedUnixN int64  `json:"started_unix_ns"`
+	ElapsedMS    int64  `json:"elapsed_ms"`
+	Err          string `json:"err"`
+}
+
+// spawnACKChild spawns a real, independent upgrader child process to complete
+// the ACK handshake (process start + vault open + acknowledge + exit). The
+// parent never calls m.acknowledge() in-process here.
+func spawnACKChild(dir string, a ack) error {
+	ub := os.Getenv("DAEPULSE_VM_ACK_BIN")
+	if ub == "" {
+		ub = "/usr/libexec/daepulse-upgrader"
+	}
+	if st, err := os.Stat(ub); err != nil || st.IsDir() || st.Mode()&0111 == 0 {
+		ub = filepath.Join(dir, "upgrader")
+	}
+	args := []string{
+		"--mode=ack-target", "--dir=" + dir,
+		"--job=" + a.Job, "--nonce=" + a.Nonce, "--uuid=" + a.Worker.UUID,
+		"--target-pid=" + strconv.FormatInt(a.Worker.Proc.PID, 10),
+		"--target-ticks=" + strconv.FormatInt(a.Worker.Proc.Ticks, 10),
+		"--target-boot=" + a.Worker.Proc.Boot,
+	}
+	start := time.Now()
+	fault := os.Getenv("DAEPULSE_VM_ACK_FAULT")
+	if b, err := os.ReadFile(filepath.Join(dir, "ack-fault-test")); err == nil {
+		if s := strings.TrimSpace(string(b)); s != "" {
+			fault = s
+		}
+	}
+	cmd := exec.Command(ub, args...)
+	cmd.Env = append(os.Environ(), "DAEPULSE_VM_ACK_FAULT="+fault)
+	logPath := filepath.Join(filepath.Dir(dir), "ack-child-"+a.Job+".log")
+	logF, _ := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
+	if logF != nil {
+		defer logF.Close()
+		cmd.Stdout, cmd.Stderr = logF, logF
+	}
+	tr := ACKDispatchTrace{
+		WorkerPID: a.Worker.Proc.PID, Job: a.Job, UpgraderBin: ub,
+		Fault: fault, StartedUnixN: start.UnixNano(),
+	}
+	writeTrace := func() {
+		raw, _ := json.Marshal(tr)
+		_ = os.WriteFile(filepath.Join(dir, "ack-dispatch-last.json"), raw, 0600)
+	}
+	if err := cmd.Start(); err != nil {
+		tr.Err = err.Error()
+		writeTrace()
+		return err
+	}
+	tr.ChildPID = cmd.Process.Pid
+	writeTrace()
+	// Bound total child lifetime; also used to kill a child that hangs without
+	// sending ACK (no-ack fault switch) so parent never advances to armed.
+	timeout := 16 * time.Second
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	var werr error
+	select {
+	case werr = <-done:
+	case <-time.After(timeout):
+		_ = cmd.Process.Kill()
+		<-done
+		werr = errors.New("ack child timed out without completing ACK")
+	}
+	tr.ElapsedMS = time.Since(start).Milliseconds()
+	if werr != nil {
+		tr.Err = werr.Error()
+	} else {
+		// Child exited 0: still verify the ACK file was actually created.
+		if _, _, e := openVaultReadAck(dir, a.Job); e != nil {
+			tr.Err = "ack child exited 0 without writing ACK: " + e.Error()
+			werr = errors.New(tr.Err)
+		}
+	}
+	writeTrace()
+	return werr
+}
+
+func openVaultReadAck(dir, job string) ([]byte, fileID, error) {
+	sub, err := openVMVaultExisting(dir)
+	if err != nil {
+		return nil, fileID{}, err
+	}
+	defer sub.close()
+	return sub.read("handoff."+job+".ack", 0600)
+}
+
+// LastACKDispatchTrace returns the trace of the most recent ACK child spawn.
+func LastACKDispatchTrace(dir string) (ACKDispatchTrace, error) {
+	var tr ACKDispatchTrace
+	b, err := os.ReadFile(filepath.Join(dir, "ack-dispatch-last.json"))
+	if err != nil {
+		return tr, err
+	}
+	err = json.Unmarshal(b, &tr)
+	return tr, err
+}
+
 func (w *VMMachine) SetWorkerSpawner(upx, dir string, keys, recKeys []ed25519.PublicKey) {
 	w.m.dispatch = func(loc locator, a ack) error {
-		sub, err := openVMVaultExisting(loc.Path)
-		if err != nil {
-			return err
-		}
-		defer sub.close()
-		cm := &machine{v: sub, env: w.m.env}
-		_, aerr := cm.acknowledge(a)
-		return aerr
+		return spawnACKChild(loc.Path, a)
 	}
 }
 
@@ -577,6 +677,15 @@ func (w *VMMachine) BootDeadlineInfo() (string, time.Time, error) {
 	return d.Nonce, d.Until, e
 }
 
+// BootDeadlineBootID returns the boot_id bound to the persisted deadline.
+func (w *VMMachine) BootDeadlineBootID() string {
+	d, e := w.v.deadline()
+	if e != nil {
+		return ""
+	}
+	return d.BootID
+}
+
 // MakeVMMProofHelper is an alias kept for harnessctl caller symmetry.
 func MakeVMMProofHelper(priv ed25519.PrivateKey, version, commit string, bin []byte, web map[string]string) (VMProof, error) {
 	return MakeVMProof(priv, version, commit, bin, web)
@@ -592,6 +701,30 @@ func (w *VMMachine) InstallInitialPanel(bin []byte) error {
 }
 
 func (w *VMMachine) EnterBarrier() (func(), error) { return w.m.enter() }
+
+// GateDrainTest closes this machine's in-process UpgradeGate and waits for
+// active in-process barrier holders to drain (exact m.gate.drain path used by
+// admit). Never touches other processes' m.gate structs.
+func (w *VMMachine) GateDrainTest(ctx context.Context) bool { return w.m.gate.drain(ctx) }
+
+// GateReleaseTest reopens this process's in-process UpgradeGate.
+func (w *VMMachine) GateReleaseTest() { w.m.gate.release() }
+
+// EnterProbe probes in-process gate closure under the gate mutex without
+// blocking: returns true when this machine's in-process UpgradeGate is closed
+// to new barrier entrants (i.e. same-process UpgradeGate intercept active).
+func (w *VMMachine) EnterProbe() bool {
+	w.m.gate.mu.Lock()
+	defer w.m.gate.mu.Unlock()
+	return w.m.gate.closed
+}
+
+// GateActive returns in-process active barrier count (same-process m.gate).
+func (w *VMMachine) GateActive() int {
+	w.m.gate.mu.Lock()
+	defer w.m.gate.mu.Unlock()
+	return w.m.gate.active
+}
 func (w *VMMachine) ExpectedLive() (string, string, string) {
 	s, e := w.v.load()
 	if e != nil {

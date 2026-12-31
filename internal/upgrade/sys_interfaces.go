@@ -22,6 +22,27 @@ var monoNow = time.Now
 // clockBootID identifies the current kernel boot. Empty means untracked.
 var clockBootID = func() string { return "" }
 
+// nowBootID returns the current kernel boot_id for binding persisted lease
+// deadlines to CLOCK_BOOTTIME. Untagged builds return "" (wall-clock behavior).
+var nowBootID = func() string { return "" }
+
+// bootLeaseExpired compares a persisted lease deadline without using the wall
+// clock within one boot_id. In untagged builds (or legacy records without a
+// BootID) it preserves the exact original wall-clock comparison.
+// Across different boot_ids, monotonic values must never be compared directly;
+// the lease is treated as not wall-expired here so the reboot recovery path
+// takes ownership and re-binds the deadline to the new boot's CLOCK_BOOTTIME.
+func bootLeaseExpired(now time.Time, leaseBootID string, leaseUntil time.Time) bool {
+	cur := nowBootID()
+	if cur == "" || leaseBootID == "" {
+		return !now.Before(leaseUntil)
+	}
+	if cur != leaseBootID {
+		return false
+	}
+	return !now.Before(leaseUntil)
+}
+
 // wallNow is the wall clock source (used only for reporting/timestamps).
 func wallNow() time.Time { return time.Now().Add(monoOffset()) }
 

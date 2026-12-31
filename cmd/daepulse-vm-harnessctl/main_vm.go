@@ -12,11 +12,14 @@ import (
 	"fmt"
 	"io"
 	"mime"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -160,8 +163,8 @@ func run(args []string) error {
 			}
 		}
 		if pr.SHA == "" { pr = bm.OldProof }
-		dl := time.Now().Add(time.Duration(*bootUntilSec + 30) * time.Second)
-		if *bootUntilSec == 0 { dl = time.Now().Add(20 * time.Second) }
+		dl := upgrade.VMMonoNow().Add(time.Duration(*bootUntilSec + 30) * time.Second)
+		if *bootUntilSec == 0 { dl = upgrade.VMMonoNow().Add(20 * time.Second) }
 		err = m.Startup(pr, dl)
 		fmt.Printf("{\"startup_err\":%q}\n", errString(err))
 		if err != nil { return fmt.Errorf("%v", err) }
@@ -201,6 +204,97 @@ func run(args []string) error {
 			act = "rollback"
 		}
 		return doAdmit(*dir, act, *sha, *job, *extraJSON)
+	case "fd-stress":
+		// Concurrent EnsureParentChain stress + /proc/self/fd stability check.
+		workers := int(*bootUntilSec)
+		if workers <= 0 {
+			workers = 16
+		}
+		rounds := 200
+		countFDs := func() int {
+			ents, _ := os.ReadDir("/proc/self/fd")
+			return len(ents)
+		}
+		runtime.GC()
+		time.Sleep(50 * time.Millisecond)
+		before := countFDs()
+		var wg sync.WaitGroup
+		errs := make(chan error, workers*rounds)
+		for w := 0; w < workers; w++ {
+			wg.Add(1)
+			go func(id int) {
+				defer wg.Done()
+				for r := 0; r < rounds; r++ {
+					p := "/overlay/daepulse-vm/vault"
+					if id%2 == 1 {
+						p = "/etc/rc.d"
+					}
+					if err := upgrade.EnsureParentChain(p); err != nil {
+						errs <- err
+					}
+					// Also exercise nonexistent and bad-link components.
+					_ = upgrade.EnsureParentChain(p + "/nonexistent-subdir")
+				}
+			}(w)
+		}
+		wg.Wait()
+		close(errs)
+		runtime.GC()
+		time.Sleep(50 * time.Millisecond)
+		after := countFDs()
+		nerr := len(errs)
+		var firstErr string
+		for e := range errs {
+			firstErr = e.Error()
+			break
+		}
+		fmt.Printf("{\"workers\":%d,\"rounds_per_worker\":%d,\"total_calls\":%d,\"fd_before\":%d,\"fd_after\":%d,\"expected_bad_path_errs\":%d,\"unexpected_errs\":%d,\"first_unexpected\":%q}\n",
+			workers, rounds, workers*rounds, before, after, workers*rounds, nerr-workers*rounds, firstErr)
+		return nil
+	case "http-src":
+		// Send a real HTTP request with explicit source IP binding (LocalAddr).
+		// Used to verify local=IP.IsLoopback() for non-loopback RemoteAddr inside
+		// a -nic none isolated VM (e.g. src_ip=10.99.0.2 -> dst 10.99.0.1).
+		var spec struct {
+			URL    string `json:"url"`
+			SrcIP  string `json:"src_ip"`
+			Method string `json:"method"`
+		}
+		_ = json.Unmarshal([]byte(*extraJSON), &spec)
+		if spec.Method == "" {
+			spec.Method = "GET"
+		}
+		dialer := &net.Dialer{Timeout: 10 * time.Second}
+		if spec.SrcIP != "" {
+			dialer.LocalAddr = &net.TCPAddr{IP: net.ParseIP(spec.SrcIP)}
+		}
+		tr := &http.Transport{DialContext: dialer.DialContext, Proxy: nil}
+		cl := &http.Client{Timeout: 15 * time.Second, Transport: tr}
+		req, _ := http.NewRequest(spec.Method, spec.URL, nil)
+		resp, err := cl.Do(req)
+		if err != nil {
+			fmt.Printf(`{"http_err":%q}`+"\n", err.Error())
+			return err
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		fmt.Printf("{\"status\":%d,\"remote_ip\":%q,\"src_ip\":%q,\"body\":%q}\n", resp.StatusCode, spec.URL, spec.SrcIP, string(b))
+		return nil
+	case "deadline-info":
+		m, err := openM(*dir)
+		if err != nil {
+			return err
+		}
+		defer m.Close()
+		_, until, derr := m.BootDeadlineInfo()
+		s, serr := m.State()
+		bid := ""
+		if bf, err := os.ReadFile("/proc/sys/kernel/random/boot_id"); err == nil {
+			bid = strings.TrimSpace(string(bf))
+		}
+		fmt.Printf("{\"boot_id\":%q,\"deadline_boot_id\":%q,\"boot_until_ns\":%d,\"mono_now_ns\":%d,\"wall_now_unix\":%d,\"phase\":%q,\"deadline_err\":%q,\"state_err\":%q}\n",
+			bid, m.BootDeadlineBootID(), until.UnixNano(), upgrade.VMMonoNow().UnixNano(), time.Now().Unix(), s.Phase, errString(derr), errString(serr))
+		return nil
 	case "state":
 		m, err := openM(*dir)
 		if err != nil {
@@ -245,6 +339,15 @@ func run(args []string) error {
 }
 
 func pubKeys() ([]ed25519.PublicKey, error) { return vmharness.TestPublicKeys() }
+
+func TestPubHexForBuild() string {
+	if TestPubHexOverride != "" {
+		return TestPubHexOverride
+	}
+	return vmharness.TestPubHexValue()
+}
+
+var TestPubHexOverride string
 
 func openM(dir string) (*upgrade.VMMachine, error) {
 	k, err := pubKeys()
@@ -418,7 +521,8 @@ func main() { _ = vmVariant; vmharness.RunPanelMain() }
 		return nil, err
 	}
 	out := filepath.Join(tmpDir, "daepulse")
-	cmd := exec.Command("go", "build", "-tags", "daepulse_vm_harness", "-overlay="+ov, "-buildvcs=true", "-trimpath", "-ldflags=-s -w", "-o", out, "./cmd/daepulse")
+	ldf := "-s -w -X github.com/sevenhi/daepulse/internal/vmharness.TestPubHex=" + TestPubHexForBuild()
+	cmd := exec.Command("go", "build", "-tags", "daepulse_vm_harness", "-overlay="+ov, "-buildvcs=true", "-trimpath", "-ldflags="+ldf, "-o", out, "./cmd/daepulse")
 	cmd.Dir = repoRoot
 	cmd.Env = append(os.Environ(), "CGO_ENABLED=0", "GOOS=linux", "GOARCH=arm64", "GOTOOLCHAIN=local", "GOPROXY=off")
 	outB, err := cmd.CombinedOutput()

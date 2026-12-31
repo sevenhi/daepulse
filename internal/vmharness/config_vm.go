@@ -66,11 +66,15 @@ func SaveConfig(c *Config) error {
 	return os.WriteFile(filepath.Join(c.Dir, "harness.json"), b, 0600)
 }
 
+// PublicKey returns the ONLY trust anchor permitted in tagged harness builds:
+// the -ldflags -X injected TestPubHex constant. Config.PubHex (from bundle.json
+// or any ordinary bundle metadata) is NEVER consulted as a trust root.
 func PublicKey(c *Config) (ed25519.PublicKey, error) {
-	h := c.PubHex
-	if h == "" {
-		h = TestPubHex
-	}
+	return TestPublicKeysFirst()
+}
+
+func TestPublicKeysFirst() (ed25519.PublicKey, error) {
+	h := TestPubHex
 	b, err := hex.DecodeString(h)
 	if err != nil || len(b) != ed25519.PublicKeySize {
 		return nil, errors.New("invalid injected public key")
@@ -227,6 +231,9 @@ func vmAlive(p upgrade.VMProcess) bool {
 	return err == nil && q.Ticks == p.Ticks && q.Boot == p.Boot
 }
 func procExe(pid int) string { return upgrade.VMProcExePath(pid) }
+
+// TestPubHexValue returns the raw injected hex constant (build-time anchor).
+func TestPubHexValue() string { return TestPubHex }
 
 // TestPublicKeys returns the injected test trust key slice for VM machine open.
 func TestPublicKeys() ([]ed25519.PublicKey, error) {

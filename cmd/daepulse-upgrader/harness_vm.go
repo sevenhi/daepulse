@@ -41,6 +41,9 @@ func harnessMain(args []string) error {
 	uuid := fs.String("uuid", "", "executor uuid")
 	report := fs.String("report", "", "worker identity report file")
 	timeoutSec := fs.Int("timeout-sec", 60, "deadline budget seconds")
+	targetPID := fs.Int64("target-pid", 0, "ack-target worker pid")
+	targetTicks := fs.Int64("target-ticks", 0, "ack-target worker start ticks")
+	targetBoot := fs.String("target-boot", "", "ack-target worker boot id")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -97,6 +100,34 @@ func harnessMain(args []string) error {
 		w := selfExecutor(*uuid)
 		return m.Acknowledge(upgrade.VMAck{Job: *job, Nonce: *nonce, Worker: w})
 
+	case "ack-target":
+		// Executed as an INDEPENDENT child process spawned by the parent
+		// machine's dispatch (NewVMMachine / SetWorkerSpawner). Completes the
+		// real process-start + ACK handshake against the target worker identity.
+		if os.Getenv("DAEPULSE_VM_ACK_FAULT") == "die" {
+			fmt.Printf("ack-target fault=die child_pid=%d killing self via SIGKILL\n", os.Getpid())
+			_ = syscall.Kill(os.Getpid(), syscall.SIGKILL)
+			os.Exit(42)
+		}
+		if os.Getenv("DAEPULSE_VM_ACK_FAULT") == "noack" {
+			fmt.Printf("ack-target fault=noack child_pid=%d withholding ACK\n", os.Getpid())
+			time.Sleep(60 * time.Second)
+			return nil
+		}
+		m, err := openTaggedMachine(*dir, env)
+		if err != nil {
+			fmt.Printf("ack-target open err child_pid=%d err=%v\n", os.Getpid(), err)
+			return err
+		}
+		defer m.Close()
+		w := upgrade.VMExecutor{
+			Proc: upgrade.VMProcess{Boot: *targetBoot, PID: *targetPID, Ticks: *targetTicks},
+			UUID: *uuid,
+		}
+		err = m.Acknowledge(upgrade.VMAck{Job: *job, Nonce: *nonce, Worker: w})
+		fmt.Printf("ack-target child_pid=%d target_pid=%d uuid=%s ack_err=%v\n", os.Getpid(), *targetPID, *uuid, err)
+		return err
+
 	case "run", "boot-recover":
 		// S95 entry points: drive non-terminal jobs until an open (terminal)
 		// phase is persisted, fsync vault dir, then exit 0 so procd respawn
@@ -106,7 +137,8 @@ func harnessMain(args []string) error {
 			return err
 		}
 		defer m.Close()
-		deadline := time.Now().Add(time.Duration(*timeoutSec) * time.Second)
+		// Monotonic CLOCK_BOOTTIME budget: immune to wall-clock `date -s` jumps.
+		startMono := upgrade.VMMonoNow()
 		recoveryUUID := vmharnessID()
 		for {
 			s, e := m.State()
@@ -114,14 +146,16 @@ func harnessMain(args []string) error {
 				return e
 			}
 			if isOpenPhase(s.Phase) || s.Phase == "failed_manual_required" {
-				if fd, oerr := syscall.Open(*dir, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0); oerr == nil {
-					_ = syscall.Fsync(fd)
-					_ = syscall.Close(fd)
+				// Strict file + parent directory fsync; any failure returns
+				// non-zero (never swallowed).
+				if ferr := fsyncVaultStrict(*dir); ferr != nil {
+					fmt.Printf("terminal fsync failed phase=%s err=%v\n", s.Phase, ferr)
+					return fmt.Errorf("terminal fsync failed: %w", ferr)
 				}
-				fmt.Printf("terminal phase=%s attempts=%d\n", s.Phase, s.Attempts)
+				fmt.Printf("terminal phase=%s attempts=%d start_count_marker=1\n", s.Phase, s.Attempts)
 				return nil
 			}
-			if time.Now().After(deadline) {
+			if upgrade.VMMonoNow().Sub(startMono) > time.Duration(*timeoutSec)*time.Second {
 				_ = m.Watch()
 				return fmt.Errorf("timeout with non-terminal phase %s", s.Phase)
 			}
@@ -181,6 +215,36 @@ func vmharnessID() string { return vmharness.RandHexID() }
 func selfExecutor(uuid string) upgrade.VMExecutor {
 	p, _ := upgrade.VMProcProcess(os.Getpid())
 	return upgrade.VMExecutor{Proc: p, UUID: uuid}
+}
+
+// fsyncVaultStrict fsyncs the vault directory file descriptor and its parent
+// directory chain component, returning any open/fsync/close error.
+func fsyncVaultStrict(dir string) error {
+	fd, err := syscall.Open(dir, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return fmt.Errorf("open vault dir for fsync: %w", err)
+	}
+	syncErr := syscall.Fsync(fd)
+	closeErr := syscall.Close(fd)
+	if syncErr != nil {
+		return fmt.Errorf("fsync vault dir: %w", syncErr)
+	}
+	if closeErr != nil {
+		return fmt.Errorf("close vault dir: %w", closeErr)
+	}
+	pfd, err := syscall.Open(filepath.Dir(filepath.Clean(dir)), syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return fmt.Errorf("open parent dir for fsync: %w", err)
+	}
+	pSyncErr := syscall.Fsync(pfd)
+	pCloseErr := syscall.Close(pfd)
+	if pSyncErr != nil {
+		return fmt.Errorf("fsync parent dir: %w", pSyncErr)
+	}
+	if pCloseErr != nil {
+		return fmt.Errorf("close parent dir: %w", pCloseErr)
+	}
+	return nil
 }
 
 func pubKeys() []ed25519.PublicKey {

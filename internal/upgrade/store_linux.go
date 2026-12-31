@@ -157,7 +157,8 @@ func (v *vault) remove(name string, id fileID, mode uint32) error {
 // every subsequent state/witness transition, including the final rename.
 type deadlineRecord struct {
 	Nonce string
-	Until time.Time
+	Until  time.Time
+	BootID string `json:",omitempty"`
 }
 
 const deadlineName = "job-deadline"
@@ -170,12 +171,37 @@ func (v *vault) deadline() (deadlineRecord, error) {
 	}
 	return d, nil
 }
+// leaseBoot returns the boot_id bound to s's persisted BootUntil deadline.
+// Empty when untracked or when no matching deadline record exists.
+func (v *vault) leaseBoot(s record) string {
+	if d, err := v.deadline(); err == nil && d.Nonce == s.Nonce && d.Until.Equal(s.BootUntil) {
+		return d.BootID
+	}
+	return ""
+}
+
+// rebindDeadline re-anchors the persisted lease deadline to the current boot's
+// monotonic clock (only on a cross-boot_id reboot recovery takeover).
+func (v *vault) rebindDeadline(s *record, until time.Time) error {
+	d := deadlineRecord{s.Nonce, until, nowBootID()}
+	raw, _ := json.Marshal(d)
+	tmp := "deadline-" + randomID()
+	if _, err := v.create(tmp, raw, 0600); err != nil {
+		return err
+	}
+	if syscall.Renameat(v.fd(), tmp, v.fd(), deadlineName) != nil || syncAfterDirChange(v.dir) != nil {
+		return denied
+	}
+	s.BootUntil = until
+	return v.save(*s)
+}
+
 func (v *vault) save(s record) error {
 	return v.saveWithClock(s, nil)
 }
 func (v *vault) saveWithClock(s record, now func() time.Time) error {
 	if s.Phase == preparing {
-		d := deadlineRecord{s.Nonce, s.BootUntil}
+		d := deadlineRecord{s.Nonce, s.BootUntil, nowBootID()}
 		if prev, e := v.deadline(); e != nil || prev.Nonce != s.Nonce {
 			raw, _ := json.Marshal(d)
 			tmp := "deadline-" + randomID()
@@ -242,7 +268,7 @@ func (v *vault) saveWithClock(s record, now func() time.Time) error {
 	// Sync can outlast the job even if the watchdog has not polled.
 	// Check the original deadline last, after all blocking verification.
 	// Initialization and closed recovery states need no admission clock.
-	if s.Phase != idle && s.Phase.open() && (now == nil || v.sealed(s) || !now().Before(s.BootUntil)) {
+	if s.Phase != idle && s.Phase.open() && (now == nil || v.sealed(s) || bootLeaseExpired(now(), v.leaseBoot(s), s.BootUntil)) {
 		return denied
 	}
 	return syscall.Unlinkat(v.fd(), pending)

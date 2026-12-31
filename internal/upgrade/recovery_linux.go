@@ -105,7 +105,7 @@ func (m *machine) observeParent(job string) error {
 		m.gate.release()
 		return nil
 	}
-	if !s.Phase.open() && !m.env.now().Before(s.BootUntil) {
+	if !s.Phase.open() && bootLeaseExpired(m.env.now(), m.v.leaseBoot(s), s.BootUntil) {
 		return m.fail(&s)
 	}
 	if s.Phase != armed || m.env.alive(s.Worker.Proc) {
@@ -141,7 +141,7 @@ func (m *machine) execute(a ack) error {
 	if e != nil || backup.SHA != s.Old.SHA || !m.oldDisk(s) || !m.staged(s) {
 		return m.finishOld(&s, recovered)
 	}
-	if m.v.sealed(s) || !m.env.now().Before(s.BootUntil) {
+	if m.v.sealed(s) || bootLeaseExpired(m.env.now(), m.v.leaseBoot(s), s.BootUntil) {
 		return m.fail(&s)
 	}
 	if !m.env.stop(s.Parent, 15*time.Second) || m.env.alive(s.Parent) || !m.env.quiet() {
@@ -156,7 +156,7 @@ func (m *machine) execute(a ack) error {
 	if _, _, err := m.boundBackup(s); err != nil || !m.env.quiet() || !m.oldDisk(s) || !m.staged(s) {
 		return m.rollback(&s)
 	}
-	if m.v.sealed(s) || !m.env.now().Before(s.BootUntil) {
+	if m.v.sealed(s) || bootLeaseExpired(m.env.now(), m.v.leaseBoot(s), s.BootUntil) {
 		return m.fail(&s)
 	}
 	if e = m.replace(s.stage()); e != nil {
@@ -208,7 +208,7 @@ func (m *machine) rollback(s *record) error {
 	if e != nil || p.SHA != s.Old.SHA || p.Version != s.Old.Version {
 		return m.fail(s)
 	}
-	if m.v.sealed(*s) || !m.env.now().Before(s.BootUntil) || !m.ownedDisk(*s) {
+	if m.v.sealed(*s) || bootLeaseExpired(m.env.now(), m.v.leaseBoot(*s), s.BootUntil) || !m.ownedDisk(*s) {
 		return m.fail(s)
 	}
 	if !m.env.quiet() {
@@ -233,7 +233,7 @@ func (m *machine) rollback(s *record) error {
 	if m.v.save(*s) != nil {
 		return m.fail(s)
 	}
-	if _, _, err := m.boundBackup(*s); err != nil || m.point("restore-created:"+name) != nil || !m.env.quiet() || !m.ownedDisk(*s) || m.v.sealed(*s) || !m.env.now().Before(s.BootUntil) || !m.restoreOK(*s, name) || m.replace(name) != nil {
+	if _, _, err := m.boundBackup(*s); err != nil || m.point("restore-created:"+name) != nil || !m.env.quiet() || !m.ownedDisk(*s) || m.v.sealed(*s) || bootLeaseExpired(m.env.now(), m.v.leaseBoot(*s), s.BootUntil) || !m.restoreOK(*s, name) || m.replace(name) != nil {
 		m.v.remove(name, id, 0555)
 		return m.fail(s)
 	}
@@ -266,7 +266,8 @@ func (m *machine) watch() error {
 			}
 			s = record{Nonce: d.Nonce, BootUntil: d.Until, Phase: boot, Job: "pending"}
 		}
-		if !s.Phase.open() && !m.env.now().Before(s.BootUntil) {
+		lb := m.v.leaseBoot(s)
+		if !s.Phase.open() && (lb == "" || nowBootID() == "" || lb == nowBootID()) && bootLeaseExpired(m.env.now(), lb, s.BootUntil) {
 			if _, err = m.v.create("failed-"+s.Nonce, []byte(manual), 0600); err != nil && !m.v.sealed(s) {
 				return busy
 			}
@@ -291,7 +292,7 @@ func (m *machine) watch() error {
 	if s.Attempts >= 3 && !m.env.alive(s.Worker.Proc) {
 		return m.fail(&s)
 	}
-	if !m.env.now().Before(s.BootUntil) {
+	if lb := m.v.leaseBoot(s); (lb == "" || nowBootID() == "" || lb == nowBootID()) && bootLeaseExpired(m.env.now(), lb, s.BootUntil) {
 		return m.fail(&s)
 	}
 	return busy
@@ -313,7 +314,12 @@ func (m *machine) recover(job string, x executor) error {
 		return nil
 	}
 	base, ready := m.env.baseline()
-	if !m.env.now().Before(s.BootUntil) {
+	crossBoot := false
+	if bid := nowBootID(); bid != "" {
+		lb := m.v.leaseBoot(s)
+		crossBoot = lb != "" && lb != bid
+	}
+	if bootLeaseExpired(m.env.now(), m.v.leaseBoot(s), s.BootUntil) {
 		return m.fail(&s)
 	}
 	if x.Proc.Boot != base.Dae.Boot || !x.valid() || !m.env.upgrader(x) {
@@ -341,12 +347,23 @@ func (m *machine) recover(job string, x executor) error {
 		s.Worker = x
 		s.History = append(s.History, x.id())
 
+		if crossBoot {
+			// Reboot crossed boot_id: bind the recovery lease to this boot's
+			// CLOCK_BOOTTIME instead of comparing old monotonic timestamps.
+			if e = m.v.rebindDeadline(&s, m.env.now().Add(60*time.Second)); e != nil {
+				return e
+			}
+		}
 		if e = m.persist(&s, boot); e != nil {
+			return e
+		}
+	} else if crossBoot {
+		if e = m.v.rebindDeadline(&s, m.env.now().Add(60*time.Second)); e != nil {
 			return e
 		}
 	}
 
-	if !m.env.now().Before(s.BootUntil) {
+	if bootLeaseExpired(m.env.now(), m.v.leaseBoot(s), s.BootUntil) {
 		return m.fail(&s)
 	}
 	if !ready {

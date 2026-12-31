@@ -1,0 +1,24 @@
+#!/bin/sh
+# procd-managed wrapper for daepulse-upgrader S95 service (VM harness).
+# Normal terminal completion (rc=0 after strict file + parent-dir fsync inside
+# --mode=run) deletes/stops this procd instance via ubus BEFORE wrapper exits
+# (procd 'delete' removes the instance and SIGTERMs it; procd never respawns a
+# deleted instance). The wrapper then sleeps briefly so procd finishes deletion
+# before wrapper exits, guaranteeing zero respawn and no crash loop on normal
+# terminal. Abnormal non-zero exit (e.g. SIGKILL -> 137, timeout -> 1) returns
+# that non-zero status so procd's `respawn 300 5 3` policy restarts it.
+
+BIN="/usr/libexec/daepulse-upgrader"
+VAULT="/overlay/daepulse-vm/vault"
+INSTANCE="daepulse-upgrader"
+SERVICE="daepulse-upgrader"
+
+"$BIN" --mode=run --dir="$VAULT" --timeout-sec=60
+rc=$?
+
+if [ "$rc" -eq 0 ]; then
+	ubus call service delete '{"name":"'"$SERVICE"'","instance":"'"$INSTANCE"'"}' >/dev/null 2>&1
+	sleep 2
+	exit 0
+fi
+exit "$rc"

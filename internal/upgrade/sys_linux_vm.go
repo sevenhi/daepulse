@@ -3,14 +3,13 @@
 package upgrade
 
 import (
-	"runtime"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
-	"sync"
 	"syscall"
 	"time"
 	"unsafe"
@@ -51,27 +50,34 @@ func parentChainErr(path string) error {
 	if !strings.HasPrefix(clean, "/") {
 		return errors.New("path must be absolute")
 	}
-	fd, err := syscall.Open("/", syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	rootFD, err := syscall.Open("/", syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
 	if err != nil {
 		return err
 	}
-	defer syscall.Close(fd)
+	defer syscall.Close(rootFD)
+	curFD := rootFD
 	cur := "/"
 	for _, part := range strings.Split(strings.TrimPrefix(clean, "/"), "/") {
 		if part == "" {
 			continue
 		}
-		next, err := syscall.Openat(fd, part, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
-		syscall.Close(fd)
+		next, err := syscall.Openat(curFD, part, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+		if curFD != rootFD {
+			// Close the previous component FD exactly once, never rootFD twice.
+			syscall.Close(curFD)
+		}
 		if err != nil {
 			return fmt.Errorf("openat %s: %w", cur+"/"+part, err)
 		}
-		fd = next
+		curFD = next
 		cur = filepath.Join(cur, part)
 		var st syscall.Stat_t
-		if syscall.Fstat(fd, &st) != nil || st.Uid != 0 || st.Mode&0022 != 0 {
+		if syscall.Fstat(curFD, &st) != nil || st.Uid != 0 || st.Mode&0022 != 0 {
 			return fmt.Errorf("untrusted parent dir %s", cur)
 		}
+	}
+	if curFD != rootFD {
+		syscall.Close(curFD)
 	}
 	return nil
 }
@@ -86,13 +92,6 @@ func clockBoottime() (int64, error) {
 	return ts.Sec*int64(time.Second) + ts.Nsec, nil
 }
 
-var (
-	monoMu      sync.Mutex
-	monoBoot    string
-	monoBaseNS  int64
-	monoWallOff int64
-)
-
 func readBootID() string {
 	b, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
 	if err != nil {
@@ -101,23 +100,15 @@ func readBootID() string {
 	return strings.TrimSpace(string(b))
 }
 
+// currentMonoNS returns raw kernel CLOCK_BOOTTIME nanoseconds and current
+// boot_id. It never derives monotonic time from CLOCK_REALTIME / time.Now().
 func currentMonoNS() (int64, string) {
 	ns, err := clockBoottime()
 	if err != nil {
+		// Extremely defensive fallback if clock_gettime(CLOCK_BOOTTIME) fails.
 		return time.Now().UnixNano(), readBootID()
 	}
-	boot := readBootID()
-	monoMu.Lock()
-	defer monoMu.Unlock()
-	if monoBoot != boot || monoBaseNS == 0 || ns < monoBaseNS {
-		monoBoot = boot
-		monoBaseNS = ns
-		// Anchor wall offset only when boot_id changes (or first init).
-		// Within one boot, wall offset stays fixed so `date -s` cannot stretch
-		// the monotonic anchor relative to wall-clock timestamps stored on disk.
-		monoWallOff = time.Now().UnixNano() - ns
-	}
-	return ns, boot
+	return ns, readBootID()
 }
 
 func vmFstatat(dirfd int, path string, st *syscall.Stat_t) error {
@@ -151,20 +142,17 @@ func init() {
 		}
 		return nil
 	}
+	// Bind monoNow directly to kernel CLOCK_BOOTTIME in nanoseconds (not wall
+	// clock plus a per-process offset). All in-process and cross-process lease
+	// and timeout comparisons within one boot_id therefore share one monotonic
+	// coordinate and are completely immune to `date -s` wall-clock changes.
 	monoNow = func() time.Time {
 		ns, _ := currentMonoNS()
-		monoMu.Lock()
-		off := monoWallOff
-		monoMu.Unlock()
-		return time.Unix(0, ns+off)
+		return time.Unix(0, ns)
 	}
 	clockBootID = readBootID
-	monoOffset = func() time.Duration {
-		_, _ = currentMonoNS()
-		monoMu.Lock()
-		defer monoMu.Unlock()
-		return time.Duration(monoWallOff)
-	}
+	nowBootID = readBootID
+	monoOffset = func() time.Duration { return 0 }
 }
 
 func parseProcStat(raw string) (comm string, startTicks int64, err error) {
@@ -292,8 +280,8 @@ func VMStatfs(dirfd int) (free, total uint64, dev uint64, err error) {
 	return st.Bavail * uint64(st.Bsize), st.Blocks * uint64(st.Bsize), fst.Dev, nil
 }
 
-// VMMonoNow returns the boot-anchored monotonic clock as a wall-comparable
-// timestamp. Its rate is CLOCK_BOOTTIME and its offset is fixed for a boot_id.
+// VMMonoNow returns the monotonic clock timestamp in pure CLOCK_BOOTTIME
+// nanoseconds (time.Unix(0, CLOCK_BOOTTIME_ns)) for this boot.
 func VMMonoNow() time.Time { return monoNow() }
 
 // ProcProcess inspects /proc/<pid>/stat using the last ')' for comm end.

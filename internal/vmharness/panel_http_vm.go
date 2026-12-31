@@ -4,14 +4,63 @@ package vmharness
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"strings"
+	"sync"
+	"syscall"
+	"time"
 
 	upgrade "github.com/sevenhi/daepulse/internal/upgrade"
 )
+
+var selfExeCache struct {
+	mu   sync.Mutex
+	ino  uint64
+	sha  string
+	size int64
+}
+
+// selfExeSHA reads actual running ELF bytes via /proc/self/exe and returns its
+// real SHA-256 digest plus (dev,ino) identity. Cached only while inode matches.
+func selfExeSHA() (string, uint64, int64, error) {
+	var st syscall.Stat_t
+	if err := syscall.Stat("/proc/self/exe", &st); err != nil {
+		return "", 0, 0, err
+	}
+	selfExeCache.mu.Lock()
+	defer selfExeCache.mu.Unlock()
+	if selfExeCache.ino == st.Ino && selfExeCache.sha != "" {
+		return selfExeCache.sha, st.Ino, st.Size, nil
+	}
+	b, err := os.ReadFile("/proc/self/exe")
+	if err != nil {
+		return "", 0, 0, err
+	}
+	sum := sha256.Sum256(b)
+	selfExeCache.ino = st.Ino
+	selfExeCache.sha = hex.EncodeToString(sum[:])
+	selfExeCache.size = int64(len(b))
+	return selfExeCache.sha, st.Ino, int64(len(b)), nil
+}
+
+// localFromRemoteAddr computes local strictly from r.RemoteAddr IP IsLoopback.
+func localFromRemoteAddr(remoteAddr string) (bool, string) {
+	host, _, err := net.SplitHostPort(remoteAddr)
+	if err != nil {
+		host = remoteAddr
+	}
+	ip := net.ParseIP(strings.Trim(host, "[]"))
+	if ip == nil {
+		return false, host
+	}
+	return ip.IsLoopback(), ip.String()
+}
 
 // AdminRequest asks the live fake panel (via loopback HTTP) to run admission.
 type AdminRequest struct {
@@ -199,7 +248,17 @@ func servePanelHTTP(w http.ResponseWriter, r *http.Request, ps *PanelServer, ver
 		}
 		st, _ := m.State()
 		liveSHA, liveID, _ := m.ReadLiveSHA()
-		resp := map[string]any{"state": st, "live_sha": liveSHA, "live_ino": liveID.Ino, "version": version}
+		selfSHA, selfIno, selfSize, selfErr := selfExeSHA()
+		selfVer, matchedProofSHA := selfIdentity(ps)
+		selfProofOK := matchedProofSHA != ""
+		local, remoteIP := localFromRemoteAddr(r.RemoteAddr)
+		resp := map[string]any{
+			"state": st, "live_sha": liveSHA, "live_ino": liveID.Ino, "version": version,
+			"self_exe_sha256": selfSHA, "self_exe_ino": selfIno, "self_exe_size": selfSize, "self_exe_err": errString(selfErr),
+			"self_version": selfVer, "self_proof_match": selfProofOK, "identity_matches_live": selfSHA != "" && selfSHA == liveSHA,
+			"remote_addr": r.RemoteAddr, "remote_ip": remoteIP, "local": local,
+			"pubkey_source": "ldflags-injected-TestPubHex", "pubkey_hex": pubHexPrefix(),
+		}
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(resp)
 		return
@@ -222,35 +281,128 @@ func servePanelHTTP(w http.ResponseWriter, r *http.Request, ps *PanelServer, ver
 		w.Write([]byte("entered"))
 		return
 	}
+	if r.URL.Path == "/__admin/gate-hold" && r.Method == "POST" {
+		// In-process (same-process) UpgradeGate test harness inside the panel
+		// process itself. mode=enter holds m.enter() barrier for hold_ms;
+		// mode=drain closes in-process m.gate via m.gate.drain and keeps it
+		// closed until mode=release. mode=probe reports gate state only.
+		var req struct {
+			Mode   string `json:"mode"`
+			HoldMS int    `json:"hold_ms"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		m, err := ps.M()
+		if err != nil {
+			w.WriteHeader(500)
+			return
+		}
+		switch req.Mode {
+		case "drain":
+			ok := m.GateDrainTest(context.Background())
+			w.Header().Set("Content-Type", "application/json")
+			json.NewEncoder(w).Encode(map[string]any{"mode": "drain", "drain_ok": ok, "gate_closed": m.EnterProbe(), "pid": os.Getpid()})
+			return
+		case "release":
+			m.GateReleaseTest()
+			w.Header().Set("Content-Type", "application/json")
+			json.NewEncoder(w).Encode(map[string]any{"mode": "release", "gate_closed": m.EnterProbe(), "pid": os.Getpid()})
+			return
+		case "probe":
+			w.Header().Set("Content-Type", "application/json")
+			json.NewEncoder(w).Encode(map[string]any{"gate_closed": m.EnterProbe(), "gate_active": m.GateActive(), "pid": os.Getpid()})
+			return
+		case "enter":
+			hold := req.HoldMS
+			if hold <= 0 {
+				hold = 3000
+			}
+			rel, err := m.EnterBarrier()
+			if err != nil {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(409)
+				json.NewEncoder(w).Encode(map[string]any{"entered": false, "code": 409, "pid": os.Getpid()})
+				return
+			}
+			monoBefore := time.Now()
+			go func() {
+				time.Sleep(time.Duration(hold) * time.Millisecond)
+				rel()
+			}()
+			w.Header().Set("Content-Type", "application/json")
+			json.NewEncoder(w).Encode(map[string]any{"entered": true, "pid": os.Getpid(), "gate_active": m.GateActive(), "hold_ms": hold, "ts_ns": monoBefore.UnixNano()})
+			return
+		}
+	}
 	// Normal paths go through the real machine restricted access() gate.
 	m, err := ps.M()
 	if err != nil {
 		w.WriteHeader(423)
 		return
 	}
-	phase, expVer, expSHA := m.ExpectedLive()
-	_ = phase
-	liveSHA := expSHA
-	if liveSHA == "" {
-		liveSHA = versionSHAByVer(ps, version)
-	}
-	code := m.Access(r.Method, liveSHA, r.URL.Path, true, false)
+	// Identity comes from real running ELF bytes (/proc/self/exe), never from
+	// ExpectedLive() self-attestation. local comes from r.RemoteAddr IsLoopback.
+	selfSHA, _, _, selfErr := selfExeSHA()
+	selfVer, expVer := selfIdentity(ps)
+	liveSHA, _, liveErr := m.ReadLiveSHA()
+	_ = expVer
+	local, _ := localFromRemoteAddr(r.RemoteAddr)
+	code := m.Access(r.Method, selfSHA, r.URL.Path, local, false)
 	if code != 0 && code != 200 {
 		w.WriteHeader(code)
 		return
 	}
-	// code==0 means open state (delegate to normal panel router), code==200
-	// means restricted route allowed.
+	// code==0 means open state (delegate to normal panel router). Even in open
+	// state, require running ELF digest to equal the vault's active panel bytes
+	// so a mismatched running binary identity cannot serve as active panel.
 	if code == 0 {
-		serveOpenPanel(w, r, ps, version)
+		if selfErr != nil || liveErr != nil || selfSHA == "" || selfSHA != liveSHA {
+			w.WriteHeader(423)
+			fmt.Fprintf(w, "running ELF sha %s does not match active panel %s", selfSHA, liveSHA)
+			return
+		}
+		serveOpenPanel(w, r, ps, selfVer)
 		return
 	}
 	if r.URL.Path == "/api/health" {
 		w.Header().Set("Content-Type", "application/json")
-		fmt.Fprintf(w, `{"status":"ok","version":%q}`, expVer)
+		fmt.Fprintf(w, `{"status":"ok","version":%q}`, selfVer)
 		return
 	}
-	serveRestrictedAssets(w, r, ps, liveSHA, expVer)
+	serveRestrictedAssets(w, r, ps, selfSHA, selfVer)
+}
+
+func errString(e error) string {
+	if e == nil {
+		return ""
+	}
+	return e.Error()
+}
+
+func pubHexPrefix() string {
+	if len(TestPubHex) > 16 {
+		return TestPubHex[:16]
+	}
+	return TestPubHex
+}
+
+// selfIdentity returns (runningELFVersion, fallbackProofVersion) derived from
+// matching real /proc/self/exe SHA-256 against the signed proof set, never from
+// m.ExpectedLive() self-attestation.
+func selfIdentity(ps *PanelServer) (string, string) {
+	selfSHA, _, _, err := selfExeSHA()
+	if err == nil {
+		if pr, ok := ps.proofBySHA(selfSHA); ok {
+			return pr.Version, pr.SHA
+		}
+	}
+	return "unmatched-elf:" + shortStr(selfSHA), ""
+}
+
+func shortStr(s string) string {
+	if len(s) > 16 {
+		return s[:16]
+	}
+	return s
 }
 
 func versionSHAByVer(ps *PanelServer, ver string) string {
