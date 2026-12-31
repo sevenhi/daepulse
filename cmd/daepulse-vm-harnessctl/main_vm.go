@@ -127,6 +127,26 @@ func run(args []string) error {
 		_, serr := os.Stat(filepath.Join(*dir, "failed-"+s.Nonce))
 		fmt.Printf(`{"nonce":"%s","phase":"%s","sealed":%v}`+"\n", s.Nonce, s.Phase, serr == nil)
 		return nil
+	case "route":
+		// Lock-free access() probe (m.access uses v.load without flock).
+		m, err := openM(*dir)
+		if err != nil {
+			return err
+		}
+		defer m.Close()
+		opt := struct {
+			Method string `json:"method"`
+			SHA    string `json:"sha"`
+			Path   string `json:"path"`
+			Local  bool   `json:"local"`
+			Auth   bool   `json:"auth"`
+		}{Method: "GET", Path: "/api/health", Local: true}
+		if *extraJSON != "" {
+			_ = json.Unmarshal([]byte(*extraJSON), &opt)
+		}
+		code := m.Access(opt.Method, opt.SHA, opt.Path, opt.Local, opt.Auth)
+		fmt.Printf(`{"access":%d}`+"\n", code)
+		return nil
 	case "admit", "rollback":
 		act := "upgrade"
 		if sub == "rollback" {
