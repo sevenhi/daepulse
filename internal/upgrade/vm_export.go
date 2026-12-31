@@ -3,8 +3,6 @@
 package upgrade
 
 import (
-	"bytes"
-	"os/exec"
 	"context"
 	"crypto/ed25519"
 	"encoding/json"
