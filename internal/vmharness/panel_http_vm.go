@@ -110,6 +110,12 @@ func (p *PanelServer) doAdmin(r AdminRequest) AdminResponse {
 	if aerr != nil {
 		body += " err:" + aerr.Error()
 	}
+	if code != 202 {
+		ob := p.Env.Observe()
+		extra := fmt.Sprintf(" parent=%v/%v obs.Panel=%v/%v obsSHA=%s curSHA=%s obsExe=%+v liveExe=%+v obsBaseEq=%v daeHealthy=%v",
+			parent.PID, parent.Ticks, ob.Panel.PID, ob.Panel.Ticks, ob.SHA, curProof.SHA, ob.Exe, m.LiveFileID(), ob.Base == baselineOfLiveEnv(p), ob.DaeHealthy)
+		body += extra
+	}
 	resp := AdminResponse{Status: code, Body: body, Phase: phase, JobID: job}
 	if code == 202 {
 		var parsed struct {

@@ -301,7 +301,7 @@ func (e *VMRealEnv) queryDae() (daeBaselineResp, bool) {
 		// No separate dae process: report synthetic ready baseline from tracked pid.
 		return out, false
 	}
-	client := &http.Client{Timeout: 2 * time.Second, Transport: &http.Transport{Proxy: nil}}
+	client := &http.Client{Timeout: 6 * time.Second, Transport: &http.Transport{Proxy: nil}}
 	r, err := client.Get("http://" + e.DaeAddr + "/baseline")
 	if err != nil || r.StatusCode != 200 {
 		if r != nil {
