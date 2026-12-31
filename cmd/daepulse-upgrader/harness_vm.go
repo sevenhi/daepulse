@@ -205,7 +205,7 @@ func openTaggedMachine(dir string, env *upgrade.VMRealEnv) (*upgrade.VMMachine, 
 	if env == nil {
 		env = newRealEnv(dir)
 	}
-	m, err := upgrade.ReopenVMMachine(dir, k, k, "arm64", env)
+	m, err := upgrade.ReopenVMMachine(dir, k, k, "arm64", upgrade.VMEnv(traceEnv{env}))
 	if err != nil {
 		return nil, err
 	}
@@ -215,3 +215,22 @@ func openTaggedMachine(dir string, env *upgrade.VMRealEnv) (*upgrade.VMMachine, 
 
 var _ = syscall.Kill
 var _ = filepath.Join
+
+type traceEnv struct{ *upgrade.VMRealEnv }
+
+func (t traceEnv) Observe() upgrade.VMSample {
+	o := t.VMRealEnv.Observe()
+	if f, err := os.OpenFile(t.VMRealEnv.Dir+"/.trace.log", os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600); err == nil {
+		fmt.Fprintf(f, "Obs pid=%d ino=%d sha=%.10s owned=%v listen=%s dh=%v baseDae=%d\n", o.Panel.PID, o.Exe.Ino, o.SHA, o.Owned, o.Listen, o.DaeHealthy, o.Base.Dae.PID)
+		f.Close()
+	}
+	return o
+}
+func (t traceEnv) Start(p upgrade.VMProof, id upgrade.FileIDExport) bool {
+	ok := t.VMRealEnv.Start(p, id)
+	if f, err := os.OpenFile(t.VMRealEnv.Dir+"/.trace.log", os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600); err == nil {
+		fmt.Fprintf(f, "Start ver=%s ok=%v id=%+v\n", p.Version, ok, id)
+		f.Close()
+	}
+	return ok
+}
