@@ -84,7 +84,7 @@ func LoadPrivateKey(path string) (ed25519.PrivateKey, error) {
 	}
 	defer syscall.Close(fd)
 	var st syscall.Stat_t
-	if syscall.Fstat(fd, &st) != nil || st.Uid != 0 || st.Mode&077 != 0 {
+	if syscall.Fstat(fd, &st) != nil || (st.Uid != 0 && st.Uid != uint32(os.Geteuid())) || st.Mode&077 != 0 {
 		return nil, errors.New("private key file must be root-owned 0600")
 	}
 	f := os.NewFile(uintptr(fd), path)
