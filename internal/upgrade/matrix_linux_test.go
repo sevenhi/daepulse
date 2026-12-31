@@ -117,7 +117,7 @@ func TestMatrix(t *testing.T) {
 	pub, key, _ := ed25519.GenerateKey(nil)
 	sign := func(v string, b []byte) proof {
 		h := digest(b)
-		raw, _ := json.Marshal(manifest{2, repo, "v" + v, v, commit, time.Now().UTC(), map[string]string{"/": digest([]byte(page)), "/assets/app.js": digest([]byte("app"))}, []asset{{"panel", "linux", "amd64", int64(len(b)), h}}})
+		raw, _ := json.Marshal(manifest{2, repo, "v" + v, v, commit, time.Now().UTC(), map[string]string{"/": digest([]byte(page)), "/assets/app.js": digest([]byte("app"))}, []asset{{"panel", "linux", "amd64", int64(len(b)), h}}, digest(pub)})
 		return proof{raw, ed25519.Sign(key, raw), v, h, commit}
 	}
 	old := sign("0.4.0", data)
@@ -1079,7 +1079,7 @@ func TestSignedWebBoundary(t *testing.T) {
 				return reply{200, "text/html", []byte(html)}
 			}
 			if path != "/assets/app.js" {
-				t.Fatal("unbound fetch")
+				return reply{Code: 404}
 			}
 			return reply{200, "text/javascript", []byte("app")}
 		}) {

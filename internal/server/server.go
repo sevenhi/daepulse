@@ -1607,6 +1607,18 @@ func (s *Server) handleSPA(w http.ResponseWriter, r *http.Request) {
 	clean := strings.TrimPrefix(path.Clean("/"+r.URL.Path), "/")
 	if clean != "" && clean != "." {
 		if info, err := fs.Stat(s.distFS, clean); err == nil && !info.IsDir() {
+			if info.Mode().IsRegular() {
+				switch path.Ext(clean) {
+				case ".webmanifest":
+					w.Header().Set("Content-Type", "application/manifest+json")
+				case ".svg":
+					w.Header().Set("Content-Type", "image/svg+xml")
+				case ".js":
+					w.Header().Set("Content-Type", "text/javascript")
+				case ".css":
+					w.Header().Set("Content-Type", "text/css")
+				}
+			}
 			http.FileServer(http.FS(s.distFS)).ServeHTTP(w, r)
 			return
 		}
