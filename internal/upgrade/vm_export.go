@@ -9,6 +9,7 @@ import (
 	"errors"
 	"net/http"
 	"os"
+	"strconv"
 	"path/filepath"
 	"sync"
 	"syscall"
@@ -618,3 +619,18 @@ func (w *VMMachine) DiagUpgrader(a VMAck) (bool, string) {
 	return up, "exe=" + exe + " alive=" + boolStr(alive)
 }
 func boolStr(b bool) string { if b { return "true" }; return "false" }
+
+func (w *VMMachine) DebugLoad() string {
+	b, id, e := w.v.read(stateName, 0600)
+	mark, lock, lerr := w.v.read(lockName, 0600)
+	return "readErr=" + errStr(e) + " lockReadErr=" + errStr(lerr) +
+		" markEqWitness=" + boolStr(string(mark) == string(witness(id, b))) +
+		" lockEqLockID=" + boolStr(lock == w.v.lockID) +
+		" pendingExists=" + boolStr(pendingExists(w.v, mark)) + " len=" + itoa(len(b))
+}
+func pendingExists(v *vault, mark []byte) bool {
+	_, _, err := v.read("pending-"+string(mark), 0600)
+	return !errors.Is(err, syscall.ENOENT)
+}
+func errStr(e error) string { if e == nil { return "nil" }; return e.Error() }
+func itoa(n int) string { return strconv.Itoa(n) }

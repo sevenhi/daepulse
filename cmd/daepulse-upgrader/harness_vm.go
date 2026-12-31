@@ -161,6 +161,7 @@ func harnessMain(args []string) error {
 			return err
 		}
 		defer m.Close()
+		fmt.Println("DEBUGLOAD", m.DebugLoad())
 		s, err := m.State()
 		if err != nil {
 			return err
