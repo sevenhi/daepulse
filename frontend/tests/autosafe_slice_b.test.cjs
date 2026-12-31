@@ -419,3 +419,110 @@ test('mode enable uses only refreshed authorization and never guesses a generati
     expected_evidence_tier: 'builtin_reachability', expected_evidence_generation: 15, expected_auth_revision: 35 });
   assert.equal(modePayload('auto_safe', { ...fresh, auth_revision: 37 }, true).expected_auth_revision, 37);
 });
+
+function mountPolicyCard(t, props) {
+  const { act, Children, isValidElement } = require('react');
+  const { createRoot } = require('react-dom/client');
+  const previous = global.window;
+  const previousAct = global.IS_REACT_ACT_ENVIRONMENT;
+  global.window = { HTMLIFrameElement: class {} };
+  global.IS_REACT_ACT_ENVIRONMENT = true;
+  t.after(() => {
+    act(() => root.unmount());
+    global.window = previous;
+    global.IS_REACT_ACT_ENVIRONMENT = previousAct;
+  });
+  const root = createRoot({
+    nodeType: 1, tagName: 'DIV', addEventListener() {},
+    ownerDocument: { addEventListener() {} },
+  });
+  let elements;
+  function Capture() {
+    elements = [];
+    function visit(child) {
+      if (!isValidElement(child)) return;
+      elements.push(child);
+      Children.forEach(child.props.children, visit);
+    }
+    visit(AutoSafeReadinessCard({
+      ...props(),
+    }));
+    return null;
+  }
+  return {
+    act,
+    render: () => act(async () => root.render(createElement(Capture))),
+    find: predicate => elements.find(predicate)?.props,
+  };
+}
+
+test('timezone round trips, beginner consent and concurrent revocation', async t => {
+  let latest = { ...policy, evidence_generation: 7, auth_revision: 27, schedule_interval_h: 9 };
+  let adminUnlocked = true;
+  let policyLoaded = true;
+  const saves = [];
+  let refreshes = 0;
+  // Execute the page's actual PUT handler with a simulated 409 response.
+  const page = fs.readFileSync('src/pages/StudioPage.tsx', 'utf8');
+  const handler = page.slice(page.indexOf('const handleSaveAutoPolicy ='), page.indexOf('const handleStartRun ='));
+  const scope = {
+    adminUnlocked, policyLoaded, policy: latest,
+    beginPolicyRequest: { current: dataModule.policyRequestSequence() },
+    setSavingPolicy() {}, notify() {},
+    async apiFetch(path, request) {
+      saves.push(JSON.parse(request.body));
+      throw Object.assign(new Error('revoked'), { status: 409 });
+    },
+    async loadAutoSafe() {
+      refreshes++;
+      latest = { ...latest, auth_revision: 28, evidence_tier_confirmed: false };
+      await render();
+    },
+  };
+  const js = require('esbuild').transformSync(handler, { loader: 'ts' }).code;
+  const onSave = new Function(...Object.keys(scope), js + 'return handleSaveAutoPolicy;')(...Object.values(scope));
+  const { act, render, find } = mountPolicyCard(t, () => ({
+    policy: latest, readiness, adminUnlocked, policyLoaded, onSave,
+  }));
+  const zone = () => find(e => e.props.id === 'autosafe-timezone');
+  const custom = () => find(e => e.props['aria-label'] === '自定义 IANA 时区');
+  const check = () => find(e => e.props.type === 'checkbox');
+  const save = () => find(e => e.props.children === '保存证据等级与调度策略');
+  const click = button => act(async () => button.onClick());
+  const presets = ['Asia/Shanghai', 'Asia/Hong_Kong', 'Asia/Tokyo', 'Asia/Singapore', 'UTC'];
+  for (const timezone of [undefined, '', ...presets, 'Europe/London', ' invalid ']) {
+    latest = { ...latest, timezone };
+    if (timezone === undefined) delete latest.timezone;
+    await render();
+    const other = timezone && !presets.includes(timezone);
+    assert.equal(zone().value, other ? '__custom__' : timezone || '');
+    assert.equal(custom()?.value, other ? timezone : undefined);
+  }
+  adminUnlocked = false;
+  await render();
+  assert.equal(save().disabled, true);
+  adminUnlocked = true;
+  policyLoaded = false;
+  await render();
+  assert.equal(save().disabled, true);
+  policyLoaded = true;
+  await render();
+  await act(async () => check().onChange({ target: { checked: true } }));
+  assert.equal(check().checked, true);
+  await click(find(e => e.props.children === '一键填入新手推荐（仅填表，不自动保存）'));
+  assert.equal(zone().value, 'Asia/Shanghai');
+  assert.equal(check().checked, false);
+  assert.equal(save().disabled, true);
+  await click(save());
+  assert.equal(saves.length, 0);
+  await act(async () => check().onChange({ target: { checked: true } }));
+  assert.equal(saves.length, 0);
+  await click(save());
+  assert.equal(refreshes, 1);
+  assert.equal(saves.length, 1);
+  assert.equal(saves[0].expected_auth_revision, 27);
+  assert.equal(saves[0].confirm_builtin_reachability, true);
+  assert.equal(saves[0].timezone, 'Asia/Shanghai');
+  assert.equal(saves[0].schedule_interval_h, 6);
+  assert.equal(check().checked, false);
+});

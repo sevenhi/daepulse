@@ -22,6 +22,14 @@ export const READINESS_STATUS_LABELS: Record<AutoSafeReadinessStatus, string> = 
 export const BUILTIN_DISCLOSURE =
   'builtin_reachability 仅证明 ChatGPT/OpenAI、Gemini、Cloud Code、Claude 五项服务的匿名可达性，不代表登录、模型调用或流式响应，StreamDone 恒为 false；这是较弱的证据等级，自动发布必须由管理员显式确认。';
 
+const zones = new Map([
+  ['Asia/Shanghai', '北京时间（Asia/Shanghai，推荐）'],
+  ['Asia/Hong_Kong', '香港时间（Asia/Hong_Kong）'],
+  ['Asia/Tokyo', '东京时间（Asia/Tokyo）'],
+  ['Asia/Singapore', '新加坡时间（Asia/Singapore）'],
+  ['UTC', '协调世界时（UTC）'],
+]);
+
 export const RECOMMENDED_SCHEDULE_LABEL = '填入推荐周期（每 6 小时、锚点 02:30）';
 
 export type EvidenceTierChoice = 'monitor_streaming' | 'builtin_reachability';
@@ -136,7 +144,8 @@ export function AutoSafeReadinessCard({
   const [scheduleMode, setScheduleMode] = useState<'manual' | 'interval' | 'weekly'>('interval');
   const [intervalH, setIntervalH] = useState(6);
   const [anchorHHMM, setAnchorHHMM] = useState('02:30');
-  const [timezone, setTimezone] = useState('Asia/Shanghai');
+  const [timezone, setTimezone] = useState('');
+  const [customZone, setCustomZone] = useState(false);
   const [weekdays, setWeekdays] = useState<number[]>([6]);
   const [timeHHMM, setTimeHHMM] = useState('03:00');
   const [formNotice, setFormNotice] = useState('');
@@ -165,6 +174,7 @@ export function AutoSafeReadinessCard({
       setAnchorHHMM(src.schedule_anchor_hhmm);
     }
     setTimezone(src.timezone ?? '');
+    setCustomZone(Boolean(src.timezone && !zones.has(src.timezone)));
     if (Array.isArray(src.schedule_weekdays) && src.schedule_weekdays.length) {
       setWeekdays(src.schedule_weekdays);
     }
@@ -203,7 +213,9 @@ export function AutoSafeReadinessCard({
     policy?.evidence_capability_note ||
     (selectedTier === 'builtin_reachability' ? BUILTIN_DISCLOSURE : '');
   const items = readiness?.items || [];
-  const saveEnabled = isAutoSafeSaveEnabled({
+  const needsConfirmation = tierTouched && selectedTier === 'builtin_reachability' && !confirmBuiltin;
+  const invalidZone = edited.current.has('timezone') && (!timezone.trim() || timezone.trim() === '__custom__');
+  const saveEnabled = !needsConfirmation && !invalidZone && isAutoSafeSaveEnabled({
     adminUnlocked,
     saving,
     policyLoaded,
@@ -211,6 +223,15 @@ export function AutoSafeReadinessCard({
     hasPolicy: Boolean(policy),
   });
   const selectedTierKnown = selectedTier === 'monitor_streaming' || selectedTier === 'builtin_reachability';
+
+  const fillSchedule = () => {
+    const patch = recommendedSchedulePatch();
+    formVersionRef.current += 1;
+    for (const field of Object.keys(patch)) edited.current.add(field);
+    setScheduleMode(patch.schedule_mode);
+    setIntervalH(patch.schedule_interval_h);
+    setAnchorHHMM(patch.schedule_anchor_hhmm);
+  };
 
   const handleSave = () => {
     if (!saveEnabled) {
@@ -401,17 +422,35 @@ export function AutoSafeReadinessCard({
             <label className="muted-text font-medium" htmlFor="autosafe-timezone">
               策略时区（IANA，如 Asia/Shanghai）
             </label>
-            <input
+            <select
               id="autosafe-timezone"
-              value={timezone}
+              value={customZone ? '__custom__' : timezone}
               onChange={(e) => {
                 formVersionRef.current += 1;
                 edited.current.add('timezone');
-                setTimezone(e.target.value);
+                const custom = e.target.value === '__custom__';
+                setCustomZone(custom);
+                setTimezone(custom ? '' : e.target.value);
               }}
-              placeholder="Asia/Shanghai"
               className="mt-1 w-full rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-xs"
-            />
+            >
+              <option value="" disabled>未设置（请选择时区）</option>
+              {Array.from(zones, ([value, label]) => <option key={value} value={value}>{label}</option>)}
+              <option value="__custom__">自定义 IANA 时区…</option>
+            </select>
+            {customZone && (
+              <input
+                aria-label="自定义 IANA 时区"
+                value={timezone}
+                onChange={(e) => {
+                  formVersionRef.current += 1;
+                  edited.current.add('timezone');
+                  setTimezone(e.target.value);
+                }}
+                placeholder="Europe/London"
+                className="mt-1 w-full rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-2 text-xs"
+              />
+            )}
           </div>
         </div>
 
@@ -499,12 +538,7 @@ export function AutoSafeReadinessCard({
           <button
             type="button"
             onClick={() => {
-              const patch = recommendedSchedulePatch();
-              formVersionRef.current += 1;
-              for (const field of Object.keys(patch)) edited.current.add(field);
-              setScheduleMode(patch.schedule_mode);
-              setIntervalH(patch.schedule_interval_h);
-              setAnchorHHMM(patch.schedule_anchor_hhmm);
+              fillSchedule();
               setFormNotice('已填入推荐周期到表单（尚未写入磁盘）；请点击保存策略后生效。');
             }}
             className="rounded-lg pill-surface hover:border-[var(--accent)] px-2.5 py-1.5 text-xs font-medium cursor-pointer"
@@ -512,6 +546,30 @@ export function AutoSafeReadinessCard({
             {RECOMMENDED_SCHEDULE_LABEL}
           </button>
         </div>
+
+        <button
+          type="button"
+          disabled={!adminUnlocked || !policyLoaded || !policy || !!policyError || saving}
+          className="rounded-lg pill-surface px-3 py-2 text-xs font-medium disabled:opacity-50"
+          onClick={() => {
+            fillSchedule();
+            edited.current.add('timezone');
+            setTimezone('Asia/Shanghai');
+            setCustomZone(false);
+            setSelectedTier('builtin_reachability');
+            setTierTouched(true);
+            setConfirmBuiltin(false);
+            setConfirmTouched(false);
+            setFormNotice('已填入新手推荐，请管理员重新勾选弱证据确认后点击保存。');
+          }}
+        >
+          一键填入新手推荐（仅填表，不自动保存）
+        </button>
+        <p className="text-xs muted-text">
+          新手推荐使用北京时间，每 6 小时检查一次，锚点 02:30。匿名可达不代表登录、模型调用或流式成功，StreamDone 恒为 false。
+          若已启用 auto_safe，保存可能改变自动切流依据。请管理员亲自勾选确认并保存。
+        </p>
+        {invalidZone && <p role="alert">请输入有效的 IANA 时区。</p>}
 
         {timeHHMM && weekdays.length > 0 && (
           <div className="text-[11px] muted-text">
