@@ -144,7 +144,7 @@ func doPack(baseDir, keyFile string) error {
 	jsBody := []byte("console.log('vm-harness');\n")
 	iconSVG := []byte(`<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"></svg>`)
 	manifestJSON := []byte(`{"name":"DaePulse","icons":[]}`)
-	page := []byte(`<!doctype html><html><body><script src="/assets/app-vm.js"></script></body></html>` + "\n")
+	page := []byte(`<!doctype html><html><body><script src="/assets/app-vm.js"></script></body></html>`)
 	webFiles := map[string][]byte{
 		"/": page, "/assets/app-vm.js": jsBody, "/icon.svg": iconSVG, "/manifest.webmanifest": manifestJSON,
 	}
