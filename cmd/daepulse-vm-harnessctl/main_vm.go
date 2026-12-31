@@ -260,7 +260,13 @@ func main() { _ = vmVariant; vmharness.RunPanelMain() }
 	if err != nil {
 		return nil, fmt.Errorf("build panel: %v %s", err, outB)
 	}
-	return os.ReadFile(out)
+	f, err := os.OpenFile(out, os.O_RDWR, 0)
+	if err != nil { return nil, fmt.Errorf("open after build: %w", err) }
+	defer f.Close()
+	fi, _ := f.Stat()
+	buf := make([]byte, fi.Size())
+	_, err = io.ReadFull(f, buf)
+	return buf, err
 }
 
 func findRepoRoot() string {
