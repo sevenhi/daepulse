@@ -172,7 +172,7 @@ func (m *machine) replace(name string) error {
 	if syscall.Renameat(m.v.fd(), name, m.v.fd(), "panel") != nil {
 		return denied
 	}
-	return m.v.dir.Sync()
+	return syncAfterDirChange(m.v.dir)
 }
 func (m *machine) verifyLive(s *record, old bool, end phase) error {
 	p, phase := s.Next, verifying

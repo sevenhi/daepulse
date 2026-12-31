@@ -67,7 +67,7 @@ func (v *vault) fd() int { return int(v.dir.Fd()) }
 func (v *vault) open(name string, flags int, mode uint32) (*os.File, fileID, error) {
 	var d, s syscall.Stat_t
 	info, e := os.Lstat(v.dir.Name())
-	if e != nil || !info.IsDir() || syscall.Fstat(v.fd(), &d) != nil || d.Mode&0777 != 0700 || d.Uid != uint32(os.Geteuid()) || info.Sys().(*syscall.Stat_t).Ino != d.Ino || info.Sys().(*syscall.Stat_t).Dev != v.dev || !safeName.MatchString(name) || strings.Contains(name, "..") {
+	if e != nil || !info.IsDir() || syscall.Fstat(v.fd(), &d) != nil || !vaultDirPerm(d) || info.Sys().(*syscall.Stat_t).Ino != d.Ino || info.Sys().(*syscall.Stat_t).Dev != v.dev || !safeName.MatchString(name) || strings.Contains(name, "..") {
 		return nil, fileID{}, denied
 	}
 	fd, e := syscall.Openat(v.fd(), name, flags|syscall.O_CLOEXEC|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, mode)
@@ -95,6 +95,10 @@ func (v *vault) acquire(mode int) (*os.File, error) {
 	if syscall.Flock(int(f.Fd()), mode|syscall.LOCK_NB) != nil {
 		f.Close()
 		return nil, busy
+	}
+	if e := lockSafetyCheck(f); e != nil {
+		f.Close()
+		return nil, e
 	}
 	// Reopen with NOFOLLOW after flock to compare the directory entry.
 	g, now, e := v.open(lockName, 0, 0600)
@@ -146,7 +150,7 @@ func (v *vault) remove(name string, id fileID, mode uint32) error {
 	if got != id || name == lockName || syscall.Unlinkat(v.fd(), name) != nil {
 		return denied
 	}
-	return v.dir.Sync()
+	return syncAfterDirChange(v.dir)
 }
 
 // This deadline is published before preparing and remains readable through
@@ -178,7 +182,7 @@ func (v *vault) saveWithClock(s record, now func() time.Time) error {
 			if _, e := v.create(tmp, raw, 0600); e != nil {
 				return e
 			}
-			if syscall.Renameat(v.fd(), tmp, v.fd(), deadlineName) != nil || v.dir.Sync() != nil {
+			if syscall.Renameat(v.fd(), tmp, v.fd(), deadlineName) != nil || syncAfterDirChange(v.dir) != nil {
 				return denied
 			}
 		} else if !prev.Until.Equal(d.Until) {
@@ -212,7 +216,7 @@ func (v *vault) saveWithClock(s record, now func() time.Time) error {
 	if v.syncFault != nil && v.syncFault(s.Phase) != nil {
 		return denied
 	}
-	if e = v.dir.Sync(); e != nil {
+	if e = syncAfterDirChange(v.dir); e != nil {
 		return e
 	}
 	if _, e = v.pin.WriteAt(witness(id, raw), 0); e != nil {

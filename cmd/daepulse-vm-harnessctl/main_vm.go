@@ -1,0 +1,340 @@
+//go:build daepulse_vm_harness && linux
+
+package main
+
+import (
+	"crypto/sha256"
+	"bytes"
+	"crypto/ed25519"
+	"encoding/hex"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"io"
+	"mime"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"time"
+
+	upgrade "github.com/sevenhi/daepulse/internal/upgrade"
+	"github.com/sevenhi/daepulse/internal/vmharness"
+)
+
+func main() {
+	if err := upgrade.VerifyHarnessSentinel(); err != nil {
+		fmt.Fprintln(os.Stderr, "harness sentinel check failed:", err)
+		os.Exit(2)
+	}
+	if err := run(os.Args[1:]); err != nil {
+		fmt.Fprintln(os.Stderr, "harnessctl:", err)
+		os.Exit(1)
+	}
+}
+
+func run(args []string) error {
+	if len(args) == 0 {
+		return fmt.Errorf("usage: harnessctl <init|admit|rollback|state|inject-bootuntil|start-dae|stop-dae>")
+	}
+	sub := args[0]
+	fs := flag.NewFlagSet(sub, flag.ExitOnError)
+	dir := fs.String("dir", vmharness.DefaultBaseDir+"/vault", "vault dir")
+	base := fs.String("base", vmharness.DefaultBaseDir, "base dir")
+	keyFile := fs.String("key-file", "", "private signing key path (0600 root)")
+	sha := fs.String("sha", "", "target sha")
+	job := fs.String("job", "", "job id")
+	bootUntilSec := fs.Int64("boot-until-sec", 0, "override BootUntil offset from mono now in seconds (0 = 0.001s past)")
+	extraJSON := fs.String("extra", "", "extra JSON payload")
+	fs.Parse(args[1:])
+
+	switch sub {
+	case "pack":
+		return doPack(*base, *keyFile)
+	case "init":
+		return doInit(*base, *dir, *keyFile)
+	case "admit", "rollback":
+		return doAdmit(*dir, sub, *sha, *job, *extraJSON)
+	case "state":
+		m, err := openM(*dir)
+		if err != nil {
+			return err
+		}
+		defer m.Close()
+		s, err := m.State()
+		if err != nil {
+			return err
+		}
+		liveSHA, liveID, _ := m.ReadLiveSHA()
+		b, _ := json.Marshal(map[string]any{"state": s, "live_sha": liveSHA, "live_ino": liveID.Ino})
+		fmt.Println(string(b))
+		return nil
+	case "inject-bootuntil":
+		m, err := openM(*dir)
+		if err != nil {
+			return err
+		}
+		defer m.Close()
+		t := upgrade.VMMonoNow().Add(time.Duration(*bootUntilSec) * time.Second)
+		if *bootUntilSec == 0 {
+			t = upgrade.VMMonoNow().Add(-time.Millisecond)
+		}
+		if err := m.InjectBootUntilForTest(t); err != nil {
+			return err
+		}
+		fmt.Println("injected BootUntil", t.UnixNano())
+		return nil
+	case "panel-start":
+		// Direct helper to launch panel ELF outside procd (for tests that
+		// intentionally run untracked by procd, e.g. direct exec/cgroup).
+		pid, err := vmharness.StartDetached(filepath.Join(*dir, "panel"), "--serve", "--dir="+*dir)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("started pid=%d\n", pid)
+		time.Sleep(500 * time.Millisecond)
+		return nil
+	}
+	return fmt.Errorf("unknown subcommand %s", sub)
+}
+
+func pubKeys() ([]ed25519.PublicKey, error) { return vmharness.TestPublicKeys() }
+
+func openM(dir string) (*upgrade.VMMachine, error) {
+	k, err := pubKeys()
+	if err != nil {
+		return nil, err
+	}
+	env := upgrade.NewVMRealEnv(dir, "127.0.0.1:8765", "127.0.0.1:9527", upgraderPath())
+	return upgrade.ReopenVMMachine(dir, k, k, "arm64", env)
+}
+
+func upgraderPath() string {
+	if ex, err := os.Executable(); err == nil {
+		return ex
+	}
+	return "/usr/libexec/daepulse-upgrader"
+}
+
+func doPack(baseDir, keyFile string) error {
+	if err := os.MkdirAll(baseDir, 0700); err != nil {
+		return err
+	}
+	priv, err := vmharness.LoadPrivateKey(keyFile)
+	if err != nil {
+		return err
+	}
+	pub := priv.Public().(ed25519.PublicKey)
+	pubs, _ := pubKeys()
+	if len(pubs) == 0 || !bytes.Equal(pubs[0], pub) {
+		return fmt.Errorf("private key does not match injected public key")
+	}
+	commit := gitCommit()
+	jsBody := []byte("console.log('vm-harness');\n")
+	iconSVG := []byte(`<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"></svg>`)
+	manifestJSON := []byte(`{"name":"DaePulse","icons":[]}`)
+	page := []byte(`<!doctype html><html><body><script src="/assets/app-vm.js"></script></body></html>` + "\n")
+	webFiles := map[string][]byte{
+		"/": page, "/assets/app-vm.js": jsBody, "/icon.svg": iconSVG, "/manifest.webmanifest": manifestJSON,
+	}
+	binOld, err := buildPanelELF(baseDir, "old", commit)
+	if err != nil { return err }
+	binNext, err := buildPanelELF(baseDir, "next", commit)
+	if err != nil { return err }
+	os.WriteFile(filepath.Join(baseDir, "old-panel.bin"), binOld, 0555)
+	os.WriteFile(filepath.Join(baseDir, "next-panel.bin"), binNext, 0555)
+	webMap := map[string]string{}
+	for k, v := range webFiles { webMap[k] = digestHex(v) }
+	oldP, err := upgrade.MakeVMProof(priv, "0.4.0", commit, binOld, webMap)
+	if err != nil { return err }
+	nextP, err := upgrade.MakeVMProof(priv, "0.5.0", commit, binNext, webMap)
+	if err != nil { return err }
+
+	return savePack(baseDir, commit, pub, oldP, nextP, webFiles)
+}
+
+func savePack(baseDir string, commit string, pub ed25519.PublicKey, oldP, nextP upgrade.VMProof, webFiles map[string][]byte) error {
+	binOld, _ := os.ReadFile(filepath.Join(baseDir, "old-panel.bin"))
+	binNew, _ := os.ReadFile(filepath.Join(baseDir, "next-panel.bin"))
+	_ = binOld; _ = binNew
+	meta := vmharnessBuildMeta("0.4.0", "0.5.0", commit, hex.EncodeToString(pub), oldP, nextP, webFiles)
+	return vmharness.SavePackMeta(baseDir, meta)
+}
+
+func doInit(base, dir, keyFile string) error {
+	// Inside the VM: read prebuilt signed bundle.json + binaries from base dir
+	// (copied into /overlay/daepulse-vm/pack) and install into real vault dir.
+	bundleSrc := filepath.Join(base, "bundle.json")
+	b, err := os.ReadFile(bundleSrc)
+	if err != nil {
+		return err
+	}
+	var meta vmharness.BundleMeta
+	if err := json.Unmarshal(b, &meta); err != nil {
+		return err
+	}
+	pub, err := vmharness.PublicKey(&meta.Config)
+	if err != nil { return err }
+	pubs, _ := pubKeys()
+	if len(pubs) == 0 || !bytes.Equal(pubs[0], pub) {
+		return fmt.Errorf("bundle pub key mismatch injected TestPubHex")
+	}
+	if err := os.MkdirAll(dir, 0700); err != nil { return err }
+	os.Chmod(dir, 0700)
+	upSrc := "/usr/libexec/daepulse-upgrader"
+	if err := copyFile(upSrc, filepath.Join(dir, "upgrader"), 0555); err != nil {
+		// fallback to self dir copy
+		if err := copyFile("/bin/daepack-upgrader", filepath.Join(dir, "upgrader"), 0555); err != nil { return err }
+	}
+	copyFile(filepath.Join(base, "old-panel.bin"), filepath.Join(dir, "old-panel.bin"), 0555)
+	copyFile(filepath.Join(base, "next-panel.bin"), filepath.Join(dir, "next-panel.bin"), 0555)
+	// Place versioned names expected by PanelServer.binaryForProof.
+	bo, _ := os.ReadFile(filepath.Join(dir, "old-panel.bin"))
+	bn, _ := os.ReadFile(filepath.Join(dir, "next-panel.bin"))
+	os.WriteFile(filepath.Join(dir, "bin-0.4.0"), bo, 0555)
+	os.WriteFile(filepath.Join(dir, "bin-0.5.0"), bn, 0555)
+
+	meta.Config.Dir = dir
+	if meta.Config.DaeAddr == "" { meta.Config.DaeAddr = "127.0.0.1:9527" }
+	if meta.Config.Addr == "" { meta.Config.Addr = "127.0.0.1:8765" }
+	if err := vmharness.SaveBundleMeta(dir, meta); err != nil { return err }
+
+	// Fresh vault: remove prior state only when dir has no stateName.
+	m, err := upgrade.NewVMMachine(dir, pubs, pubs, "arm64", upgrade.NewVMRealEnv(dir, meta.Config.Addr, meta.Config.DaeAddr, filepath.Join(dir, "upgrader")))
+	if err != nil { return err }
+	if err := m.InstallInitialPanel(bo); err != nil {
+		m.Close()
+		return err
+	}
+	m.Close()
+	fmt.Printf("init ok old_sha=%s next_sha=%s commit=%s\n", meta.OldProof.SHA, meta.NextProof.SHA, meta.Config.Commit)
+	return nil
+}
+
+func vmharnessBuildMeta(ov, nv, commit, pubHex string, oldP, nextP upgrade.VMProof, web map[string][]byte) vmharness.BundleMeta {
+	return vmharness.BundleMeta{
+		OldVersion: ov, NextVersion: nv, OldProof: oldP, NextProof: nextP,
+		OldBinFile: "old-panel.bin", NextBinFile: "next-panel.bin",
+		Config: vmharness.Config{Addr: "127.0.0.1:8765", DaeAddr: "127.0.0.1:9527", Version: ov, OldVersion: ov, Commit: commit, PubHex: pubHex, OldWeb: webMapFrom(web)},
+		AssetsOld: web, AssetsNext: web,
+	}
+}
+func webMapFrom(m map[string][]byte) map[string]string {
+	out := map[string]string{}
+	for k, v := range m { out[k] = digestHex(v) }
+	return out
+}
+
+func buildPanelELF(dir, variant, commit string) ([]byte, error) {
+	tmpDir := filepath.Join(dir, "build-"+variant)
+	os.MkdirAll(tmpDir, 0700)
+	altMain := filepath.Join(tmpDir, "main.go")
+	src := `package main
+import "github.com/sevenhi/daepulse/internal/vmharness"
+var vmVariant = "` + variant + `"
+func main() { _ = vmVariant; vmharness.RunPanelMain() }
+`
+	if err := os.WriteFile(altMain, []byte(src), 0600); err != nil {
+		return nil, err
+	}
+	repoRoot := findRepoRoot()
+	ov := filepath.Join(tmpDir, "overlay.json")
+	ovJSON := fmt.Sprintf(`{"Replace":{%q:%q}}`, filepath.Join(repoRoot, "cmd", "daepulse", "main.go"), altMain)
+	if err := os.WriteFile(ov, []byte(ovJSON), 0600); err != nil {
+		return nil, err
+	}
+	out := filepath.Join(tmpDir, "daepulse")
+	cmd := exec.Command("go", "build", "-tags", "daepulse_vm_harness", "-overlay="+ov, "-buildvcs=true", "-trimpath", "-ldflags=-s -w", "-o", out, "./cmd/daepulse")
+	cmd.Dir = repoRoot
+	cmd.Env = append(os.Environ(), "CGO_ENABLED=0", "GOOS=linux", "GOARCH=arm64", "GOTOOLCHAIN=local", "GOPROXY=off")
+	outB, err := cmd.CombinedOutput()
+	if err != nil {
+		return nil, fmt.Errorf("build panel: %v %s", err, outB)
+	}
+	return os.ReadFile(out)
+}
+
+func findRepoRoot() string {
+	if r := os.Getenv("VM_HARNESS_SRC"); r != "" {
+		return r
+	}
+	// Walk cwd up until go.mod found.
+	cwd, _ := os.Getwd()
+	for i := 0; i < 6; i++ {
+		if _, err := os.Stat(filepath.Join(cwd, "go.mod")); err == nil {
+			return cwd
+		}
+		cwd = filepath.Dir(cwd)
+	}
+	return "/overlay/src"
+}
+
+func gitCommit() string {
+	cmd := exec.Command("git", "rev-parse", "HEAD")
+	cmd.Dir = findRepoRoot()
+	out, err := cmd.Output()
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func doAdmit(dir, action, sha, job, extra string) error {
+	var opt struct {
+		Token  string `json:"token"`
+		Origin string `json:"origin"`
+		Auth   bool   `json:"auth"`
+		BackupSHA string `json:"backup_sha"`
+	}
+	if extra != "" {
+		json.Unmarshal([]byte(extra), &opt)
+	}
+	if opt.Origin == "" {
+		opt.Origin = upgrade.VMOriginAddr()
+	}
+	// Admission happens in the panel process (like real daepulse API) so its
+	// gate and parent PID match the running panel instance.
+	addr := "127.0.0.1:8765"
+	payload, _ := json.Marshal(map[string]any{
+		"token": opt.Token, "action": action, "target_sha": sha, "job_id": job,
+		"backup_sha": opt.BackupSHA, "origin": opt.Origin, "auth": opt.Auth, "session": "vm-session",
+	})
+	client := &http.Client{Timeout: 45 * time.Second}
+	resp, err := client.Post("http://"+addr+"/__admin/admit", "application/json", bytes.NewReader(payload))
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(resp.Body)
+	_ = mime.TypeByExtension(".json")
+	fmt.Println(string(b))
+	return nil
+}
+
+func digestHex(b []byte) string {
+	s := sha256Sum(b)
+	return fmt.Sprintf("%x", s)
+}
+func sha256Sum(b []byte) [32]byte { return sha256.Sum256(b) }
+func copyFile(src, dst string, mode os.FileMode) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, mode)
+	if err != nil {
+		return err
+	}
+	_, err = io.Copy(out, in)
+	if err == nil {
+		err = out.Sync()
+	}
+	out.Close()
+	os.Chmod(dst, mode)
+	return err
+}
+
+var _ = syscall.Getpid
