@@ -25,9 +25,12 @@ import (
 )
 
 func main() {
-	if err := upgrade.VerifyHarnessSentinel(); err != nil {
-		fmt.Fprintln(os.Stderr, "harness sentinel check failed:", err)
-		os.Exit(2)
+	isHostPack := len(os.Args) > 1 && os.Args[1] == "pack"
+	if !isHostPack {
+		if err := upgrade.VerifyHarnessSentinel(); err != nil {
+			fmt.Fprintln(os.Stderr, "harness sentinel check failed:", err)
+			os.Exit(2)
+		}
 	}
 	if err := run(os.Args[1:]); err != nil {
 		fmt.Fprintln(os.Stderr, "harnessctl:", err)
@@ -107,7 +110,11 @@ func openM(dir string) (*upgrade.VMMachine, error) {
 	if err != nil {
 		return nil, err
 	}
-	env := upgrade.NewVMRealEnv(dir, "127.0.0.1:8765", "127.0.0.1:9527", upgraderPath())
+	daeAddr := "127.0.0.1:9527"
+	if bm, err := vmharness.LoadBundleMeta(dir); err == nil && bm.Config.DaeAddr != "" {
+		daeAddr = bm.Config.DaeAddr
+	}
+	env := upgrade.NewVMRealEnv(dir, "127.0.0.1:8765", daeAddr, upgraderPath())
 	return upgrade.ReopenVMMachine(dir, k, k, "arm64", env)
 }
 
