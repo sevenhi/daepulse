@@ -53,6 +53,8 @@
 | `studio/routing.lock` 与 `/etc/dae/.daepulse-routing.lock` | Studio 路由发布 flock 锁文件 | 0600 |
 | `telemetry/config.json`、`telemetry/snapshots.jsonl` | 遥测运行配置与本地指标快照 | 0600 |
 | `/etc/daepulse/upgrade/operations.json` | **新增固定路径**升级操作状态文件（`seq` 单调递增序号 + `phases`，严格 `DisallowUnknownFields`、防回退、目录 0700 逐级无软链接、文件 0600 `nlink==1`、dirfd 临时文件 fsync → `renameat` → 父目录 fsync；损坏/软链接/权限异常/序号倒退一律 fail-closed） | 目录 0700，文件 **0600** |
+| `/etc/daepulse/upgrade/.first-install.lock` | **首装/回退共享维护 flock 固定路径**（`daepulse-first-install` install 与 rollback 全程持有 `LOCK_EX|LOCK_NB`，锁忙立即非零 fail-closed；回滚模式绝不创建目录或锁文件） | 目录 0700，文件 0600 |
+| `/etc/daepulse/upgrade/enablement.json` | **本机升级启用凭证**（严格 JSON：`schema=1`、`install_id`、`upgrader_sha256`、`upgrader_init_sha256`；dirfd+`O_NOFOLLOW` 逐层 0700 目录打开，文件 `uid=0 gid=0 mode=0600 nlink=1`，运行时实算 `/usr/libexec/daepulse-upgrader` 与 `/etc/init.d/daepulse-upgrader` SHA-256 比对；**不绑面板 SHA**，Web 永不签发或自动创建） | 目录 0700，文件 **0600 root:root** |
 | 升级 vault（`upgrade-state.json`、`upgrade.lock`、`job-deadline`、`new-<job>`、`backup-<job>`、提交见证等） | 受管升级状态机持久状态与备份 vault（首装前若不存在则属全新状态） | 目录 0700，文件 0600 |
 
 注：`quality/watch.json` 在代码中由 `internal/quality/watch.go` 的 `watchLoop`（第 45-65 行）每分钟读取一次（`filepath.Join(m.store.Dir(), "watch.json")`，第 60 行；权限校验在第 24-28 行 `watchDueIn`）；生产代码只读该配置文件，由管理员/工具预先放置，首装备份脚本必须将其纳入私有状态备份与 E 回退恢复列表。面板禁用时 `operations.json` **不会在正常启动中被主动创建或写盘**。
@@ -64,7 +66,10 @@
 - 地理数据文件：`/usr/share/dae/*`、`/usr/share/v2ray/*`、`/etc/dae/*.dat` 等（除非显式触发经审核的 GeoData 更新，首装绝不触碰）。
 - 面板现有 init 脚本 `/etc/init.d/daepulse`（`deploy/openwrt/daepulse.init`）：本轮新增的 `daepulse-upgrader.init` 安装为独立 `/etc/init.d/daepulse-upgrader`，**绝不覆盖 `/etc/init.d/daepulse`**。
 - 升级器目标路径 `/usr/libexec/daepulse-upgrader`（首装阶段若写入亦走静态辅助件原子 `renameat`）。设备上**不存在也不安装**独立的升级器 wrapper 脚本（严格 4 件白名单）。
+- `/etc/daepulse/upgrade/enablement.json` 本机启用凭证及 `/etc/daepulse/upgrade/.first-install.lock` 锁 inode：**E 回退绝不覆盖、删除或重置**本机启用凭证与维护锁；D1/D3 升级准备/部署阶段亦不得绕过凭证直接写入。
 - 任何系统凭据、SSH key、ubus/procd 配置、防火墙/nftables 规则与网络接口配置。
+
+**`enablement.json` 生命周期与首装工具边界（A2-2）**：首装工具 `daepulse-first-install` **不自动生成** `enablement.json`（最小变更，避免安装 0.4.0 候选前把尚不存在的升级器/init 摘要固化为错误值）。凭证在独立交付物 `/usr/libexec/daepulse-upgrader` 与 `/etc/init.d/daepulse-upgrader` 落盘并由离线/运维流程核验 SHA-256 后，以 `root:root` `0600` 显式写入 `/etc/daepulse/upgrade`（`0700`）；任何后续升级器/init 二进制或脚本替换都必须同步离线更新该凭证，否则面板写端点（已认证 `503 ERR_LOCAL_ENABLEMENT_REQUIRED`、匿名 `401`）与 `daepulse-upgrader` 生产 CLI 一律 fail-closed。首装备份目录中的 `generation.marker` 采用规范 JSON `{"install_id":"<id>","payload_sha256":"<64hex>"}`，回滚同时校验该标记、`original.json` 的 `__installed_sha__` 与备份根 `active-generation.json`（拒绝同载荷但不同 `install_id` 的跨代回滚）。
 
 ## 5. 启停副作用与首装屏障约束（避免 `dae reload`）
 

@@ -18,11 +18,16 @@ import (
 	"time"
 
 	"github.com/sevenhi/daepulse/internal/auth"
+	"github.com/sevenhi/daepulse/internal/upgrade"
 )
 
-// No production controller is linked. Only tests construct a runnable API.
-const UpgradeExecutionEnabled = false
+// UpgradeExecutionEnabled is defined per build target in execution_*.go.
 const upgradePath = "/api/system/upgrade"
+
+// platformExecutionEnabled mirrors compile-time UpgradeExecutionEnabled; it is a
+// package variable solely so unit tests on amd64 hosts can exercise the arm64
+// enablement-gate branch deterministically (never overridden in production).
+var platformExecutionEnabled = UpgradeExecutionEnabled
 
 type upgradeBackup struct {
 	ID      string    `json:"backup_id"`
@@ -58,6 +63,38 @@ type upgradeAPI struct {
 	mu               sync.Mutex
 	tokens           map[string]confirmation
 	clock            func() time.Time
+	// checkEnablement validates the root-only local enablement credential before
+	// any upgrade write is admitted. Nil uses the default production check on
+	// /etc/daepulse/upgrade/enablement.json (path overrideable via
+	// localEnablementPaths for package tests).
+	checkEnablement func() error
+}
+
+// localEnablementPaths can be overridden by package tests to point into t.TempDir().
+// Production values are empty -> upgrade.CheckLocalEnablement production paths.
+var localEnablementPaths struct {
+	cred, upgrader, initScript string
+	uid, gid                   uint32
+}
+
+func (a *upgradeAPI) verifyLocalEnablement() error {
+	if a.checkEnablement != nil {
+		return a.checkEnablement()
+	}
+	cred := localEnablementPaths.cred
+	upg := localEnablementPaths.upgrader
+	initS := localEnablementPaths.initScript
+	if cred == "" {
+		cred = upgrade.ProductionEnablementPath
+	}
+	if upg == "" {
+		upg = upgrade.EnablementTargetUpgraderPath
+	}
+	if initS == "" {
+		initS = upgrade.EnablementTargetInitPath
+	}
+	_, err := upgrade.CheckLocalEnablement(cred, upg, initS, localEnablementPaths.uid, localEnablementPaths.gid)
+	return err
 }
 
 // Per-route write deadlines for the four upgrade write endpoints.
@@ -232,6 +269,16 @@ func (a *upgradeAPI) serve(w http.ResponseWriter, r *http.Request, action string
 	if !a.enabled || a.controller == nil {
 		upgradeError(w, 503, "ERR_UPGRADE_EXECUTION_DISABLED")
 		return
+	}
+	// Local enablement gate: capability enabled on this build still requires a
+	// valid root-only enablement credential matching live upgrader+init SHA-256.
+	// Auth already passed above (401 for anonymous); failures here are 503 with
+	// zero disk writes and zero task creation. Enablement is NEVER issued by Web.
+	if platformExecutionEnabled {
+		if err := a.verifyLocalEnablement(); err != nil {
+			upgradeError(w, 503, "ERR_LOCAL_ENABLEMENT_REQUIRED")
+			return
+		}
 	}
 	if !a.trusted {
 		upgradeError(w, 503, "ERR_TRUST_ANCHOR_UNCONFIGURED")

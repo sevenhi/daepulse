@@ -4,14 +4,33 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"strings"
+
+	"github.com/sevenhi/daepulse/internal/upgrade"
 )
 
-const UpgradeExecutionEnabled = false
+// UpgradeExecutionEnabled is defined per build target in execution_*.go.
+// platformExecEnabled mirrors it; tests on amd64 may set it true to exercise the
+// arm64 local-enablement gate without touching host filesystem paths.
+var platformExecEnabled = UpgradeExecutionEnabled
 
 var (
 	errMode     = errors.New("expected exactly one supported --mode")
 	errDisabled = errors.New("upgrade execution disabled in this build")
+	errLocalEn  = errors.New("local enablement credential check failed")
+)
+
+// Production fixed paths (package variables so tests can redirect to t.TempDir()
+// without ever writing to host /etc/daepulse or /usr/libexec).
+var (
+	enablementFilePath = upgrade.ProductionEnablementPath
+	upgraderBinPath    = upgrade.EnablementTargetUpgraderPath
+	upgraderInitPath   = upgrade.EnablementTargetInitPath
+	checkEnablementFn  = func() error {
+		_, err := upgrade.CheckLocalEnablement(enablementFilePath, upgraderBinPath, upgraderInitPath, 0, 0)
+		return err
+	}
 )
 
 type controller interface {
@@ -62,8 +81,15 @@ func production(args []string) error {
 	if _, err := parseMode(args); err != nil {
 		return err
 	}
-	if !UpgradeExecutionEnabled {
+	if !platformExecEnabled {
 		return errDisabled
+	}
+	// Platform capability is enabled (linux/arm64 non-harness build). Local device
+	// admission still requires a valid root-only enablement credential bound to the
+	// current on-disk upgrader binary + init script SHA-256. Missing/invalid credential
+	// fails closed non-zero BEFORE touching state/vault or dispatching a worker.
+	if err := checkEnablementFn(); err != nil {
+		return fmt.Errorf("%w: %v", errLocalEn, err)
 	}
 	return dispatch(args, nil)
 }

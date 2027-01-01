@@ -2,9 +2,14 @@ package main
 
 import (
 	"crypto/ed25519"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
+
+	"github.com/sevenhi/daepulse/internal/upgrade"
 	"testing"
 )
 
@@ -123,5 +128,83 @@ func TestOfflineDispatch(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestProductionLocalEnablementGate(t *testing.T) {
+	// Redirect all production paths into t.TempDir(); NEVER touch host /etc or /usr.
+	base := t.TempDir()
+	_ = os.Chmod(base, 0700)
+	credDir := filepath.Join(base, "etc", "daepulse", "upgrade")
+	if err := os.MkdirAll(credDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for p := credDir; len(p) > len(base); p = filepath.Dir(p) {
+		_ = os.Chmod(p, 0700)
+	}
+	upgPath := filepath.Join(base, "upg")
+	initPath := filepath.Join(base, "init.sh")
+	_ = os.WriteFile(upgPath, []byte("UPG-BIN"), 0755)
+	_ = os.WriteFile(initPath, []byte("INIT"), 0755)
+	credPath := filepath.Join(credDir, "enablement.json")
+
+	savedCap := platformExecEnabled
+	savedPaths := enablementFilePath
+	savedUpg := upgraderBinPath
+	savedInit := upgraderInitPath
+	savedFn := checkEnablementFn
+	platformExecEnabled = true
+	enablementFilePath = credPath
+	upgraderBinPath = upgPath
+	upgraderInitPath = initPath
+	checkEnablementFn = func() error {
+		_, err := upgrade.CheckLocalEnablement(enablementFilePath, upgraderBinPath, upgraderInitPath, uint32(os.Geteuid()), uint32(os.Getegid()))
+		return err
+	}
+	defer func() {
+		platformExecEnabled = savedCap
+		enablementFilePath = savedPaths
+		upgraderBinPath = savedUpg
+		upgraderInitPath = savedInit
+		checkEnablementFn = savedFn
+	}()
+
+	// 1. Missing credential: all modes must return non-nil (non-zero CLI exit), create NO files.
+	for _, mode := range []string{"apply", "rollback", "run", "boot-recover", "clear-manual-failure"} {
+		if err := production([]string{"--mode=" + mode}); err == nil {
+			t.Fatalf("mode %s without enablement must fail non-zero", mode)
+		}
+	}
+	if _, err := os.Stat(credPath); !os.IsNotExist(err) {
+		t.Fatal("production must never auto-create enablement.json")
+	}
+	entries, _ := os.ReadDir(credDir)
+	if len(entries) != 0 {
+		t.Fatalf("credential dir must have zero files after failed production runs, got %d", len(entries))
+	}
+
+	// 2. Valid credential -> checkEnablement passes, then dispatch(args, nil) returns errDisabled
+	//    (no real controller linked in non-harness offline unit test) — proving it got PAST enablement.
+	writeValidCred := func() {
+		upB, _ := os.ReadFile(upgPath)
+		inB, _ := os.ReadFile(initPath)
+		uh, ih := sha256.Sum256(upB), sha256.Sum256(inB)
+		raw, _ := json.Marshal(upgrade.LocalEnablement{
+			Schema:       1,
+			InstallID:    "cli-en-1",
+			UpgraderSHA:  hex.EncodeToString(uh[:]),
+			UpgraderInit: hex.EncodeToString(ih[:]),
+		})
+		_ = os.WriteFile(credPath, raw, 0600)
+		_ = os.Chmod(credPath, 0600)
+	}
+	writeValidCred()
+	if err := production([]string{"--mode=apply"}); !errors.Is(err, errDisabled) {
+		t.Fatalf("valid enablement should pass enablement gate and reach dispatch (errDisabled), got %v", err)
+	}
+	// Tampered credential (sha mismatch) fails before dispatch.
+	_ = os.WriteFile(upgPath, []byte("TAMPERED-UPG"), 0755)
+	if err := production([]string{"--mode=apply"}); !errors.Is(err, errLocalEn) {
+		t.Fatalf("tampered upgrader binary sha must fail with errLocalEn, got %v", err)
 	}
 }

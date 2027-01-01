@@ -7,6 +7,7 @@
 package main
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -47,6 +48,12 @@ const (
 	defaultDataDir        = "/etc/daepulse"
 	opsRelativeDir        = "upgrade"
 	opsFileName           = "operations.json"
+	// maintLockName is the fixed shared maintenance flock inode (0600 inside
+	// <dataDir>/upgrade 0700 root-only), serializing ALL install and rollback
+	// runs across processes. Docs: docs/MT6000-FIRST-INSTALL.md.
+	maintLockName      = ".first-install.lock"
+	activeGenName      = "active-generation.json"
+	backupsRootDirName = "backups"
 	// targetAbsentMark explicitly records "original target did not exist" in
 	// original.json so fresh-add targets can be re-entered and removed on rollback.
 	targetAbsentMark = "__absent__"
@@ -276,6 +283,14 @@ func runFull(mode, target, src, backupDir, expectedSHA, confirm, rootPrefix, dat
 	}
 	defer pdir.Close()
 
+	// Acquire the shared maintenance flock BEFORE any backup dir creation, marker
+	// verification, target replacement or unlink. Lock busy -> non-zero fail-closed.
+	unlockMaint, err := acquireMaintenanceLock(rootClean, effectiveData, mode)
+	if err != nil {
+		return 1, fmt.Errorf("maintenance lock busy/unavailable: %w", err)
+	}
+	defer unlockMaint()
+
 	// Record pre-existing operations.json digest to prove rollback never touches it.
 	opsPath := filepath.Join(effectiveData, opsRelativeDir, opsFileName)
 	beforeOps, opsBeforeExists, opsFerr := readOpsFingerprint(opsPath)
@@ -309,14 +324,21 @@ func runFull(mode, target, src, backupDir, expectedSHA, confirm, rootPrefix, dat
 			return 1, fmt.Errorf("open existing generation backup dir %s read-only: %w", installID, err)
 		}
 		defer bdir.Close()
-		// Verify generation.marker belongs to THIS install_id generation payload
-		// (marker holds "<payload sha>\n") — refuse stale cross-generation rollback.
+		// Verify generation.marker binds THIS install_id + payload sha strictly.
 		marker, merr := upgrade.ReadFileAtNoFollow(bdir, "generation.marker", 4096, uint32(os.Geteuid()), permState)
 		if merr != nil {
 			return 1, fmt.Errorf("rollback generation.marker unreadable (fail-closed): %w", merr)
 		}
-		if !strings.HasSuffix(string(marker), "\n") || len(strings.TrimSuffix(string(marker), "\n")) != 64 {
-			return 1, fmt.Errorf("generation.marker malformed for install_id %s", installID)
+		markerID, markerSHA, perr := parseGenerationMarker(marker)
+		if perr != nil || markerID != installID {
+			return 1, fmt.Errorf("generation.marker does not belong to install_id %s (cross-generation rollback refused)", installID)
+		}
+		// Cross-check active-generation pointer if present: latest active install
+		// generation for this target must match install_id (same payload is not enough).
+		if act, aok, aerr := readActiveGeneration(rootBdir); aerr != nil {
+			return 1, aerr
+		} else if aok && (act.InstallID != installID || act.PayloadSHA != markerSHA) {
+			return 1, fmt.Errorf("%w: target generation advanced to install_id=%s, refusing rollback of stale install_id=%s", ErrFingerprint, act.InstallID, installID)
 		}
 	} else {
 		rootBdir, err = upgrade.MkdirAtDir(pdir, backupsRootName, permBackup)
@@ -343,11 +365,12 @@ func runFull(mode, target, src, backupDir, expectedSHA, confirm, rootPrefix, dat
 		if sum != expectedSHA {
 			return 1, fmt.Errorf("src sha256 %s != expected %s", sum, expectedSHA)
 		}
-		// Generation marker binds expected payload SHA for later rollback matching.
-		marker := []byte(sum + "\n")
+		// Generation marker binds BOTH install_id and payload sha (canonical JSON).
+		marker, _ := json.Marshal(generationMarkerDoc{InstallID: installID, PayloadSHA: sum})
 		if existing, rerr := upgrade.ReadFileAtNoFollow(bdir, "generation.marker", 4096, uint32(os.Geteuid()), permState); rerr == nil {
-			if string(existing) != string(marker) {
-				return 1, fmt.Errorf("install_id %s already belongs to a different generation payload", installID)
+			mID, mSHA, perr := parseGenerationMarker(existing)
+			if perr != nil || mID != installID || mSHA != sum {
+				return 1, fmt.Errorf("install_id %s already belongs to a different generation marker", installID)
 			}
 		} else if errors.Is(rerr, syscall.ENOENT) {
 			if err := upgrade.AtomicInstallAt(bdir, "generation.marker", marker, permState); err != nil {
@@ -455,6 +478,13 @@ func runFull(mode, target, src, backupDir, expectedSHA, confirm, rootPrefix, dat
 		if err := ensureFirstInstallOpsHighWater(effectiveData, gotUID); err != nil {
 			return 1, fmt.Errorf("initialize operations high-water: %w", err)
 		}
+		// Record active generation pointer so rollback of ANY older install_id
+		// (even with the SAME payload sha) is rejected while under maintenance lock.
+		actRaw, _ := json.Marshal(generationMarkerDoc{InstallID: installID, PayloadSHA: sum})
+		if err := upgrade.AtomicInstallAt(rootBdir, activeGenName, actRaw, permState); err != nil {
+			return 1, fmt.Errorf("write active generation pointer: %w", err)
+		}
+		_ = upgrade.FsyncDir(rootBdir)
 		fmt.Printf("installed=%s install_id=%s mode=%04o sha256=%s verified=true\n", target, installID, wantPerm, sum)
 		return 0, nil
 	}
@@ -491,7 +521,8 @@ func runFull(mode, target, src, backupDir, expectedSHA, confirm, rootPrefix, dat
 		// Cross-check generation.marker (bound to install_id payload sha) agrees
 		// with __installed_sha__ so cross-generation targets are never removed.
 		markerB, _ := upgrade.ReadFileAtNoFollow(bdir, "generation.marker", 4096, uint32(os.Geteuid()), permState)
-		if strings.TrimSuffix(string(markerB), "\n") != wantInstalled {
+		_, mSHA, _ := parseGenerationMarker(markerB)
+		if mSHA != wantInstalled {
 			return 1, fmt.Errorf("%w: generation.marker payload sha disagrees with __installed_sha__ (cross-generation mismatch)", ErrFingerprint)
 		}
 		// PHASE 1 read-only precheck of current target sha before ANY mutation.
@@ -583,6 +614,100 @@ func reopenVerify(path string, wantPerm uint32) ([]byte, uint32, uint32, error) 
 // readOpsFingerprint returns (shaHex, exists, err): ONLY ENOENT yields
 // exists=false with err=nil; any I/O/permission/symlink/permission-mode error is
 // fail-closed non-nil error (never silently treated as absent).
+type generationMarkerDoc struct {
+	InstallID  string `json:"install_id"`
+	PayloadSHA string `json:"payload_sha256"`
+}
+
+// parseGenerationMarker strictly parses canonical {"install_id":...,"payload_sha256":...}
+// rejecting unknown/duplicate/null fields and trailing data, and re-marshals to
+// verify exact canonical byte encoding (no extra whitespace / formatting tricks).
+func parseGenerationMarker(raw []byte) (string, string, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	var d generationMarkerDoc
+	if err := dec.Decode(&d); err != nil {
+		return "", "", err
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		return "", "", errors.New("generation.marker trailing data")
+	}
+	if !validInstallID(d.InstallID) || len(d.PayloadSHA) != 64 || strings.ToLower(d.PayloadSHA) != d.PayloadSHA {
+		return "", "", errors.New("generation.marker invalid install_id or payload_sha256")
+	}
+	if _, ok := func() (map[string]string, bool) {
+		m := map[string]string{}
+		if json.Unmarshal(raw, &m) != nil || len(m) != 2 {
+			return nil, false
+		}
+		return m, true
+	}(); !ok {
+		return "", "", errors.New("generation.marker must have exact 2 keys")
+	}
+	canon, _ := json.Marshal(d)
+	if !bytes.Equal(bytes.TrimSpace(raw), canon) {
+		return "", "", errors.New("generation.marker is not canonical JSON")
+	}
+	return d.InstallID, d.PayloadSHA, nil
+}
+
+func readActiveGeneration(rootBdir *os.File) (generationMarkerDoc, bool, error) {
+	var d generationMarkerDoc
+	raw, err := upgrade.ReadFileAtNoFollow(rootBdir, activeGenName, 4096, uint32(os.Geteuid()), permState)
+	if err != nil {
+		if errors.Is(err, syscall.ENOENT) {
+			return d, false, nil
+		}
+		return d, false, fmt.Errorf("read active-generation pointer: %w", err)
+	}
+	id, sum, perr := parseGenerationMarker(raw)
+	if perr != nil {
+		return d, false, fmt.Errorf("active-generation.json invalid: %w", perr)
+	}
+	return generationMarkerDoc{InstallID: id, PayloadSHA: sum}, true, nil
+}
+
+// acquireMaintenanceLock obtains LOCK_EX|LOCK_NB on <dataDir>/upgrade/.first-install.lock
+// (directory 0700 root-only, lock file 0600). For rollback it never creates
+// directories or lock files: missing lock/upgrade dir fails closed. For install it
+// creates the 0700 upgrade dir if needed and opens/creates 0600 lock inode.
+// Returns unlock func that releases flock and closes FD.
+func acquireMaintenanceLock(rootClean, effectiveData, mode string) (func(), error) {
+	upDirPath := filepath.Join(effectiveData, opsRelativeDir)
+	if mode == modeRollback {
+		if st, err := os.Lstat(upDirPath); err != nil || !st.IsDir() {
+			return nil, errors.New("rollback upgrade dir missing (no maintenance lock possible)")
+		}
+	} else {
+		if err := mkdirChainNoFollow(upDirPath, permDir); err != nil {
+			return nil, err
+		}
+	}
+	dir, err := upgrade.OpenChainDirUID(upDirPath, permDir, uint32(os.Geteuid()))
+	if err != nil {
+		return nil, err
+	}
+	flags := syscall.O_RDWR | syscall.O_NOFOLLOW | syscall.O_CLOEXEC
+	if mode != modeRollback {
+		flags |= syscall.O_CREAT
+	}
+	lfd, err := syscall.Openat(int(dir.Fd()), maintLockName, flags, 0600)
+	_ = dir.Close()
+	if err != nil {
+		return nil, fmt.Errorf("open maintenance lock inode (rollback never creates): %w", err)
+	}
+	lf := os.NewFile(uintptr(lfd), maintLockName)
+	if err := syscall.Flock(lfd, syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		_ = lf.Close()
+		return nil, fmt.Errorf("maintenance flock held by another process: %w", err)
+	}
+	return func() {
+		_ = syscall.Flock(lfd, syscall.LOCK_UN)
+		_ = lf.Close()
+	}, nil
+}
+
 func readOpsFingerprint(path string) (string, bool, error) {
 	b, _, _, err := readFileChecked(path)
 	if err == nil {
