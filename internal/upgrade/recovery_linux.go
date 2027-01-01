@@ -80,6 +80,9 @@ func (m *machine) fail(s *record) error {
 }
 func (m *machine) finishOld(s *record, p phase) error {
 	if !m.oldDisk(*s) || !m.env.supervisedWithoutPendingStop() || !m.healthy(*s, s.Old, true) || !m.env.supervisedWithoutPendingStop() {
+		if _, ferr := checkLeaseExpired(m.env.now, m.v.leaseBoot(*s), s.BootUntil); ferr != nil {
+			return ferr
+		}
 		return m.fail(s)
 	}
 	if e := m.finish(s, p); e != nil {
@@ -146,7 +149,18 @@ func (m *machine) execute(a ack) error {
 	if expU {
 		return busy
 	}
-	if now, nerr := sampleMonoNow(); nerr == nil || nowBootID() == "" {
+	// StopAfter wait: untagged uses m.env.now() directly (mock clock, zero real
+	// time.Now); tagged samples once via sampleMonoNow and propagates any clock
+	// read error immediately (NEVER swallow EIO to skip StopAfter).
+	if nowBootID() == "" {
+		if wait := s.StopAfter.Sub(m.env.now()); wait > 0 {
+			m.env.advance(wait)
+		}
+	} else {
+		now, nerr := sampleMonoNow()
+		if nerr != nil {
+			return nerr
+		}
 		if wait := s.StopAfter.Sub(now); wait > 0 {
 			m.env.advance(wait)
 		}
@@ -259,6 +273,11 @@ func (m *machine) verifyLive(s *record, old bool, end phase) error {
 	}
 	data, id, e := m.v.read("panel", 0555)
 	if e == nil && id == s.Live {
+		// Probe clock health before startChecked's boolean v.save so an EIO
+		// inside save is never silently converted into rollback/fail.
+		if _, err := checkLeaseExpired(m.env.now, m.v.leaseBoot(*s), s.BootUntil); err != nil {
+			return err
+		}
 		if _, e = p.check(m.recoveryKeys, data, "0.0.0", m.arch); e == nil && m.startChecked(s, p, id) && m.healthy(*s, p, false) {
 			if e = m.finish(s, end); e != nil {
 				return e
@@ -330,7 +349,11 @@ func (m *machine) rollback(s *record) error {
 		return m.fail(s)
 	}
 	s.Restore = id
-	if m.v.save(*s) != nil {
+	if serr := m.v.save(*s); serr != nil {
+		if errors.Is(serr, ErrMonoClockRead) {
+			// Clock read fault inside save: propagate verbatim, NEVER m.fail.
+			return serr
+		}
 		if _, ferr := checkLeaseExpired(m.env.now, lb, s.BootUntil); ferr != nil {
 			return ferr
 		}

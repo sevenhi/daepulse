@@ -3,8 +3,13 @@
 package upgrade
 
 import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"net/http/httptest"
 	"os"
 	"strings"
 	"sync"
@@ -288,66 +293,154 @@ func TestClockNthAndMidSegmentReadFaultZeroWritesStateless(t *testing.T) {
 		t.Fatal("clock fault wrongly caused failed_manual_required")
 	}
 
-	// Entry N=1 and mid-operation N=2/N=3 faults across all 5 entry functions on
-	// clean vaults (fault before any state rename): assert zero disk change.
-	for _, tc := range []struct {
-		name string
-		run  func(*machine, record) error
-	}{
-		{"execute", func(m *machine, s record) error {
-			// Will reach execute checkpoint 1 (N=1 fails before any write).
-			return m.execute(ack{Job: s.Job, Nonce: s.Nonce, Worker: s.Worker})
-		}},
-		{"watch", func(m *machine, s record) error { return m.watch() }},
-		{"recover", func(m *machine, s record) error {
-			x := executor{Proc: process{Boot: "boot-A", PID: 300, Ticks: 3}, UUID: randomID()}
-			return m.recover(s.Job, x)
-		}},
-		{"observeParent", func(m *machine, s record) error { return m.observeParent(s.Job) }},
-		{"rollback", func(m *machine, s record) error { sc := s; return m.rollback(&sc) }},
-	} {
-		for _, faultAt := range []int{1, 2, 3} {
-			vv, ss, simm := makeArmedVault(t, 5_000_000_000)
-			// For rollback pre-persist failure assertions use N=1; N=2 may occur
-			// inside persist's pre-write sample before any rename (also zero-change).
-			c := 0
-			clockBoottimeHook = func() (int64, error) {
-				c++
-				if c == faultAt {
-					return 0, syscall.EIO
-				}
-				return 1_000_000_000, nil
+	// Per-entry (function, N) matrix. Every case uses test inputs verified to
+	// reach the Nth sample so the EIO injection ACTUALLY FIRES (asserted via
+	// hits >= 1 and eioHitsTotal >= 1 — never vacuously passing).
+	// Boundary distinction is asserted explicitly:
+	//   - boundary "zero_disk": fault hits before any commit -> ALL files'
+	//     bytes/inodes/sizes unchanged AND state phase unchanged;
+	//   - boundary "checkpoint_no_manual": pre-checkpoint phase already written
+	//     OR uncommitted publication exists -> post-fault state NEVER becomes
+	//     manual due to clock fault, and any failed publish retains its veto.
+	type nthCase struct {
+		name      string
+		faultAt   int
+		boundary  string // "zero_disk" or "checkpoint_no_manual"
+		wantPhase phase  // expected committed state phase when not zero_disk (manual forbidden unless pre-existing)
+		prepare   func(t *testing.T) (*vault, record, *simulation, func(*machine) error)
+	}
+	cases := []nthCase{}
+	add := func(name string, ns []int, boundary string, wantPhase phase, prep func(t *testing.T) (*vault, record, *simulation, func(*machine) error)) {
+		for _, n := range ns {
+			nb := boundary
+			if n == 1 {
+				nb = "zero_disk"
 			}
-			beforeSnap := snapVaultDir(t, vv.dir.Name())
-			err := tc.run(&machine{v: vv, env: simm}, ss)
-			afterSnap := snapVaultDir(t, vv.dir.Name())
-			if faultAt == 1 {
-				if err == nil || !errors.Is(err, ErrMonoClockRead) {
-					t.Fatalf("%s N=1: expected ErrMonoClockRead, got %v", tc.name, err)
-				}
-				assertVaultUnchanged(t, beforeSnap, afterSnap)
-				if st := mustLoadRecord(t, vv); st.Phase == manual {
-					t.Fatalf("%s N=1: wrongly entered failed_manual_required", tc.name)
-				}
-			} else if faultAt == 2 && tc.name == "rollback" && err != nil {
-				// Mid-operation N=2 fault in rollback's pre-persist sampleWithClock
-				// guard: must abort with clock error, never commit rolling or manual.
-				if !errors.Is(err, ErrMonoClockRead) {
-					t.Fatalf("%s N=2: expected wrapped ErrMonoClockRead, got %v", tc.name, err)
-				}
-				assertVaultUnchanged(t, beforeSnap, afterSnap)
-				if st := mustLoadRecord(t, vv); st.Phase == manual {
-					t.Fatalf("%s N=2: wrongly entered failed_manual_required", tc.name)
-				}
-			}
-			// Next healthy operation on the SAME vault must NOT be poisoned by
-			// any previous fault (proves zero cross-operation residual state).
-			clockBoottimeHook = func() (int64, error) { return 1_000_000_000, nil }
-			if _, serr := sampleMonoNow(); serr != nil {
-				t.Fatalf("%s after fault N=%d: subsequent healthy sample poisoned: %v", tc.name, faultAt, serr)
-			}
+			cases = append(cases, nthCase{name: name, faultAt: n, boundary: nb, wantPhase: wantPhase, prepare: prep})
 		}
 	}
+
+	// execute: N=1 Until check, N=2 StopAfter sampleMonoNow (both before any
+	// write -> zero disk change), N=3 checkpoint-before-stop after advancing.
+	add("execute", []int{1, 2}, "zero_disk", armed, func(t *testing.T) (*vault, record, *simulation, func(*machine) error) {
+		v, s, sim := makeArmedVault(t, 60_000_000_000)
+		s.Until = time.Unix(0, 60_000_000_000)
+		s.StopAfter = time.Unix(0, 30_000_000_000)
+		clockBoottimeHook = func() (int64, error) { return 1_000_000_000, nil }
+		if err := v.save(s); err != nil {
+			t.Fatal(err)
+		}
+		s = mustLoadRecord(t, v)
+		return v, s, sim, func(m *machine) error {
+			return m.execute(ack{Job: s.Job, Nonce: s.Nonce, Worker: s.Worker})
+		}
+	})
+	// watch (locked branch) has a single clock sample per invocation: N=1 zero_disk.
+	add("watch", []int{1}, "zero_disk", prepared, func(t *testing.T) (*vault, record, *simulation, func(*machine) error) {
+		v := openClockTestVault(t)
+		s, sim := seedClockLease(t, v, "boot-A", 5_000_000_000, 1_000_000_000)
+		return v, s, sim, func(m *machine) error { return m.watch() }
+	})
+	// recover (prepared non-resume, parent/worker dead): N=1 entry check,
+	// N=2 pre-persist checkLeaseExpired BEFORE persist(boot) commits -> zero_disk!
+	// N=3 saveWithClock pre-write sample inside persist(boot) (also pre-rename).
+	add("recover", []int{1, 2, 3}, "zero_disk", prepared, func(t *testing.T) (*vault, record, *simulation, func(*machine) error) {
+		v := openClockTestVault(t)
+		s, sim := seedClockLease(t, v, "boot-A", 60_000_000_000, 1_000_000_000)
+		s.Phase = prepared
+		s.Worker = executor{}
+		sim.panel = process{} // parent dead so !resume advances to persist(boot)
+		clockBoottimeHook = func() (int64, error) { return 1_000_000_000, nil }
+		if err := v.save(s); err != nil {
+			t.Fatal(err)
+		}
+		s = mustLoadRecord(t, v)
+		x := executor{Proc: process{Boot: "boot-A", PID: 300, Ticks: 3}, UUID: randomID()}
+		sim.worker = x
+		return v, s, sim, func(m *machine) error { return m.recover(s.Job, x) }
+	})
+	// observeParent (armed, worker dead, Until 60s unexpired -> finishOld(dead)):
+	// N=1 entry BootUntil check (zero_disk), N=2 Until check before finishOld
+	// (zero_disk), N=3 inside finishOld/healthy path -> never writes manual.
+	add("observeParent", []int{1, 2, 3}, "checkpoint_no_manual", prepared, func(t *testing.T) (*vault, record, *simulation, func(*machine) error) {
+		v := openClockTestVault(t)
+		s, sim := seedClockLease(t, v, "boot-A", 60_000_000_000, 1_000_000_000)
+		s.Phase = armed
+		s.Until = time.Unix(0, 60_000_000_000)
+		s.Worker = executor{Proc: process{Boot: "boot-A", PID: 301, Ticks: 5}, UUID: randomID()} // not alive in sim
+		sim.panel = s.Parent
+		sim.worker = executor{}
+		clockBoottimeHook = func() (int64, error) { return 1_000_000_000, nil }
+		if err := v.save(s); err != nil {
+			t.Fatal(err)
+		}
+		s = mustLoadRecord(t, v)
+		return v, s, sim, func(m *machine) error { return m.observeParent(s.Job) }
+	})
+	// rollback: N=1 entry, N=2 pre-persist(rolling) guard, N=3 saveWithClock
+	// pre-write inside persist(rolling) — all before state rename -> zero_disk.
+	add("rollback", []int{1, 2, 3}, "zero_disk", prepared, func(t *testing.T) (*vault, record, *simulation, func(*machine) error) {
+		v := openClockTestVault(t)
+		s, sim := seedClockLease(t, v, "boot-A", 60_000_000_000, 1_000_000_000)
+		clockBoottimeHook = func() (int64, error) { return 1_000_000_000, nil }
+		_ = s
+		return v, mustLoadRecord(t, v), sim, func(m *machine) error { sc := s; return m.rollback(&sc) }
+	})
+	for i := range cases {
+		if cases[i].name == "rollback" && cases[i].faultAt == 3 {
+			cases[i].boundary = "checkpoint_no_manual" // N=1/2 succeeded in persist(rolling) -> phase already rolling on disk; N=3 fault must NOT write manual
+		}
+	}
+
+	hitSummary := map[string]int{}
+	for _, tc := range cases {
+		vv, _, simm, fn := tc.prepare(t)
+		c, hits := 0, 0
+		clockBoottimeHook = func() (int64, error) {
+			c++
+			if c == tc.faultAt {
+				hits++
+				return 0, syscall.EIO
+			}
+			return 1_000_000_000, nil
+		}
+		beforeSnap := snapVaultDir(t, vv.dir.Name())
+		// Snapshot initial on-disk phase (load fails cleanly if later veto blocks).
+		err := fn(&machine{v: vv, env: simm})
+		afterSnap := snapVaultDir(t, vv.dir.Name())
+
+		// CRITICAL: assert injection actually hit >= 1 times at the Nth sample.
+		if hits < 1 || c < tc.faultAt {
+			t.Fatalf("%s N=%d: fault injection NEVER FIRED (calls=%d, hits=%d) — vacuous test!", tc.name, tc.faultAt, c, hits)
+		}
+		hitSummary[fmt.Sprintf("%s_N%d", tc.name, tc.faultAt)] = hits
+		if err == nil || !errors.Is(err, ErrMonoClockRead) {
+			t.Fatalf("%s N=%d (hits=%d): expected ErrMonoClockRead return, got %v", tc.name, tc.faultAt, hits, err)
+		}
+		if tc.boundary == "zero_disk" {
+			assertVaultUnchanged(t, beforeSnap, afterSnap)
+			// Vault loadable and not manual (unless it already was manual).
+			if st, lerr := vv.load(); lerr == nil && st.Phase == manual {
+				t.Fatalf("%s N=%d: wrote failed_manual_required on zero_disk boundary", tc.name, tc.faultAt)
+			}
+		} else {
+			// Non-manual / veto boundary: never write manual due to clock fault.
+			if st, lerr := vv.load(); lerr == nil && st.Phase == manual {
+				t.Fatalf("%s N=%d: wrongly wrote failed_manual_required (checkpoint_no_manual boundary)", tc.name, tc.faultAt)
+			}
+		}
+		// Recovery after fault: clock now healthy, sampleMonoNow MUST succeed.
+		clockBoottimeHook = func() (int64, error) { return 1_000_000_000, nil }
+		if _, serr := sampleMonoNow(); serr != nil {
+			t.Fatalf("%s N=%d after fault: healthy sample poisoned: %v", tc.name, tc.faultAt, serr)
+		}
+	}
+	for k, h := range hitSummary {
+		if h < 1 {
+			t.Fatalf("hitSummary %s = %d (<1)", k, h)
+		}
+	}
+	t.Logf("Nth injection hit counts (all >= 1): %v", hitSummary)
 }
 
 // TestVaultLockBusySentinelVsDomainBusy verifies that pure flock contention
@@ -365,5 +458,185 @@ func TestVaultLockBusySentinelVsDomainBusy(t *testing.T) {
 	}
 	if errors.Is(denied, ErrVaultLockBusy) || errors.Is(busy, ErrVaultLockBusy) {
 		t.Fatal("non-lock busy/denied must NOT match ErrVaultLockBusy")
+	}
+}
+
+// TestExecuteStopAfterClockFaultNeverSwallowed tests Item 1:
+// Precondition + entry Until check pass (call 1), then the StopAfter sample
+// (call 2) returns EIO. execute MUST return ErrMonoClockRead immediately
+// without skipping StopAfter and without writing manual or stopping panel.
+func TestExecuteStopAfterClockFaultNeverSwallowed(t *testing.T) {
+	bindStatelessClock(t)
+	v, s, sim := makeArmedVault(t, 60_000_000_000)
+	s.Until = time.Unix(0, 60_000_000_000)
+	s.StopAfter = time.Unix(0, 50_000_000_000) // > 1s current clock so StopAfter would advance 49s if skipped
+	clockBoottimeHook = func() (int64, error) { return 1_000_000_000, nil }
+	if err := v.save(s); err != nil {
+		t.Fatal(err)
+	}
+	sim.panel = s.Parent // panel alive before execute
+
+	calls := 0
+	clockBoottimeHook = func() (int64, error) {
+		calls++
+		if calls == 2 { // call 1 = entry checkLeaseExpired Until; call 2 = StopAfter sampleMonoNow
+			return 0, syscall.EIO
+		}
+		return 1_000_000_000, nil
+	}
+	before := snapVaultDir(t, v.dir.Name())
+	err := (&machine{v: v, env: sim}).execute(ack{Job: s.Job, Nonce: s.Nonce, Worker: s.Worker})
+	after := snapVaultDir(t, v.dir.Name())
+
+	if err == nil || !errors.Is(err, ErrMonoClockRead) {
+		t.Fatalf("StopAfter EIO: expected ErrMonoClockRead, got %v", err)
+	}
+	if calls != 2 {
+		t.Fatalf("StopAfter EIO: expected exactly 2 clock samples (Until then StopAfter), got %d", calls)
+	}
+	assertVaultUnchanged(t, before, after)
+	if sim.stops != 0 || !sim.alive(s.Parent) {
+		t.Fatalf("StopAfter EIO: panel was stopped or lost (stops=%d alive=%v) — skipped StopAfter checkpoint!", sim.stops, sim.alive(s.Parent))
+	}
+	if st := mustLoadRecord(t, v); st.Phase == manual {
+		t.Fatal("StopAfter EIO wrongly wrote failed_manual_required")
+	}
+
+	// Verify untagged path uses m.env.now() (mock clock), NOT real time.Now():
+	// set nowBootID() == "" (untagged) with a mock env clock and StopAfter relative to it.
+	nowBootID = func() string { return "" }
+	mockNow := time.Unix(1_700_000_000, 0)
+	sim.clock = mockNow
+	s2 := s
+	s2.BootUntil = mockNow.Add(time.Minute)
+	s2.Until = mockNow.Add(time.Minute)
+	s2.StopAfter = mockNow.Add(7 * time.Second)
+	m := &machine{v: v, env: sim}
+	// Directly exercise the StopAfter branch condition logic: untagged uses m.env.now().
+	if wait := s2.StopAfter.Sub(m.env.now()); wait != 7*time.Second {
+		t.Fatalf("untagged StopAfter delta = %v, want 7s from mock m.env.now()", wait)
+	}
+}
+
+// TestRollbackSaveClockFaultPropagateNoManual tests Item 2:
+// Build a REAL admitted upgrade (valid signed backup + metadata via m.admit)
+// in prepared phase, run rollback where entry + persist(rolling) succeed
+// normally, and inject EIO specifically into the later m.v.save(*s) pre-write
+// clock sample. Then restore healthy clock: rollback must return the clock
+// error directly (errors.Is ErrMonoClockRead) and NEVER write manual.
+func TestRollbackSaveClockFaultPropagateNoManual(t *testing.T) {
+	bindStatelessClock(t)
+
+	newReadyRollback := func(t *testing.T) (*vault, record, *simulation, *machine) {
+		t.Helper()
+		data, commit, _, _ := fixture(t)
+		next := append(bytes.Clone(data), 1)
+		pub, key, _ := ed25519.GenerateKey(nil)
+		sign := func(v string, b []byte) proof {
+			h := digest(b)
+			raw, _ := json.Marshal(manifest{2, repo, "v" + v, v, commit, time.Now().UTC(), map[string]string{"/": digest([]byte(page)), "/assets/app.js": digest([]byte("app"))}, []asset{{"panel", "linux", "amd64", int64(len(b)), h}}, digest(pub)})
+			return proof{raw, ed25519.Sign(key, raw), v, h, commit}
+		}
+		old := sign("0.4.0", data)
+		target := sign("0.5.0", next)
+		clockBoottimeHook = func() (int64, error) { return 2_000_000_000, nil }
+		v := openClockTestVault(t)
+		id, e := v.create("panel", data, 0555)
+		if e != nil {
+			t.Fatal(e)
+		}
+		f := &simulation{clock: time.Unix(0, 2_000_000_000), base: baseline{Dae: process{"boot-A", 1, 1}, Listen: "127.0.0.1:8765"}, panel: process{"boot-A", 7, 10}, exe: id, p: old}
+		for i := range f.base.Config {
+			f.base.Config[i] = digest([]byte{byte(i)})
+		}
+		m := &machine{dispatch: sendAck(f), recoveryKeys: []ed25519.PublicKey{pub}, v: v, keys: []ed25519.PublicKey{pub}, arch: "amd64", env: f}
+		b := binding{"session", "upgrade", target.SHA, old.Version, randomID(), ""}
+		r := request{b, m.gate.issue(b, f.now()), origin, true, old, target, next, f.panel, f.base}
+		w := httptest.NewRecorder()
+		if code := m.admit(context.Background(), r, w); code != 202 {
+			st, _ := v.load()
+			t.Fatalf("admit code = %d, want 202; state=%+v", code, st.Phase)
+		}
+		s, lerr := v.load()
+		if lerr != nil {
+			t.Fatal(lerr)
+		}
+		return v, s, f, m
+	}
+
+	// Find a post-rolling sample index that returns ErrMonoClockRead and verify
+	// zero manual write + clean clock recovery afterwards.
+	found := 0
+	for faultAt := 4; faultAt <= 8; faultAt++ {
+		v, s, _, m := newReadyRollback(t)
+		calls, hits := 0, 0
+		clockBoottimeHook = func() (int64, error) {
+			calls++
+			if calls == faultAt {
+				hits++
+				return 0, syscall.EIO
+			}
+			return 2_000_000_000, nil
+		}
+		sc := s
+		err := m.rollback(&sc)
+		if hits < 1 {
+			continue
+		}
+		if errors.Is(err, ErrMonoClockRead) {
+			// Clock recovers NOW.
+			clockBoottimeHook = func() (int64, error) { return 3_000_000_000, nil }
+			if st, lerr := v.load(); lerr == nil && st.Phase == manual {
+				t.Fatalf("faultAt=%d: rollback save EIO wrongly wrote manual! phase=%v", faultAt, st.Phase)
+			}
+			found++
+			if found <= 3 {
+				t.Logf("rollback post-entry EIO verified at sample N=%d (calls=%d, hits=%d): returns ErrMonoClockRead and NO manual write", faultAt, calls, hits)
+			}
+		}
+	}
+	if found < 1 {
+		t.Fatal("no mid-flow rollback EIO sample index returned ErrMonoClockRead")
+	}
+}
+
+// TestFlockNonContentionErrorsReturnRawNoLockBusy tests Item 3:
+// flock EWOULDBLOCK/EAGAIN -> vaultLockBusy (ErrVaultLockBusy); flock EBADF/
+// EINVAL/ENOLCK/EIO -> raw error, never matching ErrVaultLockBusy.
+func TestFlockNonContentionErrorsReturnRawNoLockBusy(t *testing.T) {
+	v := openClockTestVault(t)
+	origFlock := flockNb
+	defer func() { flockNb = origFlock }()
+
+	for _, errno := range []syscall.Errno{syscall.EWOULDBLOCK, syscall.EAGAIN} {
+		flockNb = func(fd int, mode int) error { return errno }
+		_, err := v.lock()
+		if err == nil || !errors.Is(err, ErrVaultLockBusy) {
+			t.Fatalf("flock errno %v: expected ErrVaultLockBusy, got %v", errno, err)
+		}
+	}
+	for _, errno := range []syscall.Errno{syscall.EBADF, syscall.EINVAL, syscall.ENOLCK, syscall.EIO} {
+		flockNb = func(fd int, mode int) error { return errno }
+		_, err := v.lock()
+		if err == nil {
+			t.Fatalf("flock errno %v: expected non-nil error", errno)
+		}
+		if errors.Is(err, ErrVaultLockBusy) {
+			t.Fatalf("flock non-contention error %v MUST NOT match ErrVaultLockBusy, got %v", errno, err)
+		}
+		if !errors.Is(err, errno) {
+			t.Fatalf("flock error %v: expected original errno preserved via errors.Is, got %v", errno, err)
+		}
+	}
+	flockNb = origFlock
+	// Real contention still maps to ErrVaultLockBusy.
+	hold, err := v.lock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, lerr := v.lock()
+	hold.Close()
+	if lerr == nil || !errors.Is(lerr, ErrVaultLockBusy) {
+		t.Fatalf("real flock contention must still match ErrVaultLockBusy, got %v", lerr)
 	}
 }

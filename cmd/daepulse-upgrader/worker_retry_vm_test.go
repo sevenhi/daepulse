@@ -5,6 +5,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"syscall"
 	"testing"
 	"time"
 
@@ -208,6 +209,23 @@ func TestWorkerRetryPureLockBusyBoundedAndPositive(t *testing.T) {
 		})
 		if err == nil || calls != 1 {
 			t.Fatalf("expected stop at calls==1 when re-read state mismatches, got calls=%d err=%v", calls, err)
+		}
+	})
+
+	t.Run("raw_syscall_non_lock_busy_never_retried", func(t *testing.T) {
+		*sleeps = nil
+		for _, errno := range []syscall.Errno{syscall.EBADF, syscall.EINVAL, syscall.ENOLCK, syscall.EIO} {
+			calls := 0
+			_, err := executeWorkerWithBusyRetry("job1", "nonce1", nowFn, func() error {
+				calls++
+				return errno // raw non-EWOULDBLOCK flock error, NOT ErrVaultLockBusy
+			}, stateFn)
+			if !errors.Is(err, errno) || calls != 1 {
+				t.Fatalf("errno %v: expected calls==1 and original errno preserved, got calls=%d err=%v", errno, calls, err)
+			}
+		}
+		if len(*sleeps) != 0 {
+			t.Fatalf("non-lock-busy errno must not back off, slept %d times", len(*sleeps))
 		}
 	})
 }

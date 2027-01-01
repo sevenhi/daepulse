@@ -32,6 +32,11 @@ func (vaultLockBusyError) Is(target error) bool { return target == ErrVaultLockB
 
 var vaultLockBusy = vaultLockBusyError{}
 
+// flockNb is injectable for unit tests of non-EWOULDBLOCK flock failures.
+var flockNb = func(fd int, mode int) error {
+	return syscall.Flock(fd, mode|syscall.LOCK_NB)
+}
+
 func randomID() string { var b [16]byte; rand.Read(b[:]); return hex.EncodeToString(b[:]) }
 
 type fileID struct{ Dev, Ino uint64 }
@@ -108,9 +113,15 @@ func (v *vault) acquire(mode int) (*os.File, error) {
 	if e != nil {
 		return nil, e
 	}
-	if syscall.Flock(int(f.Fd()), mode|syscall.LOCK_NB) != nil {
+	if ferr := flockNb(int(f.Fd()), mode); ferr != nil {
 		f.Close()
-		return nil, vaultLockBusy
+		// ONLY contention errors (EWOULDBLOCK/EAGAIN) are classified as pure
+		// lock-busy retryable errors; EBADF/EINVAL/ENOLCK/EIO etc. return the
+		// raw syscall error so callers never retry them as lock busy.
+		if errors.Is(ferr, syscall.EWOULDBLOCK) || errors.Is(ferr, syscall.EAGAIN) {
+			return nil, vaultLockBusy
+		}
+		return nil, ferr
 	}
 	if e := lockSafetyCheck(f, v.dir); e != nil {
 		f.Close()
