@@ -181,8 +181,11 @@ func (a *upgradeAPI) snapshot(job string) upgradeStatus {
 	if a.controller != nil {
 		s = a.controller.status("")
 		if a.journal != nil {
-			a.journal.syncManualLockWithVault()
+			serr := a.journal.syncManualLockWithVault()
 			o, err := a.journal.observe(s)
+			if serr != nil && err == nil {
+				err = serr
+			}
 			if err != nil {
 				s = upgradeStatus{Phase: "unknown"}
 			} else {

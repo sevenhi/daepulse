@@ -3,6 +3,7 @@ package server
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
@@ -276,23 +277,39 @@ func (s *operationStore) clearStuckPreparing(id string) error {
 // clearManualLock clears failed_manual_required in the persisted operations
 // journal (mapping it to terminal aborted_recovered while KEEPING the operation
 // ID key for anti-replay) so locked() becomes false and subsequent NEW requests
-// can enter acceptance. Persisted via the same single-lock path so it survives
-// restart. Idempotent and non-destructive when there is no manual lock.
+// can enter acceptance. Verification of current phases AND write happen in ONE
+// lock (WithOpsLock via updateProd on production): idempotent no-op when already
+// unlocked; refuses with error if other non-terminal in-flight phases (e.g.
+// `preparing`) exist. Any persist failure is returned verbatim (never swallowed).
 func (s *operationStore) clearManualLock() error {
+	var phaseGuardErr error
 	_, err := s.update(func(o *operations) bool {
 		changed := false
 		for id, ph := range o.Phases {
 			if ph == "failed_manual_required" {
-				o.Phases[id] = "aborted_recovered"
 				changed = true
+				continue
+			}
+			if !finished(ph) && ph != "idle" {
+				// Another non-terminal operation is in flight — never clobber.
+				phaseGuardErr = fmt.Errorf("refusing clearManualLock: operation %s in non-terminal phase %s", id, ph)
+				return false
 			}
 		}
 		if !changed {
 			return false
 		}
+		for id, ph := range o.Phases {
+			if ph == "failed_manual_required" {
+				o.Phases[id] = "aborted_recovered"
+			}
+		}
 		o.Last = deriveLast(o.Phases)
 		return true
 	})
+	if phaseGuardErr != nil {
+		return phaseGuardErr
+	}
 	return err
 }
 
@@ -308,17 +325,20 @@ func (s *operationStore) reserve(id string) bool {
 // vault has no manual seal and is clean idle (e.g. after external CLI
 // clear-manual-failure), clears the journal's failed_manual_required lock via
 // clearManualLock (keeping old operation IDs in phases for anti-replay).
-func (s *operationStore) syncManualLockWithVault() {
+func (s *operationStore) syncManualLockWithVault() error {
 	if s == nil || s.prodOpen == nil || prodVaultCleanIdleProbeFn == nil {
-		return
+		return nil
 	}
 	if prodVaultCleanIdleProbeFn() {
-		_ = s.clearManualLock()
+		return s.clearManualLock()
 	}
+	return nil
 }
 
 func (s *operationStore) reserveErr(id string) (bool, error) {
-	s.syncManualLockWithVault()
+	if serr := s.syncManualLockWithVault(); serr != nil {
+		return false, serr
+	}
 	accepted := false
 	_, e := s.update(func(o *operations) bool {
 		if o.locked() || o.Phases[id] != "" {

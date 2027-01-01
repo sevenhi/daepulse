@@ -390,7 +390,7 @@ func runFull(mode, target, src, backupDir, expectedSHA, confirm, rootPrefix, dat
 		// which is also cross-checked against B's original.json __installed_sha__
 		// below) and active points at an older/different live generation A. Other
 		// stale-install_id rollbacks (without matching pending) stay refused.
-		pendingOverOtherActive := pendingPresent && aok && act.State == stateActive && act.InstallID != installID
+		pendingOverOtherActive := pendingPresent && aok && act.InstallID != installID
 		if pendingOverOtherActive {
 			compensateOverActiveA = true
 		}
@@ -400,6 +400,13 @@ func runFull(mode, target, src, backupDir, expectedSHA, confirm, rootPrefix, dat
 			}
 		}
 		switch {
+		case compensateOverActiveA:
+			// Cross-generation pending=B over an active pointer for A (whether A
+			// is state=active or state=rolled_back): always run B's E.1 reverse
+			// compensation and leave active=A untouched, never the A read-only
+			// repeat path which would skip restoring B's pre-B state and leave
+			// target/backup state mismatched.
+			rollbackPendingSameID = true
 		case aok && act.State == stateRolledBack:
 			// Already rolled back (either cleanly or power-cut before pending unlink):
 			// read-only verification + removal of leftover same-gen pending.
@@ -615,6 +622,34 @@ func runFull(mode, target, src, backupDir, expectedSHA, confirm, rootPrefix, dat
 	}
 	if installedSHA != markerSHA {
 		return 1, fmt.Errorf("%w: generation.marker payload sha disagrees with __installed_sha__ (cross-generation mismatch)", ErrFingerprint)
+	}
+
+	// Cross-generation B-over-active-A compensation safety checks (PHASE 1, strictly
+	// before touching any live target or private state):
+	// When A is still state=active, A's installed binary IS on disk and is the base
+	// B must have backed up. Refuse if B's recorded pre-B original sha (__target__)
+	// disagrees with A's __installed_sha__, or if B claims __absent__ for a target
+	// that A has installed (deleting it would delete A's live installed binary).
+	if compensateOverActiveA && act.State == stateActive {
+		aBdir, aOpenErr := upgrade.OpenDirAt(rootBdir, act.InstallID)
+		if aOpenErr != nil {
+			return 1, fmt.Errorf("%w: cannot open active generation A backup dir to verify B original: %v", ErrFingerprint, aOpenErr)
+		}
+		aOrig, aOrigOK, aOmErr := readOriginalManifest(aBdir)
+		_ = aBdir.Close()
+		if aOmErr != nil || !aOrigOK {
+			return 1, fmt.Errorf("%w: read active A original.json failed (refusing B compensation): %v", ErrFingerprint, aOmErr)
+		}
+		aInstalled := aOrig["__installed_sha__"]
+		if !isStrictHex64(aInstalled) {
+			return 1, fmt.Errorf("%w: active A original.json lacks valid __installed_sha__", ErrFingerprint)
+		}
+		if origTarget == targetAbsentMark {
+			return 1, fmt.Errorf("%w: refusing to delete __absent__ original target recorded by B: target belongs to installed active generation A (%s)", ErrFingerprint, aInstalled)
+		}
+		if origTarget != aInstalled {
+			return 1, fmt.Errorf("%w: B original target sha (%s) != active A installed payload sha (%s); refusing cross-generation compensation (unrecorded intermediate generation or tampered backup)", ErrFingerprint, origTarget, aInstalled)
+		}
 	}
 
 	// REPEAT ROLLBACK (explicit rolled_back pointer): ONLY read-only original

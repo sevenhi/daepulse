@@ -136,7 +136,7 @@ func setupFakeProcdEnv(t *testing.T) (*prodRecoverEnv, *fakeProcd, proof, fileID
 	// Fake init script on disk (referenced via InitScript path in test root).
 	fakeInit := filepath.Join(base, "etc", "init.d", "daepulse")
 	_ = os.MkdirAll(filepath.Dir(fakeInit), 0755)
-	initBody := fmt.Sprintf("#!/bin/sh\nBIN=%q\nDATA_DIR=%q\nADDR=\"127.0.0.1:%d\"\n", filepath.Join(base, "usr-bin-daepulse"), filepath.Join(base, "data"), port)
+	initBody := fmt.Sprintf("#!/bin/sh\nBIN=%q\nDATA_DIR=%q\nADDR=\"127.0.0.1:%d\"\nprocd_set_param command \"$BIN\" -addr \"$ADDR\" -data-dir \"$DATA_DIR\"\n", filepath.Join(base, "usr-bin-daepulse"), filepath.Join(base, "data"), port)
 	if err := os.WriteFile(fakeInit, []byte(initBody), 0755); err != nil {
 		t.Fatal(err)
 	}
@@ -196,8 +196,8 @@ func TestProdProcdManagedLifecycleHandoff(t *testing.T) {
 	if len(fp.lastArgs) == 0 || fp.lastArgs[0] != "start" {
 		t.Fatalf("expected init start call, got %v", fp.lastArgs)
 	}
-	if fp.lastEnvCfg != cfgPath {
-		t.Fatalf("expected DAEPULSE_CONFIG=%s passed to init, got %q", cfgPath, fp.lastEnvCfg)
+	if fp.lastEnvCfg != "" {
+		t.Fatalf("must NOT pass DAEPULSE_CONFIG env to procd init (not consumed by stock init), got %q", fp.lastEnvCfg)
 	}
 	args := e.procdPanelCommandArgs()
 	joined := strings.Join(args, " ")
@@ -345,6 +345,8 @@ func TestDAEProbeStrictBodyAndProcessInode(t *testing.T) {
 	bad := [][]byte{
 		nil, []byte(""), []byte("   "), []byte("null"), []byte("{}"), []byte("[]"),
 		[]byte(`"0.2.9"`), []byte(`{"foo":"bar"}`), []byte(`{"version":""}`),
+		[]byte(`{"api":false}`), []byte(`{"version":null}`), []byte(`{"version":1}`),
+		[]byte(`{"engine":{"version":"0.2.9"}}`),
 	}
 	for _, b := range bad {
 		if validDAEVersionBody(b) {
@@ -353,7 +355,6 @@ func TestDAEProbeStrictBodyAndProcessInode(t *testing.T) {
 	}
 	good := [][]byte{
 		[]byte(`{"version":"0.2.9"}`),
-		[]byte(`{"engine":{"version":"0.2.9"}}`),
 	}
 	for _, b := range good {
 		if !validDAEVersionBody(b) {

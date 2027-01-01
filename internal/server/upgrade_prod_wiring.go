@@ -10,11 +10,17 @@ import (
 
 func syscallGeteuid() int { return os.Geteuid() }
 
+// prodVaultCleanIdlePaths returns the vault paths probed for clean-idle status.
+// Overridden only in unit tests to point at a temporary vault directory.
+var prodVaultCleanIdlePaths = upgrade.DefaultProductionPaths
+
 func init() {
 	prodVaultCleanIdleProbeFn = func() bool {
-		mc := upgrade.NewProdMachineController(upgrade.DefaultProductionPaths())
+		mc := upgrade.NewProdMachineController(prodVaultCleanIdlePaths())
 		st, err := mc.SnapshotRO()
-		return err == nil && st.Phase == "idle"
+		// Strictly require vault to explicitly exist and load cleanly to idle
+		// with empty job and no manual seal (missing/unreadable vault -> false).
+		return err == nil && st.Phase == "idle" && st.Job == ""
 	}
 }
 

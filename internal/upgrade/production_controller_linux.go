@@ -182,8 +182,12 @@ func (c *ProdMachineController) loadLocked(v *vault) (record, error) {
 
 // SnapshotRO reads current phase/job without creating vault, files or locks.
 func (c *ProdMachineController) SnapshotRO() (ProdStatus, error) {
-	if _, err := os.Lstat(c.paths.VaultDir); errors.Is(err, syscall.ENOENT) {
-		return ProdStatus{Phase: string(idle)}, nil
+	if _, err := os.Lstat(c.paths.VaultDir); err != nil {
+		if errors.Is(err, syscall.ENOENT) {
+			// Missing vault is NOT a proven clean idle vault (fail-closed).
+			return ProdStatus{Phase: "unknown", VaultOpen: false}, fmt.Errorf("vault dir missing: %w", syscall.ENOENT)
+		}
+		return ProdStatus{Phase: "unknown", VaultOpen: false}, fmt.Errorf("vault dir lstat failed: %w", err)
 	}
 	v, lf, err := c.openVaultLocked(syscall.LOCK_SH)
 	if err != nil {

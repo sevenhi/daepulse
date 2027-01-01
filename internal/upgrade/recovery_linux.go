@@ -21,6 +21,23 @@ var deferred = errors.New("recovery handed to later supervisor")
 type managedPanelLifecycle interface {
 	managedPanelExeID() (fileID, bool) // current on-disk managed binary inode (stat, no symlink follow)
 	managedDiskSHAOK(proofSHA string) bool
+	// managedRestartHandoff performs a controlled procd restart AFTER restricted
+	// verification has durably persisted its open terminal phase, returning the
+	// supervised process once it runs the installed managed binary again and is
+	// healthy (normal routes restored).
+	managedRestartHandoff() error
+}
+
+// panelLiveMatches reports whether vault "panel" inode id matches the live
+// identity s.Live. Under procd-managed mode the supervised executable is the
+// installed managed target inode (s.Live is synced to it after start); vault
+// "panel" holds the same verified ELF bytes and must have digest == wantSHA.
+// Non-managed envs require exact vault inode identity id == s.Live.
+func (m *machine) panelLiveMatches(s record, id fileID) bool {
+	if _, managed := m.env.(managedPanelLifecycle); managed {
+		return m.managedLiveID(fileID{}) == s.Live
+	}
+	return id == s.Live
 }
 
 func (m *machine) managedLiveID(fallback fileID) fileID {
@@ -55,8 +72,7 @@ func (m *machine) healthy(s record, p proof, original bool) bool {
 		}
 		first = o.Panel
 		data, id, e := m.v.read("panel", 0555)
-		_, managed := m.env.(managedPanelLifecycle)
-		if e != nil || (!managed && id != s.Live) || (managed && m.managedLiveID(fileID{}) != s.Live) {
+		if e != nil || !m.panelLiveMatches(s, id) {
 			return false
 		}
 		if ml, ok := m.env.(managedPanelLifecycle); ok && !ml.managedDiskSHAOK(p.SHA) {
@@ -66,7 +82,17 @@ func (m *machine) healthy(s record, p proof, original bool) bool {
 		if e != nil {
 			return false
 		}
-		if m.access("GET", o.SHA, "/api/health", true, false) != 200 {
+		accessCode := 0
+		if _, managed := m.env.(managedPanelLifecycle); managed {
+			// Managed mode: process runs /usr/bin/daepulse (managed inode s.Live)
+			// whereas vault "panel" keeps its own inode; protocol_linux.go's
+			// access() checks vault inode == s.Live. Enforce identical restricted
+			// route policy here directly against verified `web` and live `o`.
+			accessCode = route("GET", "/api/health", false, web)
+		} else {
+			accessCode = m.access("GET", o.SHA, "/api/health", true, false)
+		}
+		if accessCode != 200 {
 			return false
 		}
 		get := func(path string) reply {
@@ -316,15 +342,25 @@ func (m *machine) verifyLive(s *record, old bool, end phase) error {
 			return err
 		}
 		if _, e = p.check(m.recoveryKeys, data, "0.0.0", m.arch); e == nil && m.startChecked(s, p, id) {
-			// After procd started the verified on-disk binary, record its real
-			// inode in s.Live and persist BEFORE healthy() checks o.Exe == s.Live.
-			m.syncLiveToManaged(s)
-			if m.v.save(*s) != nil {
-				return denied
+			if managed {
+				// Managed only: record installed target inode in s.Live.
+				// Non-managed path performs ZERO extra save here (PR #12 order).
+				m.syncLiveToManaged(s)
+				if m.v.save(*s) != nil {
+					return denied
+				}
 			}
 			if m.healthy(*s, p, false) {
 				if e = m.finish(s, end); e != nil {
 					return e
+				}
+				if ml, ok := m.env.(managedPanelLifecycle); ok {
+					// Open terminal phase is durably persisted above (finish ->
+					// persist(end)); now hand off from restricted verification
+					// mode to normal business routes via controlled procd restart.
+					if rerr := ml.managedRestartHandoff(); rerr != nil {
+						return rerr
+					}
 				}
 				m.gate.release()
 				return nil
@@ -420,7 +456,7 @@ func (m *machine) rollback(s *record) error {
 		m.v.remove(name, id, 0555)
 		return m.fail(s)
 	}
-	s.Live = id
+	s.Live = m.managedLiveID(id)
 	if e = m.point("restored"); e != nil {
 		return e
 	}

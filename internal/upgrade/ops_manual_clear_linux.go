@@ -3,25 +3,115 @@
 package upgrade
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"math"
 	"os"
+	"strings"
 	"syscall"
 	"time"
 )
+
+// strictOpsClearObject validates top-level {seq, phases} rejecting duplicate or
+// case-folded keys, null values, unknown keys and trailing data.
+func strictOpsClearObject(raw []byte) (map[string]json.RawMessage, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	t, err := dec.Token()
+	if err != nil || t != json.Delim('{') {
+		return nil, errors.New("top-level must be object")
+	}
+	seen := map[string]bool{}
+	out := map[string]json.RawMessage{}
+	for dec.More() {
+		kt, err := dec.Token()
+		ks, ok := kt.(string)
+		if err != nil || !ok || (ks != "seq" && ks != "phases") {
+			return nil, errors.New("unknown or invalid top-level key")
+		}
+		lower := strings.ToLower(ks)
+		if seen[lower] {
+			return nil, errors.New("duplicate key")
+		}
+		seen[lower] = true
+		var v json.RawMessage
+		if dec.Decode(&v) != nil || string(v) == "null" {
+			return nil, errors.New("null or invalid value")
+		}
+		if ks == "phases" {
+			if err := strictOpsClearPhases(v); err != nil {
+				return nil, err
+			}
+		}
+		out[ks] = v
+	}
+	if end, err := dec.Token(); err != nil || end != json.Delim('}') {
+		return nil, errors.New("unterminated object")
+	}
+	if t, err := dec.Token(); err != io.EOF || t != nil {
+		return nil, errors.New("trailing data")
+	}
+	if _, ok := out["seq"]; !ok {
+		return nil, errors.New("missing seq")
+	}
+	if _, ok := out["phases"]; !ok {
+		return nil, errors.New("missing phases")
+	}
+	return out, nil
+}
+
+func strictOpsClearPhases(raw []byte) error {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	t, err := dec.Token()
+	if err != nil || t != json.Delim('{') {
+		return errors.New("phases must be non-null object")
+	}
+	seen := map[string]bool{}
+	for dec.More() {
+		kt, err := dec.Token()
+		ks, ok := kt.(string)
+		if err != nil || !ok || ks == "" {
+			return errors.New("invalid phase key")
+		}
+		lower := strings.ToLower(ks)
+		if seen[lower] {
+			return errors.New("duplicate phase key")
+		}
+		seen[lower] = true
+		vt, err := dec.Token()
+		if err != nil {
+			return errors.New("invalid phase value")
+		}
+		if _, ok := vt.(string); !ok {
+			return errors.New("phase value must be string")
+		}
+	}
+	end, err := dec.Token()
+	if err != nil || end != json.Delim('}') {
+		return errors.New("unterminated phases object")
+	}
+	if t, err := dec.Token(); err != io.EOF || t != nil {
+		return errors.New("trailing data in phases")
+	}
+	return nil
+}
 
 // ClearOpsManualFailureAt unlocks failed_manual_required entries in the strict
 // production operations.json at dirPath (0700, wantUID) by atomically mapping
 // them to aborted_recovered while KEEPING every operation ID in phases (so
 // anti-replay of the old ID stays blocked). It acquires the SAME sibling
-// operations.lock (LOCK_EX with bounded 2s non-blocking retry) used by the panel
-// ProductionOpsStore so CLI clear-manual-failure and panel writers serialize on
-// one inode without lost updates. Missing operations.json (ENOENT) is a no-op
-// (never created). Corrupt/unsafe state or lock timeout returns an error.
+// operations.lock (0600, uid==wantUID, LOCK_EX with bounded 2s retry) used by
+// ProductionOpsStore. Missing operations.json (or missing dir ENOENT) is a no-op
+// (never created). Corrupt/duplicate-key/overflow-seq/unsafe-perm files FAIL CLOSED.
 func ClearOpsManualFailureAt(dirPath string, wantUID uint32) error {
 	dir, err := OpenChainDirUID(dirPath, 0700, wantUID)
 	if err != nil {
+		if errors.Is(err, syscall.ENOENT) {
+			// Directory does not exist -> no journal has ever been created.
+			return nil
+		}
 		return err
 	}
 	defer dir.Close()
@@ -36,7 +126,7 @@ func ClearOpsManualFailureAt(dirPath string, wantUID uint32) error {
 		_ = lf.Close()
 	}()
 	var lst syscall.Stat_t
-	if syscall.Fstat(fd, &lst) != nil || lst.Mode&syscall.S_IFMT != syscall.S_IFREG || lst.Nlink != 1 || uint32(lst.Uid) != wantUID {
+	if syscall.Fstat(fd, &lst) != nil || lst.Mode&syscall.S_IFMT != syscall.S_IFREG || lst.Nlink != 1 || uint32(lst.Uid) != wantUID || lst.Mode&0777 != 0600 {
 		return ErrUnsafeFS
 	}
 	deadline := time.Now().Add(2 * time.Second)
@@ -54,20 +144,31 @@ func ClearOpsManualFailureAt(dirPath string, wantUID uint32) error {
 		time.Sleep(10 * time.Millisecond)
 	}
 
-	raw, rerr := ReadFileAtNoFollow(dir, "operations.json", 4<<20, wantUID, 0600)
+	raw, rerr := ReadFileAtNoFollow(dir, "operations.json", 64<<10, wantUID, 0600)
 	if rerr != nil {
 		if errors.Is(rerr, syscall.ENOENT) {
 			return nil
 		}
 		return rerr
 	}
+	fields, ok := strictOpsClearFields(raw)
+	if !ok {
+		return errors.New("operations.json corrupt (strict schema rejected)")
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
 	var doc struct {
 		Seq    uint64            `json:"seq"`
 		Phases map[string]string `json:"phases"`
 	}
-	if err := json.Unmarshal(raw, &doc); err != nil || doc.Phases == nil {
-		return fmt.Errorf("operations.json corrupt: %w", err)
+	if err := dec.Decode(&doc); err != nil || doc.Phases == nil {
+		return errors.New("operations.json corrupt decode")
 	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		return errors.New("operations.json trailing tokens")
+	}
+	_ = fields
 	changed := false
 	for k, v := range doc.Phases {
 		if v == "failed_manual_required" {
@@ -78,6 +179,9 @@ func ClearOpsManualFailureAt(dirPath string, wantUID uint32) error {
 	if !changed {
 		return nil
 	}
+	if doc.Seq == math.MaxUint64 {
+		return errors.New("operations.json seq overflow (MaxUint64); refusing to wrap")
+	}
 	doc.Seq++
 	out, merr := json.Marshal(doc)
 	if merr != nil {
@@ -87,4 +191,9 @@ func ClearOpsManualFailureAt(dirPath string, wantUID uint32) error {
 		return err
 	}
 	return FsyncDir(dir)
+}
+
+func strictOpsClearFields(raw []byte) (map[string]json.RawMessage, bool) {
+	m, err := strictOpsClearObject(raw)
+	return m, err == nil
 }

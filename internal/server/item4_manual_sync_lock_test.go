@@ -1,4 +1,4 @@
-//go:build !daepulse_vm_harness
+//go:build linux && !daepulse_vm_harness
 
 package server
 
@@ -288,6 +288,104 @@ func TestCLIClearedVaultManualPanelUnlockNoRestartLockout(t *testing.T) {
 	// New operation ID can reserve cleanly.
 	if ok, err := restarted.reserveErr("14141414141414141414141414141414"); !ok || err != nil {
 		t.Fatalf("new operation after sync must reserve: %v %v", ok, err)
+	}
+}
+
+// TestMissingVaultRefusesAutoClearManualLock verifies the REAL probe function
+// bound by upgrade_prod_wiring.go: when the vault dir is missing, an empty
+// directory, or holds a corrupt state file, it returns false and the panel
+// journal's failed_manual_required lock is NEVER auto-cleared.
+func TestMissingVaultRefusesAutoClearManualLock(t *testing.T) {
+	dir, uid := setupItem4OpsDir(t)
+	prodOpen := func() (*ProductionOpsStore, error) { return OpenOpsStoreAt(dir, uid) }
+	seed := &operationStore{prodOpen: prodOpen}
+	manualID := strings.Repeat("b", 32)
+	if _, err := seed.observe(upgradeStatus{Job: manualID, Phase: "failed_manual_required"}); err != nil {
+		t.Fatal(err)
+	}
+
+	origPaths := prodVaultCleanIdlePaths
+	defer func() { prodVaultCleanIdlePaths = origPaths }()
+	origProbe := prodVaultCleanIdleProbeFn
+	defer func() { prodVaultCleanIdleProbeFn = origProbe }()
+	// Restore the real probe closure semantics with test paths:
+	prodVaultCleanIdleProbeFn = func() bool {
+		mc := upgrade.NewProdMachineController(prodVaultCleanIdlePaths())
+		st, err := mc.SnapshotRO()
+		return err == nil && st.Phase == "idle" && st.Job == ""
+	}
+
+	cases := map[string]string{
+		"missing vault dir":   filepath.Join(t.TempDir(), "does-not-exist"),
+		"empty vault dir":     t.TempDir(),
+		"corrupt state vault": t.TempDir(),
+	}
+	// Populate corrupt state file case with lock + garbage state (mode 0700/0600).
+	corruptDir := cases["corrupt state vault"]
+	_ = os.Chmod(corruptDir, 0700)
+	os.WriteFile(filepath.Join(corruptDir, "upgrade.lock"), []byte("x"), 0600)
+	os.WriteFile(filepath.Join(corruptDir, "upgrade-state.json"), []byte("{corrupt"), 0600)
+
+	for name, vd := range cases {
+		t.Run(name, func(t *testing.T) {
+			prodVaultCleanIdlePaths = func() upgrade.ProductionPaths {
+				return upgrade.ProductionPaths{VaultDir: vd}
+			}
+			if prodVaultCleanIdleProbeFn() {
+				t.Fatal("real probe must return false when vault missing/unreadable/corrupt")
+			}
+			j := &operationStore{prodOpen: prodOpen}
+			if serr := j.syncManualLockWithVault(); serr != nil {
+				t.Fatalf("syncManualLockWithVault err: %v", serr)
+			}
+			obs, err := (&operationStore{prodOpen: prodOpen}).observe(upgradeStatus{Phase: "idle"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !obs.locked() || obs.Phases[manualID] != "failed_manual_required" {
+				t.Fatalf("manual lock must remain locked when vault not proven clean idle: %+v", obs)
+			}
+		})
+	}
+}
+
+func TestClearManualLockPersistErrorPropagatedAndSingleLock(t *testing.T) {
+	dir, uid := setupItem4OpsDir(t)
+	prodOpen := func() (*ProductionOpsStore, error) { return OpenOpsStoreAt(dir, uid) }
+	s := &operationStore{prodOpen: prodOpen}
+	manualID := strings.Repeat("d", 32)
+	if _, err := s.observe(upgradeStatus{Job: manualID, Phase: "failed_manual_required"}); err != nil {
+		t.Fatal(err)
+	}
+	// Inject EIO on save: error must be returned (never swallowed).
+	s.prodSaveHook = func() error { return syscall.EIO }
+	err := s.clearManualLock()
+	s.prodSaveHook = nil
+	if err == nil {
+		t.Fatal("clearManualLock persist failure must return non-nil error")
+	}
+	// Document on disk must still hold failed_manual_required.
+	st, oerr := OpenOpsStoreAt(dir, uid)
+	if oerr != nil {
+		t.Fatal(oerr)
+	}
+	doc, lerr := st.Load()
+	st.Close()
+	if lerr != nil || doc.Phases[manualID] != "failed_manual_required" {
+		t.Fatalf("persisted doc must remain failed_manual_required after failed write: %+v %v", doc, lerr)
+	}
+	// In-flight non-manual preparing entry blocks clearManualLock.
+	otherID := strings.Repeat("e", 32)
+	if _, err := s.update(func(o *operations) bool { o.Phases[otherID] = "preparing"; return true }); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.clearManualLock(); err == nil {
+		t.Fatal("clearManualLock must refuse when an unrelated in-flight preparing op exists")
+	}
+	// Clean finishPreparing then clearManualLock succeeds once.
+	_ = s.finishPreparing(otherID, "aborted_rejected")
+	if err := s.clearManualLock(); err != nil {
+		t.Fatalf("clearManualLock after cleanup must succeed: %v", err)
 	}
 }
 

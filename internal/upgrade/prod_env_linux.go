@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -39,6 +40,93 @@ const (
 
 // prodTCPInodesHook is injectable for tests to simulate /proc/net/tcp read EIO.
 var prodTCPInodesHook func(port int) ([]uint64, error)
+
+// prodTCPInodesTargetHook, when non-nil (tests only), overrides IP+port socket
+// lookup for dae target verification.
+var prodTCPInodesTargetHook func(port int, ip net.IP) ([]uint64, error)
+
+// parseProcHexIP parses a /proc/net/tcp local_address hex IP (4-byte little-endian
+// for IPv4, 16-byte 4x32-bit little-endian for IPv6).
+func parseProcHexIP(s string) (net.IP, error) {
+	switch len(s) {
+	case 8:
+		v, err := strconv.ParseUint(s, 16, 32)
+		if err != nil {
+			return nil, err
+		}
+		return net.IPv4(byte(v), byte(v>>8), byte(v>>16), byte(v>>24)), nil
+	case 32:
+		out := make(net.IP, 16)
+		for i := 0; i < 4; i++ {
+			v, err := strconv.ParseUint(s[i*8:i*8+8], 16, 32)
+			if err != nil {
+				return nil, err
+			}
+			out[i*4] = byte(v)
+			out[i*4+1] = byte(v >> 8)
+			out[i*4+2] = byte(v >> 16)
+			out[i*4+3] = byte(v >> 24)
+		}
+		return out, nil
+	}
+	return nil, fmt.Errorf("bad hex IP length %d", len(s))
+}
+
+func targetIPMatches(localIP, wantIP net.IP) bool {
+	if wantIP == nil {
+		return true
+	}
+	if localIP == nil {
+		return false
+	}
+	if localIP.IsUnspecified() { // 0.0.0.0 or :: wildcard listener covers wantIP
+		return true
+	}
+	return localIP.Equal(wantIP)
+}
+
+func (e *prodRecoverEnv) tcpInodesForTarget(port int, wantIP net.IP) ([]uint64, error) {
+	if prodTCPInodesTargetHook != nil {
+		return prodTCPInodesTargetHook(port, wantIP)
+	}
+	if wantIP == nil {
+		return prodTCPInodesStrict(port)
+	}
+	if port <= 0 || port > 65535 {
+		return nil, fmt.Errorf("invalid target port %d", port)
+	}
+	out := map[uint64]bool{}
+	for _, name := range []string{"/proc/net/tcp", "/proc/net/tcp6"} {
+		raw, err := os.ReadFile(name)
+		if err != nil {
+			return nil, fmt.Errorf("read %s: %w", name, err)
+		}
+		for _, line := range strings.Split(string(raw), "\n")[1:] {
+			f := strings.Fields(line)
+			if len(f) < 10 || f[3] != "0A" {
+				continue
+			}
+			parts := strings.Split(f[1], ":")
+			if len(parts) != 2 {
+				return nil, fmt.Errorf("malformed %s local_address %q", name, f[1])
+			}
+			p, err1 := strconv.ParseUint(parts[1], 16, 16)
+			ino, err2 := strconv.ParseUint(f[9], 10, 64)
+			lip, lerr := parseProcHexIP(parts[0])
+			if err1 != nil || err2 != nil || lerr != nil {
+				return nil, fmt.Errorf("malformed %s local endpoint", name)
+			}
+			if int(p) == port && ino != 0 && targetIPMatches(lip, wantIP) {
+				out[ino] = true
+			}
+		}
+	}
+	res := make([]uint64, 0, len(out))
+	for ino := range out {
+		res = append(res, ino)
+	}
+	return res, nil
+}
 
 // prodTCPInodesStrict reads /proc/net/tcp{,6} and propagates read/parse faults
 // (e.g. EIO) as errors — never silently treating a failed socket scan as empty.
@@ -113,6 +201,7 @@ type prodRecoverEnv struct {
 	panelStartViaInitHook func(cfgPath string, args []string) bool
 	// procdQueryErrHook (tests only) simulates transient supervisor query error.
 	procdQueryErrHook func() error
+	probeErr          error // last non-ENOENT process probe error (EIO etc.)
 }
 
 type effectivePanelConfig struct {
@@ -328,19 +417,49 @@ func (e *prodRecoverEnv) advance(d time.Duration) {
 	}
 }
 
-func (e *prodRecoverEnv) alive(p process) bool {
+// probeAlive returns (alive, err): ENOENT/ESRCH from process probe means
+// genuinely dead (false, nil); EIO/EPERM/EACCES/read-boot fault returns a non-nil
+// error so callers fail closed rather than treating unknown as dead.
+func (e *prodRecoverEnv) probeAlive(p process) (bool, error) {
 	if !p.valid() {
-		return false
+		return false, nil
 	}
 	bid, err := readBootIDStrict()
-	if err != nil || p.Boot != bid {
-		return false
+	if err != nil {
+		return false, err
+	}
+	if p.Boot != bid {
+		return false, nil
 	}
 	cur, err := prodProcessProbe(int(p.PID))
 	if err != nil {
-		return false
+		if errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ESRCH) || os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, err
 	}
-	return cur.Ticks == p.Ticks && cur.Boot == bid
+	return cur.Ticks == p.Ticks && cur.Boot == bid, nil
+}
+
+// alive implements environment.alive. On probe EIO (indeterminate liveness) it
+// fails closed by returning TRUE (treat as not-dead) and recording probeErr so
+// recovery/start never proceeds on a falsely-assumed-dead process. Genuine
+// ENOENT/ESRCH absence returns false.
+func (e *prodRecoverEnv) alive(p process) bool {
+	ok, err := e.probeAlive(p)
+	if err != nil {
+		e.mu.Lock()
+		e.probeErr = err
+		e.mu.Unlock()
+		return true
+	}
+	return ok
+}
+
+func (e *prodRecoverEnv) clearProbeErr() {
+	e.mu.Lock()
+	e.probeErr = nil
+	e.mu.Unlock()
 }
 
 // upgrader verifies executor is alive AND its executable inode (via direct
@@ -432,10 +551,23 @@ func (e *prodRecoverEnv) stop(p process, d time.Duration) bool {
 	if inos, ierr := prodTCPInodesStrict(listenPort(e.listen)); ierr != nil || len(inos) > 0 {
 		return false
 	}
-	if p.valid() && e.alive(p) {
-		return false
+	if p.valid() {
+		e.clearProbeErr()
+		if e.alive(p) {
+			return false
+		}
+		if e.hasProbeErr() {
+			// Process probe EIO -> fail closed, never assume dead.
+			return false
+		}
 	}
 	return true
+}
+
+func (e *prodRecoverEnv) hasProbeErr() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.probeErr != nil
 }
 
 func minDur(a, b time.Duration) time.Duration {
@@ -486,12 +618,75 @@ func (e *prodRecoverEnv) supervisedWithoutPendingStop() bool {
 	return running
 }
 
-// procdPanelCommandArgs builds the explicit panel argv consistent with the
-// verified config path (-config), listen (-addr) and data dir (-data-dir). The
-// verified config path is also passed to procd init via DAEPULSE_CONFIG (read by
-// config.Load when -config is not set in the stock init script).
+// ensureInitForwardsConfigArgs verifies the init script forwards the flags we
+// pass via procd_set_param command (or "$PROG"/"$BIN" invocation): stock init
+// forwards -addr and -data-dir; install.sh init forwards -config.
+func (e *prodRecoverEnv) ensureInitForwardsConfigArgs() error {
+	b, err := readAbsoluteFile(e.initScript, 1<<20)
+	if err != nil {
+		return err
+	}
+	s := string(b)
+	if strings.Contains(s, "procd_set_param command") {
+		for _, flagName := range []string{"-addr", "-data-dir"} {
+			if !strings.Contains(s, flagName) {
+				return fmt.Errorf("init script %s procd command does not forward %s", e.initScript, flagName)
+			}
+		}
+	}
+	return nil
+}
+
+// managedRestartHandoff restarts procd service /etc/init.d/daepulse AFTER the
+// open terminal phase (completed/rolled_back/idle) was durably saved, so the
+// daemon exits restricted verification handler and serves normal routes.
+func (e *prodRecoverEnv) managedRestartHandoff() error {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := e.svc.Stop(ctx, 15*time.Second); err != nil {
+		return fmt.Errorf("post-idle procd stop failed: %w", err)
+	}
+	if err := e.svc.Start(ctx, 15*time.Second); err != nil {
+		return fmt.Errorf("post-idle procd start failed: %w", err)
+	}
+	deadline := time.Now().Add(12 * time.Second)
+	for time.Now().Before(deadline) {
+		running, rerr := e.svc.ServiceRunning(ctx)
+		if rerr != nil {
+			return fmt.Errorf("post-restart procd query failed: %w", rerr)
+		}
+		if running {
+			if pr, _, ok := e.findPanelProcess(listenPort(e.listen)); ok && e.alive(pr) {
+				r := e.getHTTP("/api/health")
+				if r.Code == 200 {
+					e.mu.Lock()
+					e.inst = pr
+					e.mu.Unlock()
+					return nil
+				}
+			}
+		}
+		time.Sleep(150 * time.Millisecond)
+	}
+	return errors.New("post-restart managed panel not healthy in normal serving mode")
+}
+
+// procdPanelCommandArgs builds the panel argv aligned with deploy/openwrt/daepulse.init
+// and scripts/install.sh procd command line:
+//   - deploy/openwrt/daepulse.init runs: "$BIN" -addr "$ADDR" -data-dir "$DATA_DIR"
+//   - install.sh procd command runs:     "$PROG" -config "$CONF"
+//
+// Both flags -addr / -data-dir / -config are real cmd/daepulse flags. DAEPULSE_CONFIG
+// environment is NEVER relied upon (procd scrubs caller env by default). The
+// effective listen address (-addr) is the verified explicit config.yaml listen so
+// any init-script hardcoded default cannot override a non-default yaml port.
 func (e *prodRecoverEnv) procdPanelCommandArgs() []string {
-	return []string{"-config", e.configPath, "-addr", e.listen, "-data-dir", e.dataDir}
+	args := []string{"-addr", e.listen, "-data-dir", e.dataDir}
+	if e.configPath != "" {
+		// Include -config explicitly so procd child loads the exact verified YAML.
+		args = append([]string{"-config", e.configPath}, args...)
+	}
+	return args
 }
 
 // start atomically installs the verified panel bytes onto panelBin (fixed target
@@ -524,6 +719,9 @@ func (e *prodRecoverEnv) start(p proof, id fileID) bool {
 	if port <= 0 {
 		return false
 	}
+	if err := e.ensureInitForwardsConfigArgs(); err != nil {
+		return false
+	}
 	// Atomically place verified bytes onto the managed target path.
 	if err := installPanelBinary(e.panelBin, data, 0755); err != nil {
 		return false
@@ -537,17 +735,11 @@ func (e *prodRecoverEnv) start(p proof, id fileID) bool {
 	if e.panelStartViaInitHook != nil {
 		started = e.panelStartViaInitHook(e.configPath, args)
 	} else {
-		// Pass verified config path to procd init -> procd -> child env.
-		prevEnv, hadEnv := os.LookupEnv("DAEPULSE_CONFIG")
-		_ = os.Setenv("DAEPULSE_CONFIG", e.configPath)
+		// Start strictly via procd init script — NEVER inject DAEPULSE_CONFIG
+		// env into a script that does not consume it.
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		err := e.svc.Start(ctx, 15*time.Second)
 		cancel()
-		if hadEnv {
-			_ = os.Setenv("DAEPULSE_CONFIG", prevEnv)
-		} else {
-			_ = os.Unsetenv("DAEPULSE_CONFIG")
-		}
 		started = err == nil
 	}
 	if !started {
@@ -620,12 +812,20 @@ func installPanelBinary(target string, data []byte, mode uint32) error {
 	if err := os.Rename(tmpName, target); err != nil {
 		return err
 	}
-	if d, err := os.Open(dirPath); err == nil {
-		_ = d.Sync()
-		_ = d.Close()
+	d, derr := os.Open(dirPath)
+	if derr != nil {
+		return derr
 	}
-	return nil
+	serr := installDirFsyncHook(d)
+	cerr := d.Close()
+	if serr != nil {
+		return serr
+	}
+	return cerr
 }
+
+// installDirFsyncHook wraps directory fsync after atomic rename (tests inject EIO).
+var installDirFsyncHook = func(d *os.File) error { return d.Sync() }
 
 func listenPort(listen string) int {
 	_, ps, err := net.SplitHostPort(listen)
@@ -724,6 +924,8 @@ func (e *prodRecoverEnv) instance() process {
 
 // validDAEVersionBody rejects null, empty/whitespace, non-object JSON, `{}` and
 // bodies lacking a real version/status identifier field.
+// validDAEVersionBody requires a JSON object with an explicit non-empty string
+// "version" field (rejects null, {}, {"api":false}, {"version":""}, non-strings).
 func validDAEVersionBody(b []byte) bool {
 	t := bytes.TrimSpace(b)
 	if len(t) == 0 || bytes.Equal(t, []byte("null")) || t[0] != '{' {
@@ -733,21 +935,8 @@ func validDAEVersionBody(b []byte) bool {
 	if json.Unmarshal(t, &m) != nil || len(m) == 0 {
 		return false
 	}
-	if v, ok := m["version"].(string); ok && strings.TrimSpace(v) != "" {
-		return true
-	}
-	if eng, ok := m["engine"].(map[string]any); ok {
-		if ev, ok := eng["version"].(string); ok && strings.TrimSpace(ev) != "" {
-			return true
-		}
-	}
-	if api, ok := m["api"]; ok && api != nil {
-		if s, isStr := api.(string); isStr && strings.TrimSpace(s) == "" {
-			return false
-		}
-		return true
-	}
-	return false
+	v, ok := m["version"].(string)
+	return ok && strings.TrimSpace(v) != ""
 }
 
 // daeAPIPort extracts the TCP port of configured dae API URL from explicit port
@@ -782,7 +971,17 @@ func (e *prodRecoverEnv) findDaeProcess() (process, bool) {
 	if port == 0 {
 		return process{}, false
 	}
-	inodes, err := prodTCPInodesStrict(port)
+	u, uerr := url.Parse(e.daeAPIURL)
+	if uerr != nil {
+		return process{}, false
+	}
+	wantIP := net.ParseIP(u.Hostname()) // nil for hostnames -> only port matched, or resolve:
+	if wantIP == nil {
+		if ips, rerr := net.LookupIP(u.Hostname()); rerr == nil && len(ips) > 0 {
+			wantIP = ips[0]
+		}
+	}
+	inodes, err := e.tcpInodesForTarget(port, wantIP)
 	if err != nil || len(inodes) == 0 {
 		return process{}, false
 	}

@@ -257,6 +257,23 @@ func inspectVaultReadOnlyWithKeys(dir *os.File, keys []ed25519.PublicKey) VaultP
 		if s.Phase == armed || s.Phase == restoring && s.Live != s.Stage {
 			p = s.Old
 		}
+		// Managed procd mode: s.Live is the installed target inode (not a vault
+		// file inode), while the restricted daemon executes the verified ELF
+		// installed from vault "panel". Pick the proof matching that ELF's sha
+		// so ExpectedPanel matches /proc/self/exe sha. Non-managed paths leave p
+		// and behavior unchanged.
+		if s.Live.Ino != 0 {
+			if _, id, rerr := statAtRO(dir, "panel", 0555, uid); rerr == nil && id != s.Live && s.Live != s.Stage && s.Live != s.Original && s.Live != s.Restore {
+				if pdata, psha, prerr := readPanelBounded(dir, "panel", 0555, uid); prerr == nil {
+					switch {
+					case digest(pdata) == psha && psha == s.Next.SHA && p.SHA != s.Next.SHA:
+						p = s.Next
+					case psha == s.Old.SHA && p.SHA != s.Old.SHA:
+						p = s.Old
+					}
+				}
+			}
+		}
 		web, ok := verifiedVaultWeb(dir, p, uid, keys)
 		if !ok {
 			out.Restricted = false
