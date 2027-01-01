@@ -3,10 +3,10 @@
 package vmharness
 
 import (
+	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
-	"crypto/ed25519"
 	"encoding/json"
 	"errors"
 	"fmt"
