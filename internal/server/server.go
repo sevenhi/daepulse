@@ -54,6 +54,7 @@ type Server struct {
 	drainErr      error
 	drainTimeout  time.Duration
 	drainTestHook func(ctx context.Context) // test-only hook run inside supervised drain worker
+	drainStopFns  []func()                  // test-only extra parallel Stop() jobs
 	sseCancel     context.CancelFunc
 	sseLoopCtx    context.Context
 	sseWg         sync.WaitGroup
@@ -217,30 +218,65 @@ func (s *Server) runDrain(done chan struct{}) {
 	dctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
-	// Run quality drain and ALL synchronous manager Stop() calls in a separate
-	// supervised goroutine. If any Stop() blocks forever, runDrain still returns
-	// after dctx timeout with close(done). Channels are buffered (cap 1) so late
-	// completion never blocks on send; the stuck worker goroutine may remain
-	// resident in the background, which is acceptable and documented here.
-	workDone := make(chan error, 1)
-	go func() {
-		var qErr error
+	// Run quality drain and each manager Stop() in its OWN parallel goroutine so
+	// a permanently blocking Stop() never delays other managers from starting or
+	// finishing their Stop(). All workers report to a buffered channel (cap N)
+	// and runDrain selects on allJobsDone vs shared dctx timeout. If one worker
+	// hangs forever, runDrain still closes(done) after dctx timeout; any stuck
+	// worker goroutine remains resident in background, which is documented and
+	// acceptable in that exceptional timeout path.
+	var jobs []func() error
+	jobs = append(jobs, func() error {
 		if s.quality != nil {
-			qErr = s.quality.DrainWriters(dctx)
+			return s.quality.DrainWriters(dctx)
 		}
+		return nil
+	})
+	jobs = append(jobs, func() error {
 		if s.subs != nil {
 			s.subs.Stop()
 		}
+		return nil
+	})
+	jobs = append(jobs, func() error {
 		if s.studio != nil {
 			s.studio.Stop()
 		}
+		return nil
+	})
+	jobs = append(jobs, func() error {
 		if s.telemetry != nil {
 			s.telemetry.Stop()
 		}
-		if s.drainTestHook != nil {
-			s.drainTestHook(dctx)
-		}
-		workDone <- qErr
+		return nil
+	})
+	for _, fn := range s.drainStopFns {
+		f := fn
+		jobs = append(jobs, func() error { f(); return nil })
+	}
+	if s.drainTestHook != nil {
+		hook := s.drainTestHook
+		jobs = append(jobs, func() error { hook(dctx); return nil })
+	}
+	var jobMu sync.Mutex
+	var jobErrs []error
+	var jobsWg sync.WaitGroup
+	for _, j := range jobs {
+		jobsWg.Add(1)
+		go func(run func() error) {
+			defer jobsWg.Done()
+			err := run()
+			if err != nil {
+				jobMu.Lock()
+				jobErrs = append(jobErrs, err)
+				jobMu.Unlock()
+			}
+		}(j)
+	}
+	workDone := make(chan struct{})
+	go func() {
+		jobsWg.Wait()
+		close(workDone)
 	}()
 
 	wgDone := make(chan struct{})
@@ -260,8 +296,11 @@ func (s *Server) runDrain(done chan struct{}) {
 	remaining := 2
 	for remaining > 0 {
 		select {
-		case qErr := <-workDone:
-			keep(qErr)
+		case <-workDone:
+			// jobsWg.Wait happened-before close(workDone), so jobErrs is visible.
+			for _, jerr := range jobErrs {
+				keep(jerr)
+			}
 			workDone = nil
 			remaining--
 		case <-wgDone:

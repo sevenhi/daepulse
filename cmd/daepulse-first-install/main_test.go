@@ -740,3 +740,118 @@ func TestCorruptArchiveRollbackZeroLiveMutation(t *testing.T) {
 	}
 	_ = os.WriteFile(bakBin, savedBak, 0600)
 }
+
+func TestCrossGenerationAndTamperedAbsentTargetRollbackRefused(t *testing.T) {
+	root := t.TempDir()
+	_ = os.Chmod(root, 0700)
+	libDir := filepath.Join(root, "usr", "libexec")
+	if err := os.MkdirAll(libDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	targetAbs := filepath.Join(libDir, "daepulse-upgrader")
+	dataDir := "/etc/daepulse"
+	effData := filepath.Join(root, dataDir)
+	if err := os.MkdirAll(effData, 0700); err != nil {
+		t.Fatal(err)
+	}
+	payloadA := []byte("GEN_A_UPGRADER")
+	payloadB := []byte("GEN_B_UPGRADER")
+	srcA := filepath.Join(root, "pa")
+	srcB := filepath.Join(root, "pb")
+	_ = os.WriteFile(srcA, payloadA, 0755)
+	_ = os.WriteFile(srcB, payloadB, 0755)
+	sumA := shaHex(payloadA)
+	const idA = "gen-A"
+
+	// A adds previously-absent target.
+	if code, err := runFull(modeInstall, targetUpgrader, srcA, "", sumA, targetUpgrader, root, dataDir, idA); err != nil || code != 0 {
+		t.Fatalf("install A failed: %d %v", code, err)
+	}
+	// B installs newer payload (different install_id) over the same target.
+	if code, err := runFull(modeInstall, targetUpgrader, srcB, "", shaHex(payloadB), targetUpgrader, root, dataDir, "gen-B"); err != nil || code != 0 {
+		t.Fatalf("install B failed: %d %v", code, err)
+	}
+	// Rollback A must refuse to delete B's binary (sha != A's installed sha) and leave B untouched.
+	code, err := runFull(modeRollback, targetUpgrader, "", "", targetAbsentMark, targetUpgrader, root, dataDir, idA)
+	if err == nil || code == 0 {
+		t.Fatalf("cross-generation rollback A over B target must fail, got code=%d err=%v", code, err)
+	}
+	if got := mustRead(t, targetAbs); string(got) != string(payloadB) {
+		t.Fatalf("rollback A must not delete B's target, got %q", got)
+	}
+
+	// Content-modified target (same generation) must also refuse deletion.
+	_ = os.WriteFile(targetAbs, payloadA, 0755)
+	_ = os.WriteFile(targetAbs, []byte("HAND_MODIFIED_TARGET"), 0755)
+	code, err = runFull(modeRollback, targetUpgrader, "", "", targetAbsentMark, targetUpgrader, root, dataDir, idA)
+	if err == nil || code == 0 {
+		t.Fatalf("modified target content must refuse absent rollback, got code=%d err=%v", code, err)
+	}
+	if got := mustRead(t, targetAbs); string(got) != "HAND_MODIFIED_TARGET" {
+		t.Fatal("modified target must not be deleted")
+	}
+	// Symlink replacement must be refused and symlink left intact.
+	_ = os.Remove(targetAbs)
+	linkTarget := filepath.Join(root, "other-file")
+	_ = os.WriteFile(linkTarget, payloadA, 0644)
+	if err := os.Symlink(linkTarget, targetAbs); err != nil {
+		t.Fatal(err)
+	}
+	if code, err := runFull(modeRollback, targetUpgrader, "", "", targetAbsentMark, targetUpgrader, root, dataDir, idA); err == nil || code == 0 {
+		t.Fatalf("symlink target must refuse removal, got %d %v", code, err)
+	}
+	if _, err := os.Lstat(targetAbs); err != nil {
+		t.Fatal("symlink must remain untouched")
+	}
+	// Restore original A target and confirm clean rollback succeeds for valid sha.
+	_ = os.Remove(targetAbs)
+	_ = os.WriteFile(targetAbs, payloadA, 0755)
+	if code, err := runFull(modeRollback, targetUpgrader, "", "", targetAbsentMark, targetUpgrader, root, dataDir, idA); err != nil || code != 0 {
+		t.Fatalf("valid same-generation rollback should succeed: %d %v", code, err)
+	}
+	if _, err := os.Lstat(targetAbs); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("valid rollback should have removed target")
+	}
+}
+
+func TestRollbackPrecheckZeroDirCreationOrPermChange(t *testing.T) {
+	root := t.TempDir()
+	_ = os.Chmod(root, 0700)
+	usrBin := filepath.Join(root, "usr", "bin")
+	if err := os.MkdirAll(usrBin, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(usrBin, "daepulse"), []byte("PANEL_BIN"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	// Missing backups/ directory entirely: rollback must fail without creating anything.
+	dirEntriesBefore, _ := os.ReadDir(usrBin)
+	code, err := runFull(modeRollback, "/usr/bin/daepulse", "", "", strings.Repeat("a", 64), "/usr/bin/daepulse", root, "/etc/daepulse", "never-created-gen")
+	if err == nil || code == 0 {
+		t.Fatalf("missing backup dir rollback must fail closed, got %d %v", code, err)
+	}
+	if _, err := os.Lstat(filepath.Join(usrBin, backupsRootName)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("rollback must NEVER create backups/ directory on missing generation")
+	}
+	afterEntries, _ := os.ReadDir(usrBin)
+	if len(dirEntriesBefore) != len(afterEntries) {
+		t.Fatalf("directory listing changed during failed rollback: before=%d after=%d", len(dirEntriesBefore), len(afterEntries))
+	}
+
+	// Present generation dir with WRONG permission (0755): rollback must not Fchmod it to 0700
+	// and must fail (or refuse) leaving mode unchanged, with zero file writes.
+	bdirPath := filepath.Join(usrBin, backupsRootName, "gen-mode")
+	if err := os.MkdirAll(filepath.Join(bdirPath, "state"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chmod(bdirPath, 0755)
+	stBefore, _ := os.Stat(bdirPath)
+	_, _ = runFull(modeRollback, "/usr/bin/daepulse", "", "", strings.Repeat("b", 64), "/usr/bin/daepulse", root, "/etc/daepulse", "gen-mode")
+	stAfter, _ := os.Stat(bdirPath)
+	if stBefore.Mode() != stAfter.Mode() || stBefore.ModTime() != stAfter.ModTime() {
+		t.Fatalf("rollback altered backup dir mode/mtime: before=%v after=%v", stBefore.Mode(), stAfter.Mode())
+	}
+	if ents, _ := os.ReadDir(bdirPath); len(ents) != 1 || ents[0].Name() != "state" {
+		t.Fatalf("rollback wrote files into bad generation dir: %+v", ents)
+	}
+}

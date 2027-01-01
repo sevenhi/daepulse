@@ -294,16 +294,42 @@ func runFull(mode, target, src, backupDir, expectedSHA, confirm, rootPrefix, dat
 	}()
 
 	// Generation-isolated backup root: <backup-root>/backups/<install_id>.
-	rootBdir, err := upgrade.MkdirAtDir(pdir, backupsRootName, permBackup)
-	if err != nil {
-		return 1, fmt.Errorf("open backups root dir: %w", err)
+	// Rollback is strictly read-only on backup directories: never MkdirAtDir or
+	// Fchmod/Chmod, never create missing backup dirs, and fail closed on any
+	// non-ENOENT error.
+	var rootBdir, bdir *os.File
+	if mode == modeRollback {
+		rootBdir, err = upgrade.OpenDirAt(pdir, backupsRootName)
+		if err != nil {
+			return 1, fmt.Errorf("open existing backups root read-only: %w", err)
+		}
+		defer rootBdir.Close()
+		bdir, err = upgrade.OpenDirAt(rootBdir, installID)
+		if err != nil {
+			return 1, fmt.Errorf("open existing generation backup dir %s read-only: %w", installID, err)
+		}
+		defer bdir.Close()
+		// Verify generation.marker belongs to THIS install_id generation payload
+		// (marker holds "<payload sha>\n") — refuse stale cross-generation rollback.
+		marker, merr := upgrade.ReadFileAtNoFollow(bdir, "generation.marker", 4096, uint32(os.Geteuid()), permState)
+		if merr != nil {
+			return 1, fmt.Errorf("rollback generation.marker unreadable (fail-closed): %w", merr)
+		}
+		if !strings.HasSuffix(string(marker), "\n") || len(strings.TrimSuffix(string(marker), "\n")) != 64 {
+			return 1, fmt.Errorf("generation.marker malformed for install_id %s", installID)
+		}
+	} else {
+		rootBdir, err = upgrade.MkdirAtDir(pdir, backupsRootName, permBackup)
+		if err != nil {
+			return 1, fmt.Errorf("open backups root dir: %w", err)
+		}
+		defer rootBdir.Close()
+		bdir, err = upgrade.MkdirAtDir(rootBdir, installID, permBackup)
+		if err != nil {
+			return 1, fmt.Errorf("open generation backup dir: %w", err)
+		}
+		defer bdir.Close()
 	}
-	defer rootBdir.Close()
-	bdir, err := upgrade.MkdirAtDir(rootBdir, installID, permBackup)
-	if err != nil {
-		return 1, fmt.Errorf("open generation backup dir: %w", err)
-	}
-	defer bdir.Close()
 
 	if mode == modeInstall {
 		if src == "" {
@@ -360,6 +386,7 @@ func runFull(mode, target, src, backupDir, expectedSHA, confirm, rootPrefix, dat
 			fmt.Printf("backup_reused=true original_sha256=%s\n", backupSHA)
 		} else {
 			originalSnap := map[string]string{}
+			originalSnap["__installed_sha__"] = sum
 			oldBytes, _, _, oldErr := readFileChecked(effectiveTarget)
 			if oldErr == nil {
 				oldSum := shaHex(oldBytes)
@@ -406,6 +433,19 @@ func runFull(mode, target, src, backupDir, expectedSHA, confirm, rootPrefix, dat
 		if shaHex(gotBytes) != sum {
 			return 1, fmt.Errorf("%w: installed target sha256 mismatch", ErrFingerprint)
 		}
+		// Persist installed payload sha into original.json (also covers older
+		// original.json manifests created before __installed_sha__ existed).
+		if curOm, okOm, omErr := readOriginalManifest(bdir); omErr == nil && okOm {
+			if curOm["__installed_sha__"] != sum {
+				curOm["__installed_sha__"] = sum
+				if rawOm2, merr := json.Marshal(curOm); merr == nil {
+					if werr := upgrade.AtomicInstallAt(bdir, "original.json", rawOm2, permState); werr != nil {
+						return 1, werr
+					}
+					_ = upgrade.FsyncDir(bdir)
+				}
+			}
+		}
 		// Verify private state fingerprints still match what we backed up (no
 		// unexpected concurrent mutation between snapshot and completion).
 		if err := verifyBackedUpStateFingerprints(bdir, effectiveData); err != nil {
@@ -444,7 +484,23 @@ func runFull(mode, target, src, backupDir, expectedSHA, confirm, rootPrefix, dat
 		if expectedSHA != targetAbsentMark {
 			return 1, fmt.Errorf("%w: generation recorded absent original target; expected-sha256 must be %s", ErrFingerprint, targetAbsentMark)
 		}
-		if err := removeTargetNoFollow(pdir, base, effectiveTarget); err != nil {
+		wantInstalled := origManifest["__installed_sha__"]
+		if len(wantInstalled) != 64 {
+			return 1, fmt.Errorf("%w: original.json missing __installed_sha__ for absent-original rollback", ErrFingerprint)
+		}
+		// Cross-check generation.marker (bound to install_id payload sha) agrees
+		// with __installed_sha__ so cross-generation targets are never removed.
+		markerB, _ := upgrade.ReadFileAtNoFollow(bdir, "generation.marker", 4096, uint32(os.Geteuid()), permState)
+		if strings.TrimSuffix(string(markerB), "\n") != wantInstalled {
+			return 1, fmt.Errorf("%w: generation.marker payload sha disagrees with __installed_sha__ (cross-generation mismatch)", ErrFingerprint)
+		}
+		// PHASE 1 read-only precheck of current target sha before ANY mutation.
+		curSHA, _, _, serr := targetSHAOpenatNoFollow(pdir, base)
+		if errors.Is(serr, syscall.ENOENT) {
+			// Already absent: idempotent skip unlink, still proceed to state reconcile.
+		} else if serr != nil || curSHA != wantInstalled {
+			return 1, fmt.Errorf("%w: current target sha=%s (err=%v) != installed %s; refusing removal", ErrFingerprint, curSHA, serr, wantInstalled)
+		} else if err := removeTargetNoFollow(pdir, base, effectiveTarget, wantInstalled); err != nil {
 			return 1, err
 		}
 	} else {
@@ -574,7 +630,7 @@ func crossCheckOriginalManifest(bdir *os.File, orig map[string]string) error {
 		}
 	}
 	for k := range orig {
-		if k == "__target__" {
+		if strings.HasPrefix(k, "__") {
 			continue
 		}
 		if _, ok := sm[k]; !ok {
@@ -586,8 +642,32 @@ func crossCheckOriginalManifest(bdir *os.File, orig map[string]string) error {
 
 // removeTargetNoFollow unlinks an originally-absent target safely via pinned
 // dirfd after verifying the current node is a regular non-symlink file.
-func removeTargetNoFollow(pdir *os.File, base, fullPath string) error {
+// targetSHAOpenatNoFollow opens target under pdir with O_NOFOLLOW and streams
+// its SHA-256 from the opened FD, returning (sha, dev, ino, err).
+func targetSHAOpenatNoFollow(pdir *os.File, base string) (string, uint64, uint64, error) {
 	fd, err := syscall.Openat(int(pdir.Fd()), base, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return "", 0, 0, err
+	}
+	f := os.NewFile(uintptr(fd), base)
+	defer f.Close()
+	var st syscall.Stat_t
+	if err := syscall.Fstat(fd, &st); err != nil || st.Mode&syscall.S_IFMT != syscall.S_IFREG || st.Nlink != 1 {
+		return "", 0, 0, ErrUnsafeTarget
+	}
+	h := sha256.New()
+	n, err := io.Copy(h, io.LimitReader(f, 64<<20+1))
+	if err != nil || n > 64<<20 || n != st.Size {
+		return "", 0, 0, ErrUnsafeTarget
+	}
+	return hex.EncodeToString(h.Sum(nil)), uint64(st.Dev), uint64(st.Ino), nil
+}
+
+// removeTargetNoFollow unlinks an originally-absent target ONLY if its current
+// content sha256 matches wantSHA. It re-opens and re-hashes the pinned FD inside
+// PHASE 2 right before unlinkat (verifying identical inode + sha) to close TOCTOU.
+func removeTargetNoFollow(pdir *os.File, base, fullPath, wantSHA string) error {
+	sha, dev, ino, err := targetSHAOpenatNoFollow(pdir, base)
 	if err != nil {
 		if errors.Is(err, syscall.ENOENT) {
 			// Already removed (idempotent rollback re-entry): still fsync dir.
@@ -595,12 +675,13 @@ func removeTargetNoFollow(pdir *os.File, base, fullPath string) error {
 		}
 		return err
 	}
-	f := os.NewFile(uintptr(fd), base)
-	var st syscall.Stat_t
-	statErr := syscall.Fstat(fd, &st)
-	_ = f.Close()
-	if statErr != nil || st.Mode&syscall.S_IFMT != syscall.S_IFREG || st.Nlink != 1 {
-		return fmt.Errorf("%w: target to remove is not a safe regular file", ErrUnsafeTarget)
+	if sha != wantSHA {
+		return fmt.Errorf("%w: target current sha %s != generation installed %s; refusing unlink (modified or newer generation)", ErrFingerprint, sha, wantSHA)
+	}
+	// PHASE 2 pre-unlink re-verification on fresh pinned FD + inode identity check.
+	sha2, dev2, ino2, err2 := targetSHAOpenatNoFollow(pdir, base)
+	if err2 != nil || sha2 != wantSHA || dev2 != dev || ino2 != ino {
+		return fmt.Errorf("%w: target changed between precheck and unlink; aborting removal", ErrFingerprint)
 	}
 	if err := syscall.Unlinkat(int(pdir.Fd()), base); err != nil && !errors.Is(err, syscall.ENOENT) {
 		return err

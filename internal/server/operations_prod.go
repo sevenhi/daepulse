@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
 	"os"
 	"strings"
 	"sync"
@@ -198,6 +199,9 @@ func (s *ProductionOpsStore) SaveNext(phases map[string]string) (uint64, error) 
 		return 0, err
 	}
 	if cur.Seq < s.lastSeq {
+		return 0, ErrOpsRollback
+	}
+	if cur.Seq == math.MaxUint64 {
 		return 0, ErrOpsRollback
 	}
 	next := cur.Seq + 1

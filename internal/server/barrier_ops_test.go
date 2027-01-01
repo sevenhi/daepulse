@@ -746,3 +746,76 @@ func TestSelfExeDigestLimitRejectsSparseOver64MiB(t *testing.T) {
 		t.Fatalf("exact 64MiB file should hash successfully, got %q ok=%v", gotSHA, ok)
 	}
 }
+
+func TestDrainWritersParallelStopsNotBlockedByStuckStop(t *testing.T) {
+	srv := newBarrierTestServer(t, t.TempDir())
+	srv.drainTimeout = 150 * time.Millisecond
+
+	stuckStarted := make(chan struct{})
+	fastDone := make(chan struct{})
+	srv.drainStopFns = []func(){
+		func() {
+			close(stuckStarted)
+			<-make(chan struct{}) // permanently blocking Stop()
+		},
+		func() {
+			close(fastDone) // independent Stop() must still start and finish
+		},
+	}
+	t0 := time.Now()
+	err := srv.DrainWriters(context.Background())
+	elapsed := time.Since(t0)
+	// All callers must get timeout error (not nil, not hang).
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected context.DeadlineExceeded from drain with stuck Stop, got %v", err)
+	}
+	select {
+	case <-stuckStarted:
+	default:
+		t.Fatal("stuck Stop job was never started")
+	}
+	select {
+	case <-fastDone:
+		// Fast parallel Stop completed even though sibling Stop blocked forever.
+	default:
+		t.Fatalf("fast parallel Stop was starved by blocking Stop() (elapsed=%v)", elapsed)
+	}
+	if elapsed > time.Second {
+		t.Fatalf("DrainWriters exceeded shared timeout budget: %v", elapsed)
+	}
+}
+
+func TestOpsSaveNextMaxUint64OverflowGuard(t *testing.T) {
+	base := t.TempDir()
+	_ = os.Chmod(base, 0700)
+	dirPath := filepath.Join(base, "ops")
+	if err := os.Mkdir(dirPath, 0700); err != nil {
+		t.Fatal(err)
+	}
+	st, err := InitFirstInstallOpsAt(dirPath, uint32(os.Geteuid()), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	maxRaw := []byte(`{"seq":18446744073709551615,"phases":{"a":"x"}}`)
+	p := filepath.Join(dirPath, productionOpsFileName)
+	if err := os.WriteFile(p, maxRaw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	// Fresh handle with lastSeq initialized from MaxUint64 via Open.
+	stMax, err := OpenOpsStoreAt(dirPath, uint32(os.Geteuid()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stMax.Close()
+	if _, err := stMax.Load(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stMax.SaveNext(map[string]string{"b": "y"}); !errors.Is(err, ErrOpsRollback) {
+		t.Fatalf("SaveNext at MaxUint64 must return ErrOpsRollback overflow guard, got %v", err)
+	}
+	if after, err := os.ReadFile(p); err != nil || !bytes.Equal(after, maxRaw) {
+		t.Fatalf("SaveNext overflow guard must leave disk bytes unchanged, got %q err=%v", after, err)
+	}
+}
