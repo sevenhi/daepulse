@@ -15,20 +15,20 @@
 - `internal/server/upgrade.go` 的 `UpgradeExecutionEnabled` 与 `cmd/daepulse-upgrader/main.go` 的 `UpgradeExecutionEnabled` 均为**编译期硬关闭 `false`**，本阶段不打开。
 - 面板版本号保持 **`0.3.1`**。
 - 生产发布签名锚（`productionKeys()`）已嵌入唯一公钥（`KEY_ID = cb56dab67cecfd15eb1ffacba37ac6f495d2784083219f506c60730575d3a4fc`）。
-- **独立恢复锚 `productionRecoveryKeys()` 当前返回空数组（Fail-Closed）**：恢复授权凭证校验在恢复锚为空时一律拒绝（`ErrRecoveryAnchorEmpty`）；独立恢复公钥配置、离线凭证签发以及第 9 节所述签发白名单补齐均为**另行审批项**。恢复凭证签名域分隔前缀固定为 `"daepulse-recovery-auth-v1\n"`，与发布签名严格分离，并强制 P ≠ R（发布公钥集合与恢复公钥集合原始字节与 key_id 零重合）。
+- **独立恢复锚 `productionRecoveryKeys()` 当前返回空数组（Fail-Closed）**：恢复授权凭证校验在恢复锚为空时一律拒绝（`ErrRecoveryAnchorEmpty`）；独立恢复公钥配置、离线凭证签发以及签发白名单扩围均为**另行审批项**。`mt6000-v1` 恢复授权凭证 A 必填字段严格为 `schema=1`、`purpose="recovery"`、`key_id`、`product="daepulse"`、`os="linux"`、`arch="arm64"`、`version`、`commit`（40 位小写 hex）、`release_manifest_sha256`（64 位小写 hex）、`panel_name`、`panel_sha256`、`panel_size`（正整数）、`web_assets`（复用 `manifest.go`/`web.go` `validWeb` 完整路径白名单与逐项 sha256 规则）；签名方式固定为 `ed25519.Verify` 直接验 **ASCII `"daepulse-recovery-auth-v1\n"`（末尾单 LF `0x0a`）拼接未重排的原始字节 `raw_bytes(A)`**，配外部原始 **64 字节 `.sig`**，严禁重编码 JSON、严禁内嵌 hex 签名。严格解析使用 `utf8.Valid` + `json.NewDecoder` token 流逐层递归预检（拒绝精确重键、`strings.ToLower` 折叠重键、大小写别名键、`null`、空数组、非正/超限数值、非白名单路径与顶层对象后非空白尾随）并强制 P ≠ R（公钥原始字节与 `key_id` 零重合）。
 
-## 3. 交付物与调用关系
+## 3. 交付物与调用关系（`mt6000-v1` 精确 4 件白名单 X）
+
+`mt6000-v1` 批准白名单 X **精确为 4 件**：`daepulse-upgrader-linux-arm64`、`daepulse-upgrader.init`、`daepulse-first-install-linux-arm64`、`mt6000-first-install`。**不存在、不安装也不调用任何独立的 `daepulse-upgrader-wrapper` 第 5 件脚本**（否则会在设备上形成 `8+5=13` 签名白名单之外的未签名可执行脚本）。
 
 1. `packaging/openwrt/daepulse-upgrader.init`（安装目标 `/etc/init.d/daepulse-upgrader`，`START=95`、`STOP=11`、`USE_PROCD=1`）：
-   - `boot()` 在系统开机阶段**前台同步、有界**执行 `/usr/libexec/daepulse-upgrader --mode=boot-recover --timeout=60s` 并检查退出码（绝不后台化导致与 `start_service` 并发）。
-   - `start_service()` 读取 vault `job` 文件中的 `<job> <nonce>`（严格校验各为 32 位小写 hex），生成唯一合法实例名 `upgrader-<job前12位>-<nonce前12位>`，通过 `procd_open_instance "$INSTANCE_NAME"` 启动配套 wrapper，并设置 `procd_set_param respawn 300 5 3`。
-   - 注意：该 init 脚本启动的执行器二进制**必须**在正式批准前完成对应生产构建（当前源码树默认构建的 `daepulse-upgrader` 编译期 `UpgradeExecutionEnabled=false` 会直接拒绝执行，属预期保护行为）。
-2. `packaging/openwrt/daepulse-upgrader-wrapper`（安装目标 `/usr/libexec/daepulse-upgrader-wrapper`）：
-   - 同步运行执行器子进程并捕获退出码；退出后执行 `sync` 终态刷盘（升级器内部已做文件+目录双 fsync）；
-   - 正常（rc=0）时仅向 procd 删除**该次运行唯一实例名** `ubus call service delete '{"name":"<instance-name>"}'`，失败重试 3 次（每次间隔 1s），3 次仍失败返回 70；**绝不删除整个 service 或其他实例**；非零退出码原样返回交给 procd `respawn 300 5 3` 处理。
-3. `cmd/daepulse-first-install/main.go` 与包装脚本 `ops/mt6000-first-install`：
-   - 独立静态 `linux/arm64` Go 二进制（无 `daepulse_vm_harness` tag，`CGO_ENABLED=0`），复用 `internal/upgrade` 的 `dirfd`/`O_NOFOLLOW`/`flock`/fsync/`renameat` 共享原语；不调用也不依赖设备上的 `/usr/libexec/daepulse-upgrader`；
-   - 包装脚本 `ops/mt6000-first-install` 只校验参数并 `exec` 同目录静态二进制 `daepulse-first-install`；**严禁任何 SSH shell `cp`/`mv` 覆写受保护文件**。
+   - `boot()` 在系统开机阶段**前台同步**执行 `"$UPGRADER_BIN" --mode=boot-recover`（**只传这一个参数**，严格对齐 `cmd/daepulse-upgrader/main.go:parseMode` 的 `len(args)==1` 约定）并检查退出码。
+   - `start_service()` 读取 vault `job` 文件中的 `<job> <nonce>`（严格校验各为 32 位小写 hex），生成唯一合法实例名 `upgrader-<job前12位>-<nonce前12位>`，通过 `procd_open_instance "$INSTANCE_NAME"` 直接以 `procd_set_param command /bin/sh -c '<内联脚本>' sh "$UPGRADER_BIN" "$INSTANCE_NAME" "$SERVICE_NAME"` 启动，并设置 `procd_set_param respawn 300 5 3`。
+   - 内联脚本运行 `"$1" --mode=run`（单参数，对齐 `parseMode`）后执行 `sync` 终态刷盘；仅 rc=0 时调用 `ubus call service delete '{"name":"<service>","instance":"<唯一实例名>"}'`（**同时携带 `name` 与 `instance`**，绝不服务级通删；重试 3 次每次间隔 1s，3 次失败退出 70）；非零退出码原样返回交给 procd `respawn`；因此旧实例退出绝不会误删并发的新实例。
+2. `cmd/daepulse-first-install/main.go`（交叉编译产物 `daepulse-first-install-linux-arm64`）与 `ops/mt6000-first-install`：
+   - 独立静态 `linux/arm64` Go 二进制（无 `daepulse_vm_harness` tag，`CGO_ENABLED=0`），复用 `internal/upgrade` 的 `dirfd`/`O_NOFOLLOW`/fsync/`renameat` 共享原语；回滚不调用也不依赖设备上的 `daepulse-upgrader`。
+   - `ops/mt6000-first-install` 在 `exec` 之前**强制先用独立于物料目录的受信验证器**（默认系统路径 `/usr/bin/openssl` 验 detached 签名，拒绝 `$HERE` 目录内的验证器）验证物料清单签名，并核对**精确 4 件**白名单 SHA-256 摘要，拒绝任何包含 `daepulse-upgrader-wrapper` 的清单；全部通过后才 `exec` 已核验摘要的静态辅助件；**严禁任何 SSH shell `cp`/`mv` 覆写受保护文件**。
+   - `daepulse-first-install` 只接受**固定目标白名单** `/usr/bin/daepulse`、`/usr/libexec/daepulse-upgrader`（权限精确 `0755`，与 `deploy/openwrt/daepulse.init` 及 OpenWrt ELF 约定一致，不含秘密）与 `/etc/init.d/daepulse-upgrader`（`0755`），明确拒绝 `daepulse-upgrader-wrapper` 与任意目标路径；替换后**重新 open 文件描述符**复核 SHA-256/精确权限/属主，且私有状态恢复后复核 `0600`。安装前备份旧二进制与完整私有状态（**含 `quality/watch.json`**），E 回滚恢复这些私有状态（0600）但**硬排除 `/etc/daepulse/upgrade/operations.json`**（单调 `seq` 严禁随回滚倒退）；仅首装（文件不存在时）显式初始化初始高水位（`seq=1`），正常运行绝不自动补空文件。
 
 ## 4. D1 / D3 / E 私有状态清单与受保护项清单
 
@@ -63,26 +63,26 @@
 - `dae` 主配置 `/etc/dae/config.dae` 及 `/etc/dae/` 下规则/分组配置（规则、策略分组、`node`/`sub` 定义）。
 - 地理数据文件：`/usr/share/dae/*`、`/usr/share/v2ray/*`、`/etc/dae/*.dat` 等（除非显式触发经审核的 GeoData 更新，首装绝不触碰）。
 - 面板现有 init 脚本 `/etc/init.d/daepulse`（`deploy/openwrt/daepulse.init`）：本轮新增的 `daepulse-upgrader.init` 安装为独立 `/etc/init.d/daepulse-upgrader`，**绝不覆盖 `/etc/init.d/daepulse`**。
-- 升级器目标路径 `/usr/libexec/daepulse-upgrader` 与 wrapper `/usr/libexec/daepulse-upgrader-wrapper`（首装阶段若写入亦走静态辅助件原子 `renameat`）。
+- 升级器目标路径 `/usr/libexec/daepulse-upgrader`（首装阶段若写入亦走静态辅助件原子 `renameat`）。设备上**不存在也不安装**独立的升级器 wrapper 脚本（严格 4 件白名单）。
 - 任何系统凭据、SSH key、ubus/procd 配置、防火墙/nftables 规则与网络接口配置。
 
 ## 5. 启停副作用与首装屏障约束（避免 `dae reload`）
 
 - 正常面板启动、`SIGINT`/`SIGTERM` 正常停机**不会**执行 `dae reload` 或重写 `config.dae`（`internal/studio/deployer.go:779-789` 仅在 `Publish`/`Rollback`/routing 提交/GeoData 更新路径被调用）。
 - 但面板后台存在条件性任务（定时质量评测完成后的 `MaybeAutoPublish`、GeoData 1h 自动更新、订阅刷新、`SIGUSR1` 手动评测以及 SSE 流连接）。因此首装/切换停机前：
-  1. 先阻断新业务写（升级写端点 423/503，普通业务写经 `DrainWriters` 返回 503）并取消在途任务；
-  2. 通过 `Server.DrainWriters(ctx)` 统一排空 quality 评测与 `onRunCompleted` 回调 goroutine、subscriptions、studio/geodata、telemetry 并关闭在途 SSE（避免 `http.Server.Shutdown` 被 SSE 挂起）；
-  3. 启动阶段严格只读屏障位于 `cmd/daepulse/main.go` 的 `config.Load` 之后、`state.Open` **之前**：探测到 vault 相位为 `verifying`/`rollback_verifying` 或任何非 `open` 相位（或 IO/权限/见证校验异常）时，**绝不调用 `state.Open`**、不启动 `server.New` 的任何后台 goroutine、不注册 `SIGUSR1`，只启动仅限 **loopback 来源 IP** 的 `GET`/`HEAD /api/health` 与嵌入静态 `web_assets` 的最小受限 HTTP 服务（其余路径与非 loopback 一律 403/503）。
+  1. 先阻断新业务写：匿名请求**始终先返回 401 再返回 503**（绝不向未认证请求泄露排空状态）；认证写请求在排空时返回 503；
+  2. 通过 `Server.DrainWriters(ctx)` 统一排空 quality 评测与 `onRunCompleted` 回调 goroutine、subscriptions、studio/geodata（含 WaitGroup 等待）、telemetry（含立即执行 goroutine）、`SIGUSR1`/`RequestManualEvaluation` 审计写、全部在途写请求以及**两路 SSE**（`/api/stream` 与 `/api/logs/stream`）；
+  3. 启动阶段严格只读屏障位于 `cmd/daepulse/main.go` 的 `config.Load` 之后、`state.Open` **之前**：先以 `O_RDONLY|O_NOFOLLOW` 打开既有 `upgrade.lock` 获取非阻塞 `LOCK_SH`（不 `O_CREAT`、不取排他锁），**锁内**校验 witness/校验和/`failed`/`pending-` 后才读盘判相；非 `open` 相位或屏障异常时**绝不调用 `state.Open`**、不启动 `server.New` 后台 goroutine、不注册 `SIGUSR1`。受限服务仅对经核验的本机 **loopback 来源 IP**（并核验真实 `/proc/self/exe` 身份）提供**含 `version` 的 `GET`/`HEAD /api/health`** 与按签名 `web_assets` 指纹及严格 MIME 提供的静态资源（含根页 `/`）；`failed_manual_required`、封印标记、witness 损坏等硬闭锁一律拒绝受限放行，业务路由返回 `423 Locked`、非回环返回 `403`。
 
 ## 6. 静态辅助件 D1 / D3 / E 命令示例（仅占位符，无内网 IP）
 
 构建与分发（构建端，离线 Go 1.24.13）：
 
 ```sh
-CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -o daepulse-first-install ./cmd/daepulse-first-install
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -o daepulse-first-install-linux-arm64 ./cmd/daepulse-first-install
 ```
 
-物料包内文件：`ops/mt6000-first-install`（可执行包装脚本）、`daepulse-first-install`（同目录静态 ELF）、待安装二进制（路径记为 `<PKG_DIR>/payload/daepulse`）。在设备受控终端上运行：
+物料包内文件严格对应白名单 X 4 件（签名清单 `mt6000-material.sha256` 与 `.sig` 属批准签名物料的一部分，由包装脚本先验证）：`mt6000-first-install`（验证包装脚本）、`daepulse-first-install-linux-arm64`（同目录静态 ELF）、`daepulse-upgrader-linux-arm64`、`daepulse-upgrader.init`。在设备受控终端上运行（`--target` 仅限固定白名单路径）：
 
 ```sh
 # D1 前：只读检查当前面板二进制与目标（inspect/verify 绝不写盘）

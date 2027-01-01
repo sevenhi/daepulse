@@ -97,6 +97,7 @@ type GeoDataManager struct {
 	dep      *commandDeployer
 	stopCh   chan struct{}
 	stopped  bool
+	wg       sync.WaitGroup
 }
 
 func NewGeoDataManager(cfg config.StudioConfig, rules *RulesStore, qm *quality.Manager, dep Deployer) *GeoDataManager {
@@ -118,7 +119,15 @@ func (g *GeoDataManager) canUpdate() bool {
 }
 
 func (g *GeoDataManager) Start() {
+	g.mu.Lock()
+	if g.stopped {
+		g.mu.Unlock()
+		return
+	}
+	g.wg.Add(1)
+	g.mu.Unlock()
 	go func() {
+		defer g.wg.Done()
 		ticker := time.NewTicker(1 * time.Hour)
 		defer ticker.Stop()
 		for {
@@ -139,6 +148,7 @@ func (g *GeoDataManager) Stop() {
 		close(g.stopCh)
 	}
 	g.mu.Unlock()
+	g.wg.Wait()
 }
 
 func (g *GeoDataManager) maybeAutoUpdate() {
@@ -279,16 +289,22 @@ func (g *GeoDataManager) UpdateNow(ctx context.Context) (GeoDataStatus, error) {
 		return g.Inspect(ctx), fmt.Errorf("未配置目标设备（deploy_mode: readonly），无法更新 GeoData")
 	}
 	g.mu.Lock()
+	if g.stopped {
+		g.mu.Unlock()
+		return g.Inspect(ctx), fmt.Errorf("geodata manager stopped")
+	}
 	if g.updating {
 		g.mu.Unlock()
 		return g.Inspect(ctx), fmt.Errorf("规则库更新任务正在进行中")
 	}
 	g.updating = true
+	g.wg.Add(1)
 	g.mu.Unlock()
 	defer func() {
 		g.mu.Lock()
 		g.updating = false
 		g.mu.Unlock()
+		g.wg.Done()
 	}()
 
 	cfg := DefaultGeoDataConfig()

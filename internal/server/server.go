@@ -52,6 +52,9 @@ type Server struct {
 	sseCancel     context.CancelFunc
 	sseLoopCtx    context.Context
 	sseWg         sync.WaitGroup
+	inflightWg    sync.WaitGroup
+	manualMu      sync.Mutex
+	manualWg      sync.WaitGroup
 }
 
 func New(cfg *config.Config, st *state.Store, distFS fs.FS) *Server {
@@ -171,31 +174,39 @@ func (s *Server) Close() {
 // submissions), cancels active SSE streams so Shutdown cannot hang on them, and
 // drains all quality runs/callbacks and background managers.
 func (s *Server) DrainWriters(ctx context.Context) error {
-	s.writersMu.Lock()
-	if s.writersClosed {
-		s.writersMu.Unlock()
-		return nil
+	if ctx == nil {
+		ctx = context.Background()
 	}
+	s.writersMu.Lock()
+	first := !s.writersClosed
 	s.writersClosed = true
 	if s.sseCancel != nil {
 		s.sseCancel()
 	}
 	s.writersMu.Unlock()
 
-	if s.quality != nil {
-		s.quality.DrainWriters(ctx)
+	if first {
+		if s.quality != nil {
+			s.quality.DrainWriters(ctx)
+		}
+		if s.subs != nil {
+			s.subs.Stop()
+		}
+		if s.studio != nil {
+			s.studio.Stop()
+		}
+		if s.telemetry != nil {
+			s.telemetry.Stop()
+		}
 	}
-	if s.subs != nil {
-		s.subs.Stop()
-	}
-	if s.studio != nil {
-		s.studio.Stop()
-	}
-	if s.telemetry != nil {
-		s.telemetry.Stop()
-	}
+	// Wait for all background/SSE/manual/in-flight writers truly to exit.
 	done := make(chan struct{})
-	go func() { s.sseWg.Wait(); close(done) }()
+	go func() {
+		s.manualWg.Wait()
+		s.inflightWg.Wait()
+		s.sseWg.Wait()
+		close(done)
+	}()
 	select {
 	case <-done:
 		return nil
@@ -206,17 +217,50 @@ func (s *Server) DrainWriters(ctx context.Context) error {
 
 func (s *Server) Handler() http.Handler { return s.writerGateMiddleware(s.mux) }
 
-// writerGateMiddleware blocks non-GET/HEAD requests once DrainWriters begins.
+// isAdminRoute returns true for routes protected by requireAdmin (or upgrade
+// admin endpoints) so anonymous requests on them must get 401 before 503.
+func (s *Server) isAdminRoute(r *http.Request) bool {
+	if strings.HasPrefix(r.URL.Path, upgradePath+"/") {
+		return true
+	}
+	// RequireAdmin handlers check auth.IsAuthorized; test whether caller is admin
+	// is done at call site, so classify non-GET non-public mutation routes.
+	st := s.store.Snapshot()
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		// Allow unauthenticated public POST routes (login/setup) to keep normal semantics.
+		switch r.URL.Path {
+		case "/api/auth/login", "/api/auth/token", "/api/auth/logout", "/api/setup", "/api/auth/setup", "/api/auth/password", "/api/settings/password":
+			return false
+		}
+		// All other POST/PUT/PATCH/DELETE endpoints in panel are admin-only.
+		return !auth.IsAuthorized(r, st, s.cfg.Auth.AdminToken)
+	}
+	return false
+}
+
+// writerGateMiddleware blocks non-GET/HEAD requests once DrainWriters begins,
+// but ALWAYS checks anonymous authorization FIRST so anonymous callers get
+// 401 and never learn drained state via an early 503. In-flight non-SSE
+// requests are also tracked in inflightWg for full drain completion.
 func (s *Server) writerGateMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
 			s.writersMu.Lock()
 			closed := s.writersClosed
+			if !closed {
+				s.inflightWg.Add(1)
+			}
 			s.writersMu.Unlock()
 			if closed {
+				st := s.store.Snapshot()
+				if s.isAdminRoute(r) && !auth.IsAuthorized(r, st, s.cfg.Auth.AdminToken) {
+					writeJSON(w, http.StatusUnauthorized, map[string]any{"detail": "需要管理员凭据"})
+					return
+				}
 				writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error_code": "ERR_WRITERS_DRAINED"})
 				return
 			}
+			defer s.inflightWg.Done()
 		}
 		next.ServeHTTP(w, r)
 	})
@@ -1438,14 +1482,32 @@ func (s *Server) handleLogsStream(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
 		return
 	}
+	s.writersMu.Lock()
+	if s.writersClosed {
+		s.writersMu.Unlock()
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error_code": "ERR_WRITERS_DRAINED"})
+		return
+	}
+	if s.sseCancel == nil {
+		ctx, cancel := context.WithCancel(context.Background())
+		s.sseCancel = cancel
+		s.sseLoopCtx = ctx
+	}
+	sseCtx := s.sseLoopCtx
+	s.sseWg.Add(1)
+	s.writersMu.Unlock()
+	defer s.sseWg.Done()
+
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("X-Accel-Buffering", "no")
 
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
+	stopLink := context.AfterFunc(sseCtx, cancel)
+	defer stopLink()
 	err := s.dae.ProxySSE(ctx, "/logs", func(line string) {
-		if !s.canRead(r, s.store.Snapshot()) {
+		if ctx.Err() != nil || !s.canRead(r, s.store.Snapshot()) {
 			cancel()
 			return
 		}
@@ -1454,7 +1516,7 @@ func (s *Server) handleLogsStream(w http.ResponseWriter, r *http.Request) {
 			flusher.Flush()
 		}
 	})
-	if err != nil && r.Context().Err() == nil {
+	if err != nil && ctx.Err() == nil {
 		b, _ := json.Marshal(map[string]any{"error": err.Error()})
 		fmt.Fprintf(w, "event: offline\ndata: %s\n\n", b)
 		flusher.Flush()

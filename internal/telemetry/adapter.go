@@ -57,6 +57,7 @@ type Adapter struct {
 	stopCh     chan struct{}
 	resetCh    chan struct{}
 	stopped    bool
+	wg         sync.WaitGroup
 }
 
 type AdapterOption func(*Adapter)

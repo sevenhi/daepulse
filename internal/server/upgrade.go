@@ -92,12 +92,17 @@ func withUpgradeRouteDeadline(w http.ResponseWriter, r *http.Request, action str
 	ctx, cancel := context.WithTimeout(r.Context(), d)
 	defer cancel()
 	rc := http.NewResponseController(w)
-	if err := rc.SetWriteDeadline(time.Now().Add(d)); err != nil && !errors.Is(err, http.ErrNotSupported) {
+	now := time.Now()
+	if err := rc.SetWriteDeadline(now.Add(d)); err != nil && !errors.Is(err, http.ErrNotSupported) {
 		// Ignore writer limitations; context deadline still applies.
+		_ = err
+	}
+	if err := rc.SetReadDeadline(now.Add(d)); err != nil && !errors.Is(err, http.ErrNotSupported) {
 		_ = err
 	}
 	defer func() {
 		_ = rc.SetWriteDeadline(time.Time{})
+		_ = rc.SetReadDeadline(time.Time{})
 	}()
 	fn(w, r.WithContext(ctx))
 }

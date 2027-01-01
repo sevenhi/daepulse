@@ -170,9 +170,15 @@ func (e *VMRealEnv) Stop(p VMProcess, timeout time.Duration) bool {
 	if !fromProc(p).valid() {
 		return true
 	}
+	// Bound caller timeout to avoid unbounded blocking in harness polls.
+	if timeout <= 0 || timeout > 30*time.Second {
+		timeout = 10 * time.Second
+	}
 	if e.UseProcd {
 		ps := NewProcdService("daepulse", "/etc/init.d/daepulse")
-		_ = ps.Stop(context.Background(), 10*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		_ = ps.Stop(ctx, timeout)
+		cancel()
 	}
 	syscall.Kill(int(p.PID), syscall.SIGTERM)
 	deadline := time.Now().Add(timeout)
@@ -214,7 +220,9 @@ func portOf(addr string) int {
 func (e *VMRealEnv) SupervisedWithoutPendingStop() bool {
 	if e.UseProcd {
 		ps := NewProcdService("daepulse", "/etc/init.d/daepulse")
-		running, err := ps.ServiceRunning(context.Background())
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		running, err := ps.ServiceRunning(ctx)
+		cancel()
 		if err == nil && running {
 			return false
 		}

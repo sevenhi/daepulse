@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"syscall"
 	"testing"
 )
@@ -82,5 +83,44 @@ func TestDirfdAtomicOpsAndNoFollow(t *testing.T) {
 	}
 	if err := UnlinkAtDir(fd, "new"); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func countOpenFDs(t *testing.T) int {
+	t.Helper()
+	ents, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return len(ents)
+}
+
+func TestChainDirInvalidComponentNoFDLeak(t *testing.T) {
+	// Warm up.
+	for i := 0; i < 20; i++ {
+		_, _ = OpenRootChainDir("/tmp/../invalid", 0700)
+		_, _ = OpenChainDirUID("/tmp/nonexistent-dir-xyz/sub", 0700, 0)
+		_, _ = OpenDirWalkNoFollow("/tmp//nonexistent-abc", 0755)
+	}
+	runtime.GC()
+	before := countOpenFDs(t)
+	for i := 0; i < 500; i++ {
+		if f, err := OpenRootChainDir("/nonexistent-root-dir-zzz", 0700); err == nil {
+			f.Close()
+		}
+		if f, err := OpenRootChainDir("/tmp", 0700); err == nil {
+			f.Close()
+		}
+		if f, err := OpenChainDirUID("/nonexistent-uid-dir-zzz", 0700, 0); err == nil {
+			f.Close()
+		}
+		if f, err := OpenDirWalkNoFollow("/nonexistent-walk-dir-zzz", 0755); err == nil {
+			f.Close()
+		}
+	}
+	runtime.GC()
+	after := countOpenFDs(t)
+	if after-before > 2 {
+		t.Fatalf("FD count grew from %d to %d across invalid path walks", before, after)
 	}
 }

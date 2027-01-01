@@ -103,7 +103,12 @@ func runPanel(cfgPath, addr, dataDir string, distFS fs.FS, deps runDeps) error {
 			reason = "vault probe error (fail-closed)"
 		}
 		log.Printf("startup barrier active (read-only): phase=%q reason=%s", probe.Phase, reason)
-		return serveWithClose(deps, cfg.ListenAddr(), server.NewRestrictedHandler(distFS, nil, reason), func() {})
+		rh := server.NewRestrictedHandler(distFS, probe.ExpectedWeb, reason)
+		if probe.ExpectedVer != "" {
+			rh.Version = probe.ExpectedVer
+		}
+		rh.ExpectedExeSHA = probe.ExpectedPanel
+		return serveWithClose(deps, cfg.ListenAddr(), rh, func() {})
 	}
 
 	st, err := deps.openState(cfg.ResolvedDataDir())

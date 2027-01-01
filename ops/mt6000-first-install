@@ -1,17 +1,92 @@
 #!/bin/sh
-# MT6000 first-install atomic material launcher.
-# Validates arguments and execs the signed static Go helper binary that ships
-# in the SAME signed material directory as this script.
-# NEVER uses SSH shell cp/mv to overwrite protected files: all device-side
-# atomic writes are performed by daepulse-first-install via dirfd O_NOFOLLOW +
-# fsync + renameat inside its Go implementation.
+# MT6000 first-install verified launcher (approved whitelist X: exact 4 files).
+# NEVER execs daepulse-first-install before an INDEPENDENT trusted verifier
+# validates the material manifest signature and each whitelisted file digest.
+# NEVER uses SSH shell cp/mv to overwrite protected files.
 set -eu
 
 HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-BIN="${DAEPULSE_FIRST_INSTALL_BIN:-$HERE/daepulse-first-install}"
+MANIFEST="${DAEPULSE_MATERIAL_MANIFEST:-$HERE/mt6000-material.sha256}"
+SIG="${DAEPULSE_MATERIAL_SIG:-$MANIFEST.sig}"
+PUBKEY="${DAEPULSE_MATERIAL_PUBKEY:-/etc/daepulse/keys/release-pubkey.pem}"
 
+# Independent trusted verifier: OpenSSL at a system path OUTSIDE this material
+# directory (never a verifier shipped inside the untrusted bundle). Tests may
+# point DAEPULSE_TRUSTED_VERIFIER to an absolute verifier wrapper outside $HERE.
+VERIFIER="${DAEPULSE_TRUSTED_VERIFIER:-/usr/bin/openssl}"
+
+case "$VERIFIER" in
+	/*) ;;
+	*) echo "verifier path must be absolute" >&2; exit 64 ;;
+esac
+case "$VERIFIER" in
+	"$HERE"/*) echo "refusing verifier inside untrusted material directory" >&2; exit 65 ;;
+esac
+if [ ! -x "$VERIFIER" ]; then
+	echo "trusted verifier missing or not executable: $VERIFIER" >&2
+	exit 65
+fi
+
+for f in "$MANIFEST" "$SIG" "$PUBKEY"; do
+	if [ ! -f "$f" ]; then
+		echo "missing verification input: $f" >&2
+		exit 66
+	fi
+done
+
+# 1. Verify detached manifest signature via independent verifier.
+if [ "$VERIFIER" = "/usr/bin/openssl" ]; then
+	if ! "$VERIFIER" dgst -sha256 -verify "$PUBKEY" -signature "$SIG" "$MANIFEST" >/dev/null 2>&1; then
+		echo "material manifest signature verification FAILED" >&2
+		exit 65
+	fi
+else
+	if ! "$VERIFIER" verify-manifest "$PUBKEY" "$MANIFEST" "$SIG" >/dev/null 2>&1; then
+		echo "material manifest verification FAILED" >&2
+		exit 65
+	fi
+fi
+
+# 2. Enforce exact 4-file whitelist digests from the VERIFIED manifest.
+# Whitelist X = { daepulse-upgrader-linux-arm64, daepulse-upgrader.init,
+#                daepulse-first-install-linux-arm64, mt6000-first-install }.
+# (No daepulse-upgrader-wrapper is present or accepted.)
+EXPECTED_X="daepulse-upgrader-linux-arm64 daepulse-upgrader.init daepulse-first-install-linux-arm64 mt6000-first-install"
+if grep -q 'daepulse-upgrader-wrapper' "$MANIFEST"; then
+	echo "material manifest references forbidden 5th wrapper file" >&2
+	exit 65
+fi
+
+for rel in $EXPECTED_X; do
+	want=$(awk -v n="$rel" '{ sub(/^\*/, "", $2); if ($2 == n) print $1 }' "$MANIFEST")
+	if [ "${#want}" -ne 64 ]; then
+		echo "verified manifest lacks valid sha256 for $rel" >&2
+		exit 65
+	fi
+	case "$rel" in
+		mt6000-first-install) target="$HERE/mt6000-first-install" ;;
+		daepulse-first-install-linux-arm64) target="$HERE/daepulse-first-install-linux-arm64" ;;
+		*) target="$HERE/$rel" ;;
+	esac
+	if [ ! -f "$target" ]; then
+		echo "material file missing: $rel" >&2
+		exit 66
+	fi
+	got=$(sha256sum "$target" | awk '{print $1}')
+	if [ "$got" != "$want" ]; then
+		echo "material sha256 mismatch for $rel" >&2
+		exit 65
+	fi
+done
+
+# 3. Only now exec the verified static helper binary.
+BIN="${DAEPULSE_FIRST_INSTALL_BIN:-$HERE/daepulse-first-install-linux-arm64}"
 if [ ! -f "$BIN" ] || [ ! -x "$BIN" ]; then
-	echo "daepulse-first-install static binary missing or not executable: $BIN" >&2
+	# Fallback to local dev binary name ONLY after manifest verification above.
+	BIN="$HERE/daepulse-first-install"
+fi
+if [ ! -f "$BIN" ] || [ ! -x "$BIN" ]; then
+	echo "verified daepulse-first-install binary missing: $BIN" >&2
 	exit 66
 fi
 

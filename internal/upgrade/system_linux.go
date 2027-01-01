@@ -105,6 +105,20 @@ func parentChainErr(path string) error {
 // (including the final directory) to be uid 0 with exact permission perm
 // (e.g. 0700) and no group/world write bits.
 func OpenRootChainDir(path string, perm uint32) (*os.File, error) {
+	return walkChainDir(path, func(st syscall.Stat_t, _ bool) bool {
+		if st.Uid != rootUID {
+			return false
+		}
+		_ = perm
+		return st.Mode&0022 == 0
+	}, func(st syscall.Stat_t) bool { return checkRootDirMode(st, perm) == nil })
+}
+
+// walkChainDir walks an absolute directory path component-by-component using
+// a single curFD ownership model: curFD (or a wrapped *os.File on failure) is
+// ALWAYS closed on every exit path, root fd is never double-closed, and the
+// caller owns the returned *os.File on success.
+func walkChainDir(path string, ancCheck func(st syscall.Stat_t, isFinal bool) bool, finalCheck func(st syscall.Stat_t) bool) (*os.File, error) {
 	clean := filepath.Clean(path)
 	if !strings.HasPrefix(clean, "/") {
 		return nil, ErrUnsafeFS
@@ -113,38 +127,45 @@ func OpenRootChainDir(path string, perm uint32) (*os.File, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer syscall.Close(fd)
 	curFD := fd
-	if clean != "/" {
-		for _, part := range strings.Split(strings.TrimPrefix(clean, "/"), "/") {
-			if part == "" {
-				continue
+	owned := true
+	defer func() {
+		if owned {
+			_ = syscall.Close(curFD)
+		}
+	}()
+	parts := strings.Split(strings.TrimPrefix(clean, "/"), "/")
+	for idx := 0; idx < len(parts); idx++ {
+		part := parts[idx]
+		if part == "" {
+			continue
+		}
+		if err := ValidateName(part); err != nil {
+			return nil, err
+		}
+		isFinal := true
+		for _, rem := range parts[idx+1:] {
+			if rem != "" {
+				isFinal = false
+				break
 			}
-			if err := ValidateName(part); err != nil {
-				return nil, err
-			}
-			next, err := syscall.Openat(curFD, part, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
-			if curFD != fd {
-				syscall.Close(curFD)
-			}
-			if err != nil {
-				return nil, fmt.Errorf("openat %s: %w", part, err)
-			}
-			curFD = next
-			st, err := fstatFD(curFD)
-			if err != nil || st.Uid != rootUID || st.Mode&0022 != 0 {
-				syscall.Close(curFD)
-				return nil, ErrUnsafeFS
-			}
+		}
+		next, oerr := syscall.Openat(curFD, part, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+		if oerr != nil {
+			return nil, fmt.Errorf("openat %s: %w", part, oerr)
+		}
+		_ = syscall.Close(curFD)
+		curFD = next
+		st, ferr := fstatFD(curFD)
+		if ferr != nil || st.Mode&syscall.S_IFMT != syscall.S_IFDIR || !ancCheck(st, isFinal) {
+			return nil, ErrUnsafeFS
 		}
 	}
-	st, err := fstatFD(curFD)
-	if err != nil || checkRootDirMode(st, perm) != nil {
-		if curFD != fd {
-			syscall.Close(curFD)
-		}
+	st, ferr := fstatFD(curFD)
+	if ferr != nil || st.Mode&syscall.S_IFMT != syscall.S_IFDIR || !finalCheck(st) {
 		return nil, ErrUnsafeFS
 	}
+	owned = false
 	return os.NewFile(uintptr(curFD), clean), nil
 }
 
@@ -153,47 +174,11 @@ func OpenRootChainDir(path string, perm uint32) (*os.File, error) {
 // and free of group/world write, with the final directory at exact perm.
 // This supports both root-owned production paths (wantUID=0) and non-root test roots.
 func OpenChainDirUID(path string, perm uint32, wantUID uint32) (*os.File, error) {
-	clean := filepath.Clean(path)
-	if !strings.HasPrefix(clean, "/") {
-		return nil, ErrUnsafeFS
-	}
-	fd, err := syscall.Open("/", syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
-	if err != nil {
-		return nil, err
-	}
-	defer syscall.Close(fd)
-	curFD := fd
-	if clean != "/" {
-		for _, part := range strings.Split(strings.TrimPrefix(clean, "/"), "/") {
-			if part == "" {
-				continue
-			}
-			if err := ValidateName(part); err != nil {
-				return nil, err
-			}
-			next, err := syscall.Openat(curFD, part, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
-			if curFD != fd {
-				syscall.Close(curFD)
-			}
-			if err != nil {
-				return nil, fmt.Errorf("openat %s: %w", part, err)
-			}
-			curFD = next
-			st, err := fstatFD(curFD)
-			if err != nil || (uint32(st.Uid) != wantUID && uint32(st.Uid) != rootUID) || (st.Mode&0022 != 0 && st.Mode&syscall.S_ISVTX == 0) {
-				syscall.Close(curFD)
-				return nil, ErrUnsafeFS
-			}
-		}
-	}
-	st, err := fstatFD(curFD)
-	if err != nil || st.Mode&syscall.S_IFMT != syscall.S_IFDIR || uint32(st.Uid) != wantUID || st.Mode&0777 != perm {
-		if curFD != fd {
-			syscall.Close(curFD)
-		}
-		return nil, ErrUnsafeFS
-	}
-	return os.NewFile(uintptr(curFD), clean), nil
+	return walkChainDir(path, func(st syscall.Stat_t, _ bool) bool {
+		return (uint32(st.Uid) == wantUID || uint32(st.Uid) == rootUID) && (st.Mode&0022 == 0 || st.Mode&syscall.S_ISVTX != 0)
+	}, func(st syscall.Stat_t) bool {
+		return uint32(st.Uid) == wantUID && st.Mode&0777 == perm
+	})
 }
 
 // OpenDirAt opens a child directory relative to a pinned parent dirfd with
@@ -623,59 +608,17 @@ func ReadFileAtNoFollowAnyUID(dir *os.File, name string, maxBytes int64) ([]byte
 // O_NOFOLLOW|O_DIRECTORY and verifies each component is not group/world-writable
 // and is owned by uid 0 or current euid, with final dir at one of allowPerms.
 func OpenDirWalkNoFollow(path string, allowPerms ...uint32) (*os.File, error) {
-	clean := filepath.Clean(path)
-	if !strings.HasPrefix(clean, "/") {
-		return nil, ErrUnsafeFS
-	}
-	fd, err := syscall.Open("/", syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
-	if err != nil {
-		return nil, err
-	}
-	defer syscall.Close(fd)
-	curFD := fd
-	if clean != "/" {
-		for _, part := range strings.Split(strings.TrimPrefix(clean, "/"), "/") {
-			if part == "" {
-				continue
-			}
-			if err := ValidateName(part); err != nil {
-				return nil, err
-			}
-			next, err := syscall.Openat(curFD, part, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
-			if curFD != fd {
-				syscall.Close(curFD)
-			}
-			if err != nil {
-				return nil, err
-			}
-			curFD = next
-			st, err := fstatFD(curFD)
-			if err != nil || (uint32(st.Uid) != rootUID && uint32(st.Uid) != uint32(os.Geteuid())) || (st.Mode&0022 != 0 && st.Mode&syscall.S_ISVTX == 0) {
-				syscall.Close(curFD)
-				return nil, ErrUnsafeFS
+	return walkChainDir(path, func(st syscall.Stat_t, _ bool) bool {
+		return (uint32(st.Uid) == rootUID || uint32(st.Uid) == uint32(os.Geteuid())) && (st.Mode&0022 == 0 || st.Mode&syscall.S_ISVTX != 0)
+	}, func(st syscall.Stat_t) bool {
+		ok := len(allowPerms) == 0
+		for _, p := range allowPerms {
+			if uint32(st.Mode&0777) == p {
+				ok = true
 			}
 		}
-	}
-	st, err := fstatFD(curFD)
-	if err != nil {
-		if curFD != fd {
-			syscall.Close(curFD)
-		}
-		return nil, err
-	}
-	ok := len(allowPerms) == 0
-	for _, p := range allowPerms {
-		if uint32(st.Mode&0777) == p {
-			ok = true
-		}
-	}
-	if !ok {
-		if curFD != fd {
-			syscall.Close(curFD)
-		}
-		return nil, ErrUnsafeFS
-	}
-	return os.NewFile(uintptr(curFD), clean), nil
+		return ok
+	})
 }
 
 func safeWalkDirMode(st syscall.Stat_t, wantUID uint32) bool {
