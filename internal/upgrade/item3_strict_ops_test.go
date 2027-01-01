@@ -3,12 +3,16 @@
 package upgrade
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 )
 
 func TestSnapshotROMissingVaultFailsClosed(t *testing.T) {
@@ -119,5 +123,105 @@ func TestClearOpsManualFailureStrictSchemaAndOverflow(t *testing.T) {
 	_ = os.Chmod(missingBase, 0700)
 	if err := ClearOpsManualFailureAt(filepath.Join(missingBase, "no-such-dir"), uint32(os.Geteuid())); err != nil {
 		t.Fatalf("missing ops dir must be a no-op, got %v", err)
+	}
+}
+
+func TestClearOpsManualFailureSpecialPermFIFOSizeLimits(t *testing.T) {
+	id := strings.Repeat("a", 32)
+	mkOps := func(t *testing.T, body string) (string, uint32) {
+		t.Helper()
+		base := t.TempDir()
+		_ = os.Chmod(base, 0700)
+		d := filepath.Join(base, "ops")
+		_ = os.Mkdir(d, 0700)
+		os.WriteFile(filepath.Join(d, "operations.json"), []byte(body), 0600)
+		return d, uint32(os.Geteuid())
+	}
+
+	// 1. Directory setgid/setuid/sticky bit rejected via mode&07777 check.
+	for _, mode := range []os.FileMode{0700 | os.ModeSetgid, 0700 | os.ModeSetuid, 0700 | os.ModeSticky} {
+		d, u := mkOps(t, `{"seq":1,"phases":{"`+id+`":"failed_manual_required"}}`)
+		if err := os.Chmod(d, mode); err != nil {
+			t.Skipf("filesystem does not support chmod %v: %v", mode, err)
+		}
+		if err := ClearOpsManualFailureAt(d, u); err == nil {
+			t.Fatalf("special bits %v on ops dir must be rejected", mode)
+		}
+		_ = os.Chmod(d, 0700)
+	}
+
+	// operations.lock with setuid/setgid/sticky bit -> rejected.
+	dLock, uLock := mkOps(t, `{"seq":1,"phases":{"`+id+`":"failed_manual_required"}}`)
+	lfp := filepath.Join(dLock, "operations.lock")
+	os.WriteFile(lfp, nil, 0600)
+	if err := os.Chmod(lfp, 0600|os.ModeSetuid); err == nil {
+		if fi, _ := os.Stat(lfp); fi != nil && fi.Mode()&os.ModeSetuid != 0 {
+			if err := ClearOpsManualFailureAt(dLock, uLock); err == nil {
+				t.Fatal("operations.lock with setuid bit must be rejected")
+			}
+		}
+	}
+
+	// 2. FIFO at operations.json -> O_NONBLOCK prevents blocking open; rejected as non-regular fast.
+	dFIFO, uFIFO := mkOps(t, `{"seq":1,"phases":{"`+id+`":"failed_manual_required"}}`)
+	fpath := filepath.Join(dFIFO, "operations.json")
+	os.Remove(fpath)
+	if err := syscall.Mkfifo(fpath, 0600); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- ClearOpsManualFailureAt(dFIFO, uFIFO) }()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("FIFO operations.json must be rejected with error")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("FIFO operations.json caused blocking hang (O_NONBLOCK missing)")
+	}
+
+	// Also FIFO at operations.lock must not block (O_NONBLOCK|O_NOFOLLOW on open).
+	dFIFO2, uFIFO2 := mkOps(t, "")
+	syscall.Mkfifo(filepath.Join(dFIFO2, "operations.lock"), 0600)
+	done2 := make(chan error, 1)
+	go func() { done2 <- ClearOpsManualFailureAt(dFIFO2, uFIFO2) }()
+	select {
+	case err := <-done2:
+		if err == nil {
+			t.Fatal("FIFO operations.lock must be rejected")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("FIFO operations.lock caused blocking hang")
+	}
+
+	// 3. Oversize re-encoded JSON: compact-escapable unicode / HTML chars shrink when compacted?
+	// Raw compact input just under 64KiB whose json.Marshal output exceeds 64KiB via key escaping:
+	// keys containing '<' or '>' (json.Marshal escapes to < >, expanding 1 byte -> 6 bytes).
+	var sb strings.Builder
+	sb.WriteString(`{"seq":5,"phases":{`)
+	totalKeys := 0
+	for i := 0; ; i++ {
+		k := strings.Repeat("<", 60) + fmt.Sprint(i) + strings.Repeat("a", 28)
+		entry := fmt.Sprintf(`"%s":"failed_manual_required",`, k)
+		// Keep raw total <= 64KiB and >0 keys; ensure last key has manual too.
+		if sb.Len()+len(entry)+len(id)+40 > 64<<10 {
+			break
+		}
+		sb.WriteString(entry)
+		totalKeys++
+	}
+	sb.WriteString(fmt.Sprintf(`"%s":"failed_manual_required"}}`, id))
+	rawBig := sb.String()
+	if len(rawBig) > 64<<10 || totalKeys == 0 {
+		t.Fatalf("constructed raw size %d must be <=65536 and non-empty keys=%d", len(rawBig), totalKeys)
+	}
+	dBig, uBig := mkOps(t, rawBig)
+	before, _ := os.ReadFile(filepath.Join(dBig, "operations.json"))
+	if err := ClearOpsManualFailureAt(dBig, uBig); err == nil {
+		t.Fatalf("re-encoded JSON exceeding 64KiB (raw=%d) must be refused", len(before))
+	}
+	after, _ := os.ReadFile(filepath.Join(dBig, "operations.json"))
+	if !bytes.Equal(before, after) {
+		t.Fatal("oversize re-encoded refusal must leave original operations.json untouched")
 	}
 }

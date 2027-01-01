@@ -116,7 +116,7 @@ func ClearOpsManualFailureAt(dirPath string, wantUID uint32) error {
 	}
 	defer dir.Close()
 
-	fd, err := syscall.Openat(int(dir.Fd()), "operations.lock", syscall.O_RDWR|syscall.O_CREAT|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0600)
+	fd, err := syscall.Openat(int(dir.Fd()), "operations.lock", syscall.O_RDWR|syscall.O_CREAT|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0600)
 	if err != nil {
 		return err
 	}
@@ -126,7 +126,7 @@ func ClearOpsManualFailureAt(dirPath string, wantUID uint32) error {
 		_ = lf.Close()
 	}()
 	var lst syscall.Stat_t
-	if syscall.Fstat(fd, &lst) != nil || lst.Mode&syscall.S_IFMT != syscall.S_IFREG || lst.Nlink != 1 || uint32(lst.Uid) != wantUID || lst.Mode&0777 != 0600 {
+	if syscall.Fstat(fd, &lst) != nil || lst.Mode&syscall.S_IFMT != syscall.S_IFREG || lst.Nlink != 1 || uint32(lst.Uid) != wantUID || lst.Mode&07777 != 0600 {
 		return ErrUnsafeFS
 	}
 	deadline := time.Now().Add(2 * time.Second)
@@ -186,6 +186,9 @@ func ClearOpsManualFailureAt(dirPath string, wantUID uint32) error {
 	out, merr := json.Marshal(doc)
 	if merr != nil {
 		return merr
+	}
+	if len(out) == 0 || len(out) > 64<<10 {
+		return fmt.Errorf("re-encoded operations.json size %d exceeds 64KiB limit; refusing write", len(out))
 	}
 	if err := AtomicInstallAt(dir, "operations.json", out, 0600); err != nil {
 		return err

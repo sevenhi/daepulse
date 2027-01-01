@@ -53,18 +53,40 @@ func writePendingB(t *testing.T, tRoot, idB string, payloadB []byte) string {
 }
 
 func TestCompensatePendingBOverRolledBackActiveA(t *testing.T) {
-	tRootA, idA, idB, _, payloadA, payloadB := buildBOverAInterrupted(t)
+	tRootA, idA, idB, orig0, _, payloadB := buildBOverAInterrupted(t)
 	// Roll A back to its original (active becomes {A, rolled_back}, target=orig0).
-	if code, err := runFull(modeRollback, targetPanel, "", "", shaHex([]byte("0.3.1-orig-zero")), targetPanel, tRootA, defaultDataDir, idA); err != nil || code != 0 {
+	if code, err := runFull(modeRollback, targetPanel, "", "", shaHex(orig0), targetPanel, tRootA, defaultDataDir, idA); err != nil || code != 0 {
 		t.Fatalf("rollback A to rolled_back: code=%d err=%v", code, err)
 	}
 	actPath := filepath.Join(tRootA, "usr", "bin", backupsRootName, activeGenName)
 	actBefore, _ := os.ReadFile(actPath)
 
-	// Now pending=B appears on disk and target swapped to B payload.
-	pendPath := writePendingB(t, tRootA, idB, payloadB)
+	// Build B whose recorded pre-B original IS orig0 (B was layered on rolled-back A's original),
+	// while current on-disk target simulates interrupted B partially written / not written.
+	// Template B built over payloadA records __target__=shaHex(payloadA); rebuild B over orig0
+	// to model B layered on rolled_back A where origTarget == orig0, then place target=orig0.
+	// Here writePendingB swaps target to payloadB; for an in-flight B layered on rolled-back A,
+	// expected origTarget for compensation is B's __target__. We rebuild B over orig0 first:
+	tRootB := setupItem3Root(t)
+	os.WriteFile(filepath.Join(tRootB, "usr", "bin", "daepulse"), orig0, 0755)
+	os.MkdirAll(filepath.Join(tRootB, "srcb"), 0700)
+	os.WriteFile(filepath.Join(tRootB, "srcb", "payload"), payloadB, 0755)
+	if code, err := runFull(modeInstall, targetPanel, filepath.Join(tRootB, "srcb", "payload"), "", shaHex(payloadB), targetPanel, tRootB, defaultDataDir, idB); err != nil || code != 0 {
+		t.Fatalf("template B over orig0: code=%d err=%v", code, err)
+	}
+	dstB := filepath.Join(tRootA, "usr", "bin", backupsRootName, idB)
+	os.RemoveAll(dstB)
+	if err := copyDirTree(filepath.Join(tRootB, "usr", "bin", backupsRootName, idB), dstB); err != nil {
+		t.Fatal(err)
+	}
+	// pending=B intent written BEFORE B swapped the target (target still orig0 on disk).
+	pendPath := filepath.Join(tRootA, "usr", "bin", backupsRootName, pendingGenName)
+	pendRaw, _ := json.Marshal(generationMarkerDoc{InstallID: idB, PayloadSHA: shaHex(payloadB)})
+	if err := os.WriteFile(pendPath, pendRaw, 0600); err != nil {
+		t.Fatal(err)
+	}
 
-	code, err := runFull(modeRollback, targetPanel, "", "", shaHex(payloadA), targetPanel, tRootA, defaultDataDir, idB)
+	code, err := runFull(modeRollback, targetPanel, "", "", shaHex(orig0), targetPanel, tRootA, defaultDataDir, idB)
 	if err != nil || code != 0 {
 		t.Fatalf("compensate pending B over rolled_back A must succeed: code=%d err=%v", code, err)
 	}
@@ -76,8 +98,8 @@ func TestCompensatePendingBOverRolledBackActiveA(t *testing.T) {
 		t.Fatalf("active=A (rolled_back) must remain unchanged: before=%s after=%s", actBefore, actAfter)
 	}
 	got, _ := os.ReadFile(filepath.Join(tRootA, "usr", "bin", "daepulse"))
-	if string(got) != string(payloadA) {
-		t.Fatalf("B's pre-B original (=A payload) must be restored, got %q", got)
+	if string(got) != string(orig0) {
+		t.Fatalf("B's pre-B original (=rolled_back A orig0) must remain/restored on disk, got %q", got)
 	}
 	// Subsequent fresh install C not blocked.
 	payloadC := []byte("install-C-payload")
@@ -154,5 +176,100 @@ func TestCompensateBOverActiveARefusesMismatchedSHAOrAbsentOwnedTarget(t *testin
 		}
 		_ = tBefore
 		_ = payloadA
+	})
+}
+
+// TestCrossGenSHAChainDistinctOrigAShaAAndShaB covers three distinct SHA values
+// (orig0 != payloadA != payloadB) for rolled_back A and active A pointer-tear cases.
+func TestCrossGenSHAChainDistinctOrigAShaAAndShaB(t *testing.T) {
+	setupOverOrig0 := func(t *testing.T) (string, string, string, []byte, []byte, []byte) {
+		tRootA := setupItem3Root(t)
+		orig0 := []byte("distinct-orig0-stock-binary")
+		os.WriteFile(filepath.Join(tRootA, "usr", "bin", "daepulse"), orig0, 0755)
+		payloadA := []byte("distinct-shaA-payload-A")
+		srcA := writeItem3Src(t, tRootA, payloadA)
+		if code, err := runFull(modeInstall, targetPanel, srcA, "", shaHex(payloadA), targetPanel, tRootA, defaultDataDir, "genA-distinct"); err != nil || code != 0 {
+			t.Fatalf("install A: %v", err)
+		}
+		payloadB := []byte("distinct-shaB-payload-B")
+		tRootB := setupItem3Root(t)
+		// B layered over orig0 (post-rollback original) to record origTarget = sha(orig0).
+		os.WriteFile(filepath.Join(tRootB, "usr", "bin", "daepulse"), orig0, 0755)
+		os.MkdirAll(filepath.Join(tRootB, "srcb"), 0700)
+		os.WriteFile(filepath.Join(tRootB, "srcb", "payload"), payloadB, 0755)
+		idB := "genB-over-orig0"
+		if code, err := runFull(modeInstall, targetPanel, filepath.Join(tRootB, "srcb", "payload"), "", shaHex(payloadB), targetPanel, tRootB, defaultDataDir, idB); err != nil || code != 0 {
+			t.Fatalf("template B: %v", err)
+		}
+		copyDirTree(filepath.Join(tRootB, "usr", "bin", backupsRootName, idB), filepath.Join(tRootA, "usr", "bin", backupsRootName, idB))
+		return tRootA, "genA-distinct", idB, orig0, payloadA, payloadB
+	}
+
+	t.Run("1 rolled_back A on-disk orig0 and B origTarget=orig0 succeeds", func(t *testing.T) {
+		tRootA, idA, idB, orig0, _, payloadB := setupOverOrig0(t)
+		if code, err := runFull(modeRollback, targetPanel, "", "", shaHex(orig0), targetPanel, tRootA, defaultDataDir, idA); err != nil || code != 0 {
+			t.Fatalf("rollback A: %v", err)
+		}
+		// pending=B written, target still orig0 (or even B partially swapped -> restored to orig0).
+		pendPath := writePendingB(t, tRootA, idB, payloadB)
+		os.WriteFile(filepath.Join(tRootA, "usr", "bin", "daepulse"), orig0, 0755)
+		code, err := runFull(modeRollback, targetPanel, "", "", shaHex(orig0), targetPanel, tRootA, defaultDataDir, idB)
+		if err != nil || code != 0 {
+			t.Fatalf("expected 3-way orig0 match to succeed: code=%d err=%v", code, err)
+		}
+		if _, serr := os.Stat(pendPath); !errors.Is(serr, syscall.ENOENT) {
+			t.Fatal("pending B must be removed after valid compensation")
+		}
+	})
+
+	t.Run("2 B origTarget=shaA != orig0 on rolled_back A refused scene untouched", func(t *testing.T) {
+		tRootA, idA, idB, orig0, payloadA, payloadB := buildBOverAInterrupted(t)
+		// Build B over payloadA (so B's recorded __target__ = shaA, not orig0).
+		tRootB := setupItem3Root(t)
+		os.WriteFile(filepath.Join(tRootB, "usr", "bin", "daepulse"), payloadA, 0755)
+		os.MkdirAll(filepath.Join(tRootB, "srcb"), 0700)
+		os.WriteFile(filepath.Join(tRootB, "srcb", "payload"), payloadB, 0755)
+		runFull(modeInstall, targetPanel, filepath.Join(tRootB, "srcb", "payload"), "", shaHex(payloadB), targetPanel, tRootB, defaultDataDir, idB)
+		dstB := filepath.Join(tRootA, "usr", "bin", backupsRootName, idB)
+		os.RemoveAll(dstB)
+		copyDirTree(filepath.Join(tRootB, "usr", "bin", backupsRootName, idB), dstB)
+
+		if code, err := runFull(modeRollback, targetPanel, "", "", shaHex(orig0), targetPanel, tRootA, defaultDataDir, idA); err != nil || code != 0 {
+			t.Fatalf("rollback A: %v", err)
+		}
+		pendPath := writePendingB(t, tRootA, idB, payloadB)
+		// Put target back to orig0 so ONLY B's wrong origTarget=shaA fails the 3-way check.
+		os.WriteFile(filepath.Join(tRootA, "usr", "bin", "daepulse"), orig0, 0755)
+		actBefore, _ := os.ReadFile(filepath.Join(tRootA, "usr", "bin", backupsRootName, activeGenName))
+		code, err := runFull(modeRollback, targetPanel, "", "", shaHex(payloadA), targetPanel, tRootA, defaultDataDir, idB)
+		if err == nil || code == 0 {
+			t.Fatal("B recording shaA instead of rolled_back orig0 MUST be refused")
+		}
+		if _, serr := os.Stat(pendPath); serr != nil {
+			t.Fatal("pending must remain on refusal")
+		}
+		actAfter, _ := os.ReadFile(filepath.Join(tRootA, "usr", "bin", backupsRootName, activeGenName))
+		tAfter, _ := os.ReadFile(filepath.Join(tRootA, "usr", "bin", "daepulse"))
+		if string(actAfter) != string(actBefore) || string(tAfter) != string(orig0) {
+			t.Fatal("scene must remain completely untouched on refusal")
+		}
+	})
+
+	t.Run("3 active A active-generation payload_sha256 torn vs A manifest refused", func(t *testing.T) {
+		tRootA, idA, idB, _, _, payloadB := buildBOverAInterrupted(t)
+		pendPath := writePendingB(t, tRootA, idB, payloadB)
+		actPath := filepath.Join(tRootA, "usr", "bin", backupsRootName, activeGenName)
+		// Rewrite active-generation.json with a DIFFERENT valid hex64 payload_sha256 != A's __installed_sha__.
+		wrongSHA := shaHex([]byte("unrelated-pointer-payload-sha"))
+		doc := generationPointerDoc{InstallID: idA, PayloadSHA: wrongSHA, State: stateActive}
+		raw, _ := json.Marshal(doc)
+		os.WriteFile(actPath, raw, 0600)
+		code, err := runFull(modeRollback, targetPanel, "", "", shaHex([]byte("installed-A-binary")), targetPanel, tRootA, defaultDataDir, idB)
+		if err == nil || code == 0 {
+			t.Fatal("torn active-generation payload_sha256 != A __installed_sha__ must refuse compensation")
+		}
+		if _, serr := os.Stat(pendPath); serr != nil {
+			t.Fatal("pending must remain untouched on torn pointer refusal")
+		}
 	})
 }

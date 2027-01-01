@@ -411,8 +411,11 @@ func (c *ProdMachineController) stepRecoverOnce(m *machine, job, nonce string, x
 		*lastErr = lerr
 		return true, "unknown", fmt.Errorf("vault lock acquire/open failed (fail-closed): %w", lerr)
 	}
+	unlocked := false
 	defer func() {
-		_ = syscall.Flock(int(lf.Fd()), syscall.LOCK_UN)
+		if !unlocked {
+			_ = syscall.Flock(int(lf.Fd()), syscall.LOCK_UN)
+		}
 		v.close()
 	}()
 	m.v = v
@@ -454,6 +457,16 @@ func (c *ProdMachineController) stepRecoverOnce(m *machine, job, nonce string, x
 		return true, "", ErrInFlightMismatch
 	}
 	if s2.Phase.open() || s2.Phase == manual {
+		// If verifyLive persisted an open terminal phase and scheduled a
+		// procd restart handoff, release vault LOCK_EX FIRST so the restarted
+		// panel's startup barrier can acquire LOCK_SH and open normal routes.
+		if _, pend := m.runPendingManagedHandoffPeek(); pend {
+			_ = syscall.Flock(int(lf.Fd()), syscall.LOCK_UN)
+			unlocked = true
+			if _, herr := m.runPendingManagedHandoff(); herr != nil {
+				return true, string(s2.Phase), herr
+			}
+		}
 		return true, string(s2.Phase), rerrIfFatal(rerr)
 	}
 	return false, "", nil

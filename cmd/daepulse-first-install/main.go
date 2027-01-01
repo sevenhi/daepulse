@@ -650,6 +650,39 @@ func runFull(mode, target, src, backupDir, expectedSHA, confirm, rootPrefix, dat
 		if origTarget != aInstalled {
 			return 1, fmt.Errorf("%w: B original target sha (%s) != active A installed payload sha (%s); refusing cross-generation compensation (unrecorded intermediate generation or tampered backup)", ErrFingerprint, origTarget, aInstalled)
 		}
+		// Cross-check A's active-generation.json payload_sha256 pointer equals
+		// A's original.json __installed_sha__: mismatch means generation pointer
+		// and A backup manifest are torn/divergent -> refuse compensation.
+		if !isStrictHex64(act.PayloadSHA) || act.PayloadSHA != aInstalled {
+			return 1, fmt.Errorf("%w: active-generation.json payload_sha256 (%s) != active A original.json __installed_sha__ (%s); refusing torn-generation B compensation", ErrFingerprint, act.PayloadSHA, aInstalled)
+		}
+	}
+
+	// When A is already rolled_back (active=A rolled_back, target restored to
+	// A's original orig0), B's recorded pre-B __target__ sha MUST equal that
+	// real rolled-back original: verify A's original.json origTarget == current
+	// on-disk target sha == B's origTarget (three-way binding, before mutation).
+	if compensateOverActiveA && act.State == stateRolledBack {
+		aBdir, aOpenErr := upgrade.OpenDirAt(rootBdir, act.InstallID)
+		if aOpenErr != nil {
+			return 1, fmt.Errorf("%w: cannot open rolled_back A backup dir to verify B original: %v", ErrFingerprint, aOpenErr)
+		}
+		aOrig, aOrigOK, aOmErr := readOriginalManifest(aBdir)
+		_ = aBdir.Close()
+		if aOmErr != nil || !aOrigOK {
+			return 1, fmt.Errorf("%w: read rolled_back A original.json failed (refusing B compensation): %v", ErrFingerprint, aOmErr)
+		}
+		aOrigTarget := aOrig["__target__"]
+		if aOrigTarget == targetAbsentMark || !isStrictHex64(aOrigTarget) {
+			return 1, fmt.Errorf("%w: rolled_back A original.json has invalid/__absent__ __target__ (%s); refusing non-original B compensation", ErrFingerprint, aOrigTarget)
+		}
+		curOnDisk, _, _, sErr := targetSHAOpenatNoFollow(pdir, base)
+		if sErr != nil || curOnDisk != aOrigTarget {
+			return 1, fmt.Errorf("%w: current on-disk target sha (%s, err=%v) != rolled_back A original orig0 sha (%s); scene not clean orig0, refusing B compensation", ErrFingerprint, curOnDisk, sErr, aOrigTarget)
+		}
+		if origTarget == targetAbsentMark || origTarget != aOrigTarget {
+			return 1, fmt.Errorf("%w: B recorded pre-B original sha (%s) != rolled_back A original orig0 sha (%s); refusing blind restore over altered scene", ErrFingerprint, origTarget, aOrigTarget)
+		}
 	}
 
 	// REPEAT ROLLBACK (explicit rolled_back pointer): ONLY read-only original

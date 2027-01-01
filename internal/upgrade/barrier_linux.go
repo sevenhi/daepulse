@@ -258,23 +258,44 @@ func inspectVaultReadOnlyWithKeys(dir *os.File, keys []ed25519.PublicKey) VaultP
 			p = s.Old
 		}
 		// Managed procd mode: s.Live is the installed target inode (not a vault
-		// file inode), while the restricted daemon executes the verified ELF
-		// installed from vault "panel". Pick the proof matching that ELF's sha
-		// so ExpectedPanel matches /proc/self/exe sha. Non-managed paths leave p
-		// and behavior unchanged.
+		// file inode). Select Next/Old proof by the ACTUAL running/installed ELF
+		// SHA (measured from /proc/self/exe or managed /usr/bin/daepulse), never
+		// from the vault/panel backup copy whose sha may belong to the other gen.
+		managedExternal := false
+		var managedRunData []byte
 		if s.Live.Ino != 0 {
 			if _, id, rerr := statAtRO(dir, "panel", 0555, uid); rerr == nil && id != s.Live && s.Live != s.Stage && s.Live != s.Original && s.Live != s.Restore {
-				if pdata, psha, prerr := readPanelBounded(dir, "panel", 0555, uid); prerr == nil {
-					switch {
-					case digest(pdata) == psha && psha == s.Next.SHA && p.SHA != s.Next.SHA:
-						p = s.Next
-					case psha == s.Old.SHA && p.SHA != s.Old.SHA:
-						p = s.Old
-					}
+				managedExternal = true
+				pdata, runSHA, prerr := readManagedRunningELF(s)
+				if prerr != nil {
+					out.Restricted = false
+					out.Reason = "managed running/installed ELF sha unreadable"
+					return out
 				}
+				switch runSHA {
+				case s.Next.SHA:
+					p = s.Next
+				case s.Old.SHA:
+					p = s.Old
+				default:
+					out.Restricted = false
+					out.Reason = "managed running ELF sha matches neither Next nor Old"
+					return out
+				}
+				managedRunData = pdata
 			}
 		}
-		web, ok := verifiedVaultWeb(dir, p, uid, keys)
+		web, ok := map[string]string(nil), false
+		if managedExternal {
+			// Verify signature/manifest against the actual running ELF bytes
+			// (which matched p.SHA above), not the vault/panel copy.
+			w, werr := p.check(keys, managedRunData, "0.0.0", "arm64")
+			if werr == nil {
+				web, ok = w, true
+			}
+		} else {
+			web, ok = verifiedVaultWeb(dir, p, uid, keys)
+		}
 		if !ok {
 			out.Restricted = false
 			out.Reason = "vault panel signature/size/identity verification failed"
@@ -357,6 +378,41 @@ func readPanelBounded(dir *os.File, name string, perm uint32, uid uint32) ([]byt
 		return nil, "", ErrUnsafeFS
 	}
 	return data, shaHex, nil
+}
+
+// managedELFCandidatePaths lists candidate live/installed panel ELF locations
+// checked (in order) to measure the actual running/installed ELF sha256 in
+// managed mode. Overridable in unit tests to point at fixture ELF files.
+var managedELFCandidatePaths = []string{"/proc/self/exe", "/usr/bin/daepulse"}
+
+// readManagedRunningELF reads the first candidate whose sha256 equals s.Next.SHA
+// or s.Old.SHA. If none matches a known proof sha, returns the first readable
+// candidate's data+sha (caller rejects mismatch) or an error when unreadable.
+func readManagedRunningELF(s record) ([]byte, string, error) {
+	var firstData []byte
+	var firstSHA string
+	for _, path := range managedELFCandidatePaths {
+		f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
+		if err != nil {
+			continue
+		}
+		b, rerr := io.ReadAll(io.LimitReader(f, binaryLimit+1))
+		_ = f.Close()
+		if rerr != nil || len(b) == 0 || int64(len(b)) > binaryLimit {
+			continue
+		}
+		sh := digest(b)
+		if sh == s.Next.SHA || sh == s.Old.SHA {
+			return b, sh, nil
+		}
+		if firstData == nil {
+			firstData, firstSHA = b, sh
+		}
+	}
+	if firstData != nil {
+		return firstData, firstSHA, nil
+	}
+	return nil, "", errors.New("no readable managed ELF candidate")
 }
 
 func verifiedVaultWeb(dir *os.File, p proof, uid uint32, keys []ed25519.PublicKey) (map[string]string, bool) {

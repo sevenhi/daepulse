@@ -6,6 +6,7 @@ import (
 	"errors"
 	"reflect"
 	"slices"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -18,6 +19,46 @@ var deferred = errors.New("recovery handed to later supervisor")
 // vault `panel` file — so its /proc/<pid>/exe inode is the on-disk target inode,
 // while s.Live is synchronized to that installed inode. VM harness and test
 // simulations do not implement this interface and keep vault inode == exe inode.
+// managedHandoffPending tracks machines whose verifyLive durably persisted an
+// open terminal phase and must perform managedRestartHandoff AFTER the caller
+// releases vault LOCK_EX (never synchronously inside the flock-held section,
+// which would deadlock the restarted panel's startup barrier / state.Open).
+var managedHandoffPending sync.Map // map[*machine]string (end phase)
+
+func (m *machine) deferManagedHandoff(end phase) {
+	if _, ok := m.env.(managedPanelLifecycle); ok {
+		managedHandoffPending.Store(m, string(end))
+	}
+}
+
+func (m *machine) runPendingManagedHandoffPeek() (string, bool) {
+	v, ok := managedHandoffPending.Load(m)
+	if !ok {
+		return "", false
+	}
+	s, _ := v.(string)
+	return s, true
+}
+
+// runPendingManagedHandoff executes a deferred managed handoff. Caller MUST NOT
+// hold vault LOCK_EX. Returns true when a handoff was pending (so callers such
+// as RecoverInFlight do not spin after a handoff error/success).
+func (m *machine) runPendingManagedHandoff() (bool, error) {
+	_, ok := managedHandoffPending.LoadAndDelete(m)
+	if !ok {
+		return false, nil
+	}
+	ml, ok := m.env.(managedPanelLifecycle)
+	if !ok {
+		return true, nil
+	}
+	if err := ml.managedRestartHandoff(); err != nil {
+		return true, err
+	}
+	m.gate.release()
+	return true, nil
+}
+
 type managedPanelLifecycle interface {
 	managedPanelExeID() (fileID, bool) // current on-disk managed binary inode (stat, no symlink follow)
 	managedDiskSHAOK(proofSHA string) bool
@@ -193,7 +234,27 @@ func (m *machine) execute(a ack) error {
 	if e != nil {
 		return e
 	}
-	defer l.Close()
+	locked := true
+	defer func() {
+		if locked {
+			_ = l.Close()
+		}
+	}()
+	execErr := m.executeLocked(a)
+	if _, ok := m.env.(managedPanelLifecycle); ok {
+		if _, pend := m.runPendingManagedHandoffPeek(); pend {
+			// Release vault LOCK_EX BEFORE controlled procd restart handoff.
+			_ = l.Close()
+			locked = false
+			if _, herr := m.runPendingManagedHandoff(); herr != nil {
+				return herr
+			}
+		}
+	}
+	return execErr
+}
+
+func (m *machine) executeLocked(a ack) error {
 	s, e := m.v.load()
 	if e != nil || s.Phase != armed || s.Attempts != 0 || s.Worker != a.Worker || s.Job != a.Job || s.Nonce != a.Nonce || !m.ackOK(s, a.Worker) || !m.env.upgrader(a.Worker) {
 		return denied
@@ -354,13 +415,15 @@ func (m *machine) verifyLive(s *record, old bool, end phase) error {
 				if e = m.finish(s, end); e != nil {
 					return e
 				}
-				if ml, ok := m.env.(managedPanelLifecycle); ok {
+				if _, managed := m.env.(managedPanelLifecycle); managed {
 					// Open terminal phase is durably persisted above (finish ->
-					// persist(end)); now hand off from restricted verification
-					// mode to normal business routes via controlled procd restart.
-					if rerr := ml.managedRestartHandoff(); rerr != nil {
-						return rerr
-					}
+					// persist(end)), but the caller still holds vault LOCK_EX.
+					// Defer managedRestartHandoff to the outer lock-free boundary
+					// (execute / recover / stepRecoverOnce after unlock) so the
+					// restarted panel's startup barrier can acquire LOCK_SH and
+					// open normal business routes without cross-process deadlock.
+					m.deferManagedHandoff(end)
+					return nil
 				}
 				m.gate.release()
 				return nil
@@ -567,8 +630,25 @@ func (m *machine) recover(job string, x executor) error {
 	if e != nil {
 		return e
 	}
-	defer l.Close()
-	return m.recoverUnderLock(job, x)
+	locked := true
+	defer func() {
+		if locked {
+			_ = l.Close()
+		}
+	}()
+	rerr := m.recoverUnderLock(job, x)
+	if _, ok := m.env.(managedPanelLifecycle); ok {
+		if pv, _ := managedHandoffPending.Load(m); pv != nil {
+			// Release vault LOCK_EX before running managed restart handoff.
+			_ = l.Close()
+			locked = false
+			_, herr := m.runPendingManagedHandoff()
+			if rerr == nil || errors.Is(rerr, deferred) || errors.Is(rerr, busy) {
+				return herr
+			}
+		}
+	}
+	return rerr
 }
 
 // recoverUnderLock runs the recover state transition with the caller ALREADY

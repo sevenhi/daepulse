@@ -129,6 +129,14 @@ func TestManagedVerifyLiveRestartHandoffAndIdlePersist(t *testing.T) {
 	if err := m.verifyLive(&rec, false, complete); err != nil {
 		t.Fatalf("managed verifyLive must succeed: %v", err)
 	}
+	// Handoff must NOT run while caller still holds vault lock — run it now
+	// explicitly outside the lock via runPendingManagedHandoff.
+	if env.restartCalls != 0 {
+		t.Fatalf("handoff must NOT run synchronously inside verifyLive before lock release, got %d calls", env.restartCalls)
+	}
+	if ran, herr := m.runPendingManagedHandoff(); herr != nil || !ran {
+		t.Fatalf("post-unlock runPendingManagedHandoff: ran=%v err=%v", ran, herr)
+	}
 	if env.restartCalls != 1 {
 		t.Fatalf("expected exactly 1 managed procd restart handoff, got %d", env.restartCalls)
 	}
@@ -155,7 +163,10 @@ func TestManagedRestartFailureReturnsErrorNotFakeSuccess(t *testing.T) {
 		managedID:  fileID{Dev: 99, Ino: 888888}, v: v, failRestart: true,
 	}
 	m := &machine{recoveryKeys: []ed25519.PublicKey{pub}, keys: []ed25519.PublicKey{pub}, v: v, arch: "arm64", env: env, gate: gate{}}
-	err := m.verifyLive(&rec, false, complete)
+	if err := m.verifyLive(&rec, false, complete); err != nil {
+		t.Fatalf("verifyLive itself must succeed before handoff: %v", err)
+	}
+	_, err := m.runPendingManagedHandoff()
 	if err == nil || !strings.Contains(err.Error(), "restart failure") {
 		t.Fatalf("restart handoff failure must be returned as error (not nil success), got %v", err)
 	}
@@ -289,11 +300,11 @@ func TestProdFiveDetailRegressions(t *testing.T) {
 			t.Fatalf("127.0.0.1 target IP match must find ONLY the 127.0.0.1 socket inode (not 127.0.0.2), got %v", gotLoop1)
 		}
 		gotAny, err := e.tcpInodesForTarget(port, nil)
-		if err != nil || len(gotAny) < 2 {
-			t.Fatalf("nil target IP (port-only) should find both listeners, got %v err=%v", gotAny, err)
+		if err == nil || len(gotAny) != 0 {
+			t.Fatalf("nil target IP must fail closed (never port-only match), got %v err=%v", gotAny, err)
 		}
 		// Wildcard 0.0.0.0 listener matches specific target IP:
-		l3, err3 := net.Listen("tcp", fmt.Sprintf("0.0.0.0:%d", port+1))
+		l3, err3 := net.Listen("tcp4", fmt.Sprintf("0.0.0.0:%d", port+1))
 		if err3 == nil {
 			defer l3.Close()
 			gotWild, _ := e.tcpInodesForTarget(port+1, net.ParseIP("127.0.0.1"))
@@ -323,6 +334,11 @@ func TestManagedProbeVaultRestrictedExpectedMatchesLiveELF(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer d.Close()
+	elfPath := filepath.Join(t.TempDir(), "daepulse-installed")
+	os.WriteFile(elfPath, data, 0755)
+	origPaths := managedELFCandidatePaths
+	managedELFCandidatePaths = []string{elfPath}
+	defer func() { managedELFCandidatePaths = origPaths }()
 	p := inspectVaultReadOnlyWithKeys(d, []ed25519.PublicKey{pub})
 	if !p.Restricted || p.ExpectedPanel != nextPr.SHA {
 		t.Fatalf("managed verifying probe must select proof matching installed ELF sha (%s), got %+v", nextPr.SHA, p)

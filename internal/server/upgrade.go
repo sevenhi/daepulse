@@ -268,6 +268,12 @@ func (a *upgradeAPI) serve(w http.ResponseWriter, r *http.Request, action string
 		return
 	}
 	if action == "status" {
+		if a.journal != nil {
+			if serr := a.journal.syncManualLockWithVault(); serr != nil {
+				upgradeError(w, 503, "ERR_OPERATION_UNKNOWN")
+				return
+			}
+		}
 		writeJSON(w, 200, a.snapshot(r.URL.Query().Get("job_id")))
 		return
 	}
@@ -303,6 +309,15 @@ func (a *upgradeAPI) serve(w http.ResponseWriter, r *http.Request, action string
 	if !opaqueID.MatchString(job) || len(r.Header.Values("X-Operation-ID")) != 1 {
 		upgradeError(w, 400, "ERR_OPERATION_ID")
 		return
+	}
+	// Attempt journal manual-lock reconciliation BEFORE evaluating 423: when
+	// vault is clean idle and clearManualLock persist fails (EIO), respond 503
+	// (ERR_OPERATION_UNKNOWN) — never mask the persist failure as 423/409.
+	if a.journal != nil {
+		if serr := a.journal.syncManualLockWithVault(); serr != nil {
+			upgradeError(w, 503, "ERR_OPERATION_UNKNOWN")
+			return
+		}
 	}
 	view := a.snapshot("")
 	if view.Phase == "failed_manual_required" || view.Phase == "unknown" || a.journal == nil {

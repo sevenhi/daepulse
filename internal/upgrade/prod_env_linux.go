@@ -72,25 +72,36 @@ func parseProcHexIP(s string) (net.IP, error) {
 	return nil, fmt.Errorf("bad hex IP length %d", len(s))
 }
 
+// targetIPMatches matches a socket's local IP against the target IP within the
+// SAME address family (strict family rule, no cross-family wildcard folding):
+//   - wantIP == nil or localIP == nil -> false (unknown target fails closed).
+//   - IPv4 target: only IPv4 sockets match; 0.0.0.0 wildcard matches IPv4 only.
+//   - IPv6 target: only IPv6 sockets match; :: wildcard matches IPv6 only.
+//     (IPv4-mapped IPv6 listeners on dual-stack sockets are matched via To4()
+//     equivalence when wantIP is IPv4, never treating native IPv6 :: as IPv4.)
 func targetIPMatches(localIP, wantIP net.IP) bool {
-	if wantIP == nil {
-		return true
-	}
-	if localIP == nil {
+	if wantIP == nil || localIP == nil {
 		return false
 	}
-	if localIP.IsUnspecified() { // 0.0.0.0 or :: wildcard listener covers wantIP
-		return true
+	l4, w4 := localIP.To4(), wantIP.To4()
+	if w4 != nil {
+		if l4 == nil {
+			return false
+		}
+		return l4.IsUnspecified() || l4.Equal(w4)
 	}
-	return localIP.Equal(wantIP)
+	if l4 != nil {
+		return false
+	}
+	return localIP.IsUnspecified() || localIP.Equal(wantIP)
 }
 
 func (e *prodRecoverEnv) tcpInodesForTarget(port int, wantIP net.IP) ([]uint64, error) {
+	if wantIP == nil {
+		return nil, fmt.Errorf("target IP unknown (nil): refusing port-only socket match")
+	}
 	if prodTCPInodesTargetHook != nil {
 		return prodTCPInodesTargetHook(port, wantIP)
-	}
-	if wantIP == nil {
-		return prodTCPInodesStrict(port)
 	}
 	if port <= 0 || port > 65535 {
 		return nil, fmt.Errorf("invalid target port %d", port)
@@ -441,10 +452,12 @@ func (e *prodRecoverEnv) probeAlive(p process) (bool, error) {
 	return cur.Ticks == p.Ticks && cur.Boot == bid, nil
 }
 
-// alive implements environment.alive. On probe EIO (indeterminate liveness) it
-// fails closed by returning TRUE (treat as not-dead) and recording probeErr so
-// recovery/start never proceeds on a falsely-assumed-dead process. Genuine
-// ENOENT/ESRCH absence returns false.
+// alive implements environment.alive for DEATH/BUSY adjudication (deciding
+// whether an old worker/panel process may be treated as gone). On probe EIO
+// (indeterminate liveness) it fails closed by returning TRUE (NOT confirmed
+// dead) and recording probeErr so recovery/stop never proceeds on a
+// falsely-assumed-dead process. Genuine ENOENT/ESRCH absence returns false.
+// NEVER use alive() for positive health/readiness — use confirmedAlive(p).
 func (e *prodRecoverEnv) alive(p process) bool {
 	ok, err := e.probeAlive(p)
 	if err != nil {
@@ -456,6 +469,14 @@ func (e *prodRecoverEnv) alive(p process) bool {
 	return ok
 }
 
+// confirmedAlive is the POSITIVE liveness check: true ONLY when the process
+// probe succeeded (err == nil) AND the exact process instance (PID + start
+// ticks + boot_id) is alive. Probe EIO/EPERM/boot_id errors always return false.
+func (e *prodRecoverEnv) confirmedAlive(p process) bool {
+	ok, err := e.probeAlive(p)
+	return err == nil && ok
+}
+
 func (e *prodRecoverEnv) clearProbeErr() {
 	e.mu.Lock()
 	e.probeErr = nil
@@ -465,7 +486,7 @@ func (e *prodRecoverEnv) clearProbeErr() {
 // upgrader verifies executor is alive AND its executable inode (via direct
 // stat("/proc/<pid>/exe")) matches e.paths.Upgrader inode. Never readlink path.
 func (e *prodRecoverEnv) upgrader(x executor) bool {
-	if !x.valid() || !e.alive(x.Proc) {
+	if !x.valid() || !e.confirmedAlive(x.Proc) {
 		return false
 	}
 	return exeInodeMatches(int(x.Proc.PID), e.paths.Upgrader)
@@ -638,8 +659,13 @@ func (e *prodRecoverEnv) ensureInitForwardsConfigArgs() error {
 }
 
 // managedRestartHandoff restarts procd service /etc/init.d/daepulse AFTER the
-// open terminal phase (completed/rolled_back/idle) was durably saved, so the
-// daemon exits restricted verification handler and serves normal routes.
+// open terminal phase (completed/rolled/idle) was durably saved AND the caller
+// released vault LOCK_EX, so the daemon exits restricted verification handler
+// and serves normal business routes. Verifies: (1) procd running, (2) real live
+// process (confirmedAlive, never EIO-as-alive), (3) /api/health 200 whose JSON
+// does NOT report restricted:true, and (4) anonymous business endpoint
+// /api/overview returns 401 (normal router auth boundary, NOT restricted
+// barrier's restricted-mode route policy / closed barrier).
 func (e *prodRecoverEnv) managedRestartHandoff() error {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -656,9 +682,22 @@ func (e *prodRecoverEnv) managedRestartHandoff() error {
 			return fmt.Errorf("post-restart procd query failed: %w", rerr)
 		}
 		if running {
-			if pr, _, ok := e.findPanelProcess(listenPort(e.listen)); ok && e.alive(pr) {
+			if pr, _, ok := e.findPanelProcess(listenPort(e.listen)); ok && e.confirmedAlive(pr) {
 				r := e.getHTTP("/api/health")
-				if r.Code == 200 {
+				if r.Code == 200 && !isRestrictedHealthBody(r.Body) {
+					// Normal server router serves anonymous business endpoints
+					// with 401 auth challenge; restricted verification handler
+					// also returns 401, so additionally confirm /api/health is a
+					// normal (non-restricted-flagged) health response and that
+					// lock contention barrier is gone via optional hook check.
+					bizOK := managedBusinessRoutesNormal(e)
+					if managedNormalBusinessProbeHook != nil {
+						bizOK = managedNormalBusinessProbeHook(e)
+					}
+					if !bizOK {
+						time.Sleep(150 * time.Millisecond)
+						continue
+					}
 					e.mu.Lock()
 					e.inst = pr
 					e.mu.Unlock()
@@ -671,20 +710,62 @@ func (e *prodRecoverEnv) managedRestartHandoff() error {
 	return errors.New("post-restart managed panel not healthy in normal serving mode")
 }
 
+// isRestrictedHealthBody reports whether a /api/health response JSON explicitly
+// marks restricted:true (or restricted truthy non-false). Missing field or
+// explicit false is non-restricted (normal daemon health response).
+func isRestrictedHealthBody(body []byte) bool {
+	if len(body) == 0 {
+		return true
+	}
+	var m map[string]any
+	if err := json.Unmarshal(body, &m); err != nil {
+		return true
+	}
+	v, present := m["restricted"]
+	if !present {
+		return false
+	}
+	b, ok := v.(bool)
+	return !ok || b
+}
+
+// managedNormalBusinessProbeHook (tests only) verifies normal business routes
+// beyond /api/health. When nil, managedBusinessRoutesNormal runs.
+var managedNormalBusinessProbeHook func(*prodRecoverEnv) bool
+
+// managedBusinessRoutesNormal probes anonymous read-only business endpoints.
+// Normal panel router challenges anonymous access with 401 {"detail":...},
+// whereas the restricted startup barrier rejects non-whitelisted API paths
+// with 401 {"error_code":"ERR_BARRIER_AUTH_REQUIRED"} (or health-only 401).
+// Seeing a business 401 WITHOUT the ERR_BARRIER_* prefix confirms normal routes.
+func managedBusinessRoutesNormal(e *prodRecoverEnv) bool {
+	for _, p := range []string{"/api/overview", "/api/system/updates"} {
+		r := e.getHTTP(p)
+		if r.Code != 401 || bytes.Contains(r.Body, []byte("ERR_BARRIER_")) {
+			return false
+		}
+	}
+	return true
+}
+
 // procdPanelCommandArgs builds the panel argv aligned with deploy/openwrt/daepulse.init
 // and scripts/install.sh procd command line:
 //   - deploy/openwrt/daepulse.init runs: "$BIN" -addr "$ADDR" -data-dir "$DATA_DIR"
 //   - install.sh procd command runs:     "$PROG" -config "$CONF"
 //
-// Both flags -addr / -data-dir / -config are real cmd/daepulse flags. DAEPULSE_CONFIG
-// environment is NEVER relied upon (procd scrubs caller env by default). The
-// effective listen address (-addr) is the verified explicit config.yaml listen so
-// any init-script hardcoded default cannot override a non-default yaml port.
+// Only flags actually defined by cmd/daepulse/main.go flag.Parse (-config,
+// -addr, -data-dir) are ever emitted, and only with non-empty verified values
+// (never an empty/phantom flag value). DAEPULSE_CONFIG env is NEVER relied upon.
 func (e *prodRecoverEnv) procdPanelCommandArgs() []string {
-	args := []string{"-addr", e.listen, "-data-dir", e.dataDir}
-	if e.configPath != "" {
-		// Include -config explicitly so procd child loads the exact verified YAML.
-		args = append([]string{"-config", e.configPath}, args...)
+	args := make([]string, 0, 6)
+	if strings.TrimSpace(e.configPath) != "" {
+		args = append(args, "-config", e.configPath)
+	}
+	if strings.TrimSpace(e.listen) != "" {
+		args = append(args, "-addr", e.listen)
+	}
+	if strings.TrimSpace(e.dataDir) != "" {
+		args = append(args, "-data-dir", e.dataDir)
 	}
 	return args
 }
@@ -975,11 +1056,15 @@ func (e *prodRecoverEnv) findDaeProcess() (process, bool) {
 	if uerr != nil {
 		return process{}, false
 	}
-	wantIP := net.ParseIP(u.Hostname()) // nil for hostnames -> only port matched, or resolve:
+	wantIP := net.ParseIP(u.Hostname())
 	if wantIP == nil {
-		if ips, rerr := net.LookupIP(u.Hostname()); rerr == nil && len(ips) > 0 {
-			wantIP = ips[0]
+		ips, rerr := net.LookupIP(u.Hostname())
+		if rerr != nil || len(ips) == 0 {
+			// DNS failure / unknown target IP: fail closed, NEVER fall back to
+			// matching a foreign listener by port alone.
+			return process{}, false
 		}
+		wantIP = ips[0]
 	}
 	inodes, err := e.tcpInodesForTarget(port, wantIP)
 	if err != nil || len(inodes) == 0 {
@@ -1061,7 +1146,7 @@ func (e *prodRecoverEnv) daeProbe() bool {
 	if resp.StatusCode != 200 || rerr != nil || !validDAEVersionBody(b) {
 		return false
 	}
-	return e.alive(daeProc)
+	return e.confirmedAlive(daeProc)
 }
 
 func (e *prodRecoverEnv) baseline() (baseline, bool) {

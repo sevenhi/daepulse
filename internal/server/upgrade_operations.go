@@ -284,10 +284,20 @@ func (s *operationStore) clearStuckPreparing(id string) error {
 func (s *operationStore) clearManualLock() error {
 	var phaseGuardErr error
 	_, err := s.update(func(o *operations) bool {
-		changed := false
+		hasManual := false
+		for _, ph := range o.Phases {
+			if ph == "failed_manual_required" {
+				hasManual = true
+				break
+			}
+		}
+		if !hasManual {
+			// No manual lock to clear: idempotent no-op even when a normal
+			// `preparing` or terminal entries exist (never touch `preparing`).
+			return false
+		}
 		for id, ph := range o.Phases {
 			if ph == "failed_manual_required" {
-				changed = true
 				continue
 			}
 			if !finished(ph) && ph != "idle" {
@@ -295,9 +305,6 @@ func (s *operationStore) clearManualLock() error {
 				phaseGuardErr = fmt.Errorf("refusing clearManualLock: operation %s in non-terminal phase %s", id, ph)
 				return false
 			}
-		}
-		if !changed {
-			return false
 		}
 		for id, ph := range o.Phases {
 			if ph == "failed_manual_required" {
