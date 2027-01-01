@@ -211,8 +211,8 @@ func allowed(signed bool) map[string]int64 {
 	}
 	return m
 }
-func load(dir string, signed bool) files {
-	a := allowed(signed)
+func load(dir string, signed bool) files { return loadWith(dir, allowed(signed)) }
+func loadWith(dir string, a map[string]int64) files {
 	entries := must(os.ReadDir(dir))
 	check(len(entries) == len(a), "file count")
 	f := files{}
@@ -223,7 +223,8 @@ func load(dir string, signed bool) files {
 	}
 	return f
 }
-func unpack(raw []byte, expected string) files {
+func unpack(raw []byte, expected string) files { return unpackWith(raw, expected, allowed(false)) }
+func unpackWith(raw []byte, expected string, a map[string]int64) files {
 	check(hash(raw) == expected, "archive digest")
 	// A bounded central directory prevents allocation of millions of entries
 	// before archive/zip can return its file list. Accept single-disk ZIP and ZIP64.
@@ -241,14 +242,15 @@ func unpack(raw []byte, expected string) files {
 		pos -= 76
 		trailer := raw[pos : pos+56]
 		check(u32(locator) == 0x07064b50 && u32(locator[4:]) == 0 && u64(locator[8:]) == pos && u32(locator[16:]) == 1, "zip64 locator")
-		check(u32(trailer) == 0x06064b50 && u64(trailer[4:]) == 44 && u64(trailer[16:]) == 0 && u64(trailer[24:]) == 4 && u64(trailer[32:]) == 4, "zip64 entries")
+		count := uint64(len(a))
+		check(u32(trailer) == 0x06064b50 && u64(trailer[4:]) == 44 && u64(trailer[16:]) == 0 && u64(trailer[24:]) == count && u64(trailer[32:]) == count, "zip64 entries")
 		size, offset = u64(trailer[40:]), u64(trailer[48:])
 	} else {
-		check(u16(end[8:]) == 4 && u16(end[10:]) == 4, "zip entries")
+		count := uint16(len(a))
+		check(u16(end[8:]) == count && u16(end[10:]) == count, "zip entries")
 	}
 	check(size <= 64<<10 && offset <= pos && pos-offset == size, "zip directory")
 	z := must(zip.NewReader(bytes.NewReader(raw), int64(len(raw))))
-	a := allowed(false)
 	check(len(z.File) == len(a), "zip count")
 	f := files{}
 	for _, entry := range z.File {
@@ -261,13 +263,7 @@ func unpack(raw []byte, expected string) files {
 	}
 	return f
 }
-func sign(f files, tag, commit, path string, pub ed25519.PublicKey) []byte {
-	validate(f, tag, commit)
-	m := must(upgrade.ParseRelease(f[manifest], tag))
-	check(hash(pub) == m.KeyID && len(pub) == 32, "independent key")
-	// The cold checkout and its build inputs are reviewed independently of the bundle.
-	check(strings.TrimSpace(git("rev-parse", "HEAD")) == commit && git("status", "--porcelain") == "", "cold checkout")
-	check(maps.Equal(dist("internal/web/dist").fingerprints(), m.Web), "cold web build")
+func readSeed(path string) []byte {
 	var seed []byte
 	if path == "-" {
 		seed = read(os.Stdin, 32)
@@ -280,13 +276,26 @@ func sign(f files, tag, commit, path string, pub ed25519.PublicKey) []byte {
 		check(os.SameFile(st, actual) && actual.Mode() == 0600, "seed changed")
 		seed = read(input, 32)
 	}
-	defer clear(seed)
+	return seed
+}
+func signWithSeed(f files, tag, commit string, seed []byte, pub ed25519.PublicKey) []byte {
+	validate(f, tag, commit)
+	m := must(upgrade.ParseRelease(f[manifest], tag))
+	check(hash(pub) == m.KeyID && len(pub) == 32, "independent key")
+	// The cold checkout and its build inputs are reviewed independently of the bundle.
+	check(strings.TrimSpace(git("rev-parse", "HEAD")) == commit && git("status", "--porcelain") == "", "cold checkout")
+	check(maps.Equal(dist("internal/web/dist").fingerprints(), m.Web), "cold web build")
 	check(len(seed) == 32, "seed length")
 	key := ed25519.NewKeyFromSeed(seed)
 	defer clear(key)
 	sig := ed25519.Sign(key, f[manifest])
 	check(ed25519.Verify(pub, f[manifest], sig), "self verification")
 	return sig
+}
+func sign(f files, tag, commit, path string, pub ed25519.PublicKey) []byte {
+	seed := readSeed(path)
+	defer clear(seed)
+	return signWithSeed(f, tag, commit, seed, pub)
 }
 func verify(f files, tag, commit string) {
 	done(upgrade.VerifyRelease(f[manifest], f[signature], tag))
@@ -300,10 +309,14 @@ func main() {
 		}
 	}()
 	a := os.Args[1:]
-	check(len(a) >= 4, "command dir tag commit [arguments]")
-	dir, tag, commit := a[1], a[2], a[3]
+	check(len(a) >= 1, "command")
+	legacy := func() (string, string, string) {
+		check(len(a) >= 4, "command dir tag commit [arguments]")
+		return a[1], a[2], a[3]
+	}
 	switch a[0] {
 	case "prepare", "finalize":
+		dir, tag, commit := legacy()
 		env := os.Getenv
 		event(a[0], env("GITHUB_EVENT_NAME"), env("GITHUB_REF"), env("GITHUB_REPOSITORY"), tag, env("GITHUB_RUN_ATTEMPT"))
 		guard(tag, commit)
@@ -313,31 +326,69 @@ func main() {
 			finalize(tag, commit, verify)
 		}
 	case "assert-and-manifest":
-		generate(dir, tag, commit, a[4])
+		check(len(a) >= 5, "unexpected arguments")
+		generate(a[1], a[2], a[3], a[4])
 	case "verify-artifact-bundle":
+		check(len(a) >= 6, "unexpected arguments")
 		f := unpack(file(a[4], 140<<20), a[5])
-		validate(f, tag, commit)
-		done(os.Mkdir(dir, 0700))
+		validate(f, a[2], a[3])
+		done(os.Mkdir(a[1], 0700))
 		for k, b := range f {
-			write(filepath.Join(dir, k), b)
+			write(filepath.Join(a[1], k), b)
 		}
 	case "inventory":
+		check(len(a) >= 7, "unexpected arguments")
 		var r release
 		done(json.Unmarshal(file(a[4], 1<<20), &r))
-		unique([]release{r}, tag, commit, number(a[5]))
+		unique([]release{r}, a[2], a[3], number(a[5]))
 		m := inventory(r, false)
-		f := load(dir, false)
-		validate(f, tag, commit)
+		f := load(a[1], false)
+		validate(f, a[2], a[3])
 		for k, x := range m {
 			check(x.Digest == "sha256:"+hash(f[k]) && x.Size == int64(len(f[k])), "draft asset mismatch")
 		}
-		check(prepareReceipt(tag, commit, r.ID, hash(f[manifest]), inventoryHash(m)) == a[6], "prepare receipt")
+		check(prepareReceipt(a[2], a[3], r.ID, hash(f[manifest]), inventoryHash(m)) == a[6], "prepare receipt")
 		fmt.Println("prepare receipt confirmed")
 	case "sign-offline":
-		write(filepath.Join(dir, signature), sign(load(dir, false), tag, commit, a[4], file(a[5], 32)))
+		check(len(a) >= 6, "unexpected arguments")
+		write(filepath.Join(a[1], signature), sign(load(a[1], false), a[2], a[3], a[4], file(a[5], 32)))
 	case "verify-release":
 		check(len(a) == 4, "unexpected arguments")
-		verify(load(dir, true), tag, commit)
+		verify(load(a[1], true), a[2], a[3])
+	case "prepare-13":
+		check(len(a) == 4, "unexpected arguments")
+		env := os.Getenv
+		event("prepare", env("GITHUB_EVENT_NAME"), env("GITHUB_REF"), env("GITHUB_REPOSITORY"), a[2], env("GITHUB_RUN_ATTEMPT"))
+		guard(a[2], a[3])
+		prepare13(a[1], a[2], a[3], validateBuild13)
+	case "finalize-13":
+		check(len(a) == 4, "unexpected arguments")
+		finalize13(a[2], a[3], verifyRelease13Production)
+	case "verify-artifact-bundle-13":
+		check(len(a) == 6, "unexpected arguments")
+		verifyArtifactBundle13(a[1], a[2], a[3], a[4], a[5])
+	case "verify-release-13":
+		check(len(a) == 4, "unexpected arguments")
+		verifyRelease13Production(load13(a[1]), a[2], a[3])
+	case "upload-return-13":
+		check(len(a) == 5, "unexpected arguments")
+		guard(a[2], a[3])
+		uploadReturn13(a[1], a[4], a[2], a[3], validateBuild13, verifyRelease13Production)
+	case "receipt-internal":
+		check(len(a) == 5, "unexpected arguments")
+		generateInternalReceipt(a[1], a[2], a[3], a[4])
+	case "prepare-recovery-auth":
+		check(len(a) == 6, "unexpected arguments")
+		prepareRecoveryAuth(a[1], a[2], a[3], a[4], a[5], validateBuild13)
+	case "prepare-first-install-manifest":
+		check(len(a) == 6, "unexpected arguments")
+		prepareFirstInstallManifest(a[1], a[2], a[3], a[4], a[5], validateBuild13)
+	case "sign-recovery-offline":
+		check(len(a) == 4, "unexpected arguments")
+		signRecoveryOffline(a[1], a[2], a[3])
+	case "sign-p-offline":
+		check(len(a) == 8, "unexpected arguments")
+		signPOffline(a[1], a[2], a[3], a[4], a[5], a[6], a[7], validateBuild13)
 	default:
 		panic("command")
 	}

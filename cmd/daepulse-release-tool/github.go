@@ -103,8 +103,8 @@ func snapshot(tag, commit string, id int64) release {
 	}
 	return r
 }
-func inventory(r release, signed bool) map[string]assetInfo {
-	a := allowed(signed)
+func inventory(r release, signed bool) map[string]assetInfo { return inventoryWith(r, allowed(signed)) }
+func inventoryWith(r release, a map[string]int64) map[string]assetInfo {
 	m := map[string]assetInfo{}
 	ids := map[int64]bool{}
 	for _, x := range r.Assets {
