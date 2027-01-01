@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
@@ -20,12 +21,62 @@ import (
 const tag = "v1.0.0"
 const current = "0.3.0"
 
-func TestAdmission(t *testing.T) {
-	if _, e := Fetch(context.Background(), tag, current); e != ErrDisabled {
-		t.Fatal(e)
+func TestProductionTrustAnchor(t *testing.T) {
+	const wantKeyID = "cb56dab67cecfd15eb1ffacba37ac6f495d2784083219f506c60730575d3a4fc"
+	keys := productionKeys()
+	if len(keys) != 1 || len(keys[0]) != ed25519.PublicKeySize {
+		t.Fatalf("production keys length mismatch: %d", len(keys))
 	}
-	if _, e := ReverifyBeforeStop(Bundle{}, tag, current); e != ErrDisabled {
-		t.Fatal(e)
+	if digest(keys[0]) != wantKeyID {
+		t.Fatalf("production key id mismatch: %s", digest(keys[0]))
+	}
+	if !TrustAnchorConfigured() {
+		t.Fatal("production trust anchor must be configured")
+	}
+
+	entry := `{"name":"app","os":"linux","arch":"amd64","size":1,"sha256":"` + strings.Repeat("a", 64) + `"}`
+	// Unknown key_id must be rejected even with a valid self-consistent signature.
+	unknownPub, unknownPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unknownRaw := []byte(`{"key_id":"` + digest(unknownPub) + `","schema_version":1,"repo":"sevenhi/daepulse","version":"1.0.0","tag":"` + tag + `","published_at":"2026-12-01T00:00:00Z","commit":"` + strings.Repeat("b", 40) + `","assets":[` + entry + `]}`)
+	unknownSig := ed25519.Sign(unknownPriv, unknownRaw)
+	if _, _, e := verify(keys, unknownRaw, unknownSig, tag, current, "amd64"); e == nil || e == ErrDisabled {
+		t.Fatalf("unknown key_id must be hard-rejected, got %v", e)
+	}
+	if e := VerifyRelease(unknownRaw, unknownSig, tag); e == nil || e == ErrDisabled {
+		t.Fatalf("VerifyRelease unknown key_id must be hard-rejected, got %v", e)
+	}
+
+	// Declaring the production key_id but signing with an unrelated key must fail.
+	_, wrongPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	forgedRaw := []byte(strings.Replace(string(unknownRaw), digest(unknownPub), wantKeyID, 1))
+	forgedSig := ed25519.Sign(wrongPriv, forgedRaw)
+	if _, _, e := verify(keys, forgedRaw, forgedSig, tag, current, "amd64"); e == nil || e == ErrDisabled {
+		t.Fatalf("wrong signing key must be hard-rejected, got %v", e)
+	}
+	if e := VerifyRelease(forgedRaw, forgedSig, tag); e == nil || e == ErrDisabled {
+		t.Fatalf("VerifyRelease wrong signing key must be hard-rejected, got %v", e)
+	}
+
+	// An empty trust table must still preserve the disabled-anchor branch.
+	if _, _, e := verify(nil, forgedRaw, forgedSig, tag, current, "amd64"); e != ErrDisabled {
+		t.Fatalf("empty trust table must return ErrDisabled, got %v", e)
+	}
+}
+
+func TestAdmission(t *testing.T) {
+	// Production trust anchor is now embedded: admission of an unsigned/empty
+	// bundle must fail with a verification error, never ErrDisabled.
+	if _, e := ReverifyBeforeStop(Bundle{}, tag, current); e == nil || e == ErrDisabled {
+		t.Fatalf("empty bundle must fail signature verification, got %v", e)
+	}
+	if _, e := fetch(context.Background(), nil, nil, tag, current, "linux", "amd64"); e != ErrDisabled {
+		t.Fatalf("nil trust table must remain disabled, got %v", e)
 	}
 	for _, p := range [][2]string{{"1.0.0", "1.0.0-rc.2"}, {"1.0.0-rc.10", "1.0.0-rc.2"}, {"1.0.0-a", "1.0.0-9"}, {"1.0.0-a.b", "1.0.0-a"}} {
 		if !newer(p[0], p[1]) || newer(p[1], p[0]) {
