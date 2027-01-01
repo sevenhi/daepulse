@@ -156,7 +156,7 @@ func (v *vault) remove(name string, id fileID, mode uint32) error {
 // This deadline is published before preparing and remains readable through
 // every subsequent state/witness transition, including the final rename.
 type deadlineRecord struct {
-	Nonce string
+	Nonce  string
 	Until  time.Time
 	BootID string `json:",omitempty"`
 }
@@ -171,16 +171,12 @@ func (v *vault) deadline() (deadlineRecord, error) {
 	}
 	return d, nil
 }
+
 // leaseBoot returns the boot_id domain bound to s's persisted lease deadline.
-// Empty (untrusted domain) when the durable job-deadline record is missing,
-// corrupt, belongs to a different job nonce, or carries an empty BootID.
-// Note: the monotonic numeric value d.Until can transiently differ from the
-// caller's in-memory snapshot s.BootUntil when another writer rebinds/updates
-// the deadline concurrently; both still belong to the same CLOCK_BOOTTIME
-// coordinate domain. Requiring Until equality here would wrongly report ""
-// (torn BootID) for a valid same-boot record and trigger fail-closed expiry.
-// Untagged builds leave nowBootID()=="" so leaseBoot is never consulted by
-// bootLeaseExpired's untagged branch.
+// Empty (untrusted domain) unless the durable job-deadline record matches BOTH
+// s.Nonce AND s.BootUntil exactly and carries a non-empty BootID. Matching only
+// Nonce would wrongly bind a new boot's BootID (already renamed into
+// job-deadline before a crash) to an old state's pre-crash Until value.
 func (v *vault) leaseBoot(s record) string {
 	if nowBootID() == "" {
 		return ""
@@ -189,21 +185,42 @@ func (v *vault) leaseBoot(s record) string {
 	return leaseBootDomain(d, err == nil, s)
 }
 
-// leaseBootDomain resolves the CLOCK_BOOTTIME domain identifier for record s
-// given its persisted deadline record. Empty string means the persisted record
-// is missing, belongs to a different job nonce, or has an empty/torn BootID;
-// callers must then NEVER compare it against current-boot CLOCK_BOOTTIME.
+// leaseBootDomain enforces strong (Nonce, Until) <-> BootID binding: a deadline
+// record proves the clock domain of an in-memory BootUntil only when Nonce and
+// Until are both identical. Any mismatch (interrupted rebind that wrote the new
+// deadline file before persisting the new state record) returns "" so callers
+// treat the domain as torn/cross-domain and never compare old Until against
+// the new BootID's CLOCK_BOOTTIME values.
 func leaseBootDomain(d deadlineRecord, ok bool, s record) string {
-	if !ok || d.Nonce != s.Nonce {
+	if !ok || d.Nonce != s.Nonce || !d.Until.Equal(s.BootUntil) {
 		return ""
 	}
 	return d.BootID
 }
 
 // rebindDeadline re-anchors the persisted lease deadline to the current boot's
-// monotonic clock (only on a cross-boot_id reboot recovery takeover).
+// monotonic clock. It validates monotonic clock health with a single read
+// BEFORE creating any file so a clock fault produces zero disk writes. It
+// atomically replaces job-deadline and updates s.BootUntil in memory; the
+// caller persists state under the same lock so (Nonce, Until) <-> BootID become
+// consistent once published. If a crash happens between the deadline rename
+// and state persist, leaseBoot's strict Nonce+Until check detects the torn
+// state and triggers a fresh rebind instead of mixing old Until with new BootID.
 func (v *vault) rebindDeadline(s *record, until time.Time) error {
-	d := deadlineRecord{s.Nonce, until, nowBootID()}
+	bid := nowBootID()
+	if bid != "" {
+		// Sample once to verify monotonic clock readability BEFORE creating any
+		// file. An explicit past/unexpired Until (e.g. deadline-inversion test
+		// injection or an already expired lease) is still a legitimate value to
+		// persist; only clock read failure must block disk writes.
+		if _, err := sampleMonoNow(); err != nil {
+			return err
+		}
+		if until.IsZero() {
+			return ErrMonoClockRead
+		}
+	}
+	d := deadlineRecord{s.Nonce, until, bid}
 	raw, _ := json.Marshal(d)
 	tmp := "deadline-" + randomID()
 	if _, err := v.create(tmp, raw, 0600); err != nil {
@@ -213,13 +230,22 @@ func (v *vault) rebindDeadline(s *record, until time.Time) error {
 		return denied
 	}
 	s.BootUntil = until
-	return v.save(*s)
+	return nil
 }
 
 func (v *vault) save(s record) error {
 	return v.saveWithClock(s, nil)
 }
 func (v *vault) saveWithClock(s record, now func() time.Time) error {
+	// Single monotonic clock fault pre-check BEFORE creating tmp state or
+	// pending marker files or touching job-deadline: a clock fault aborts the
+	// persistence attempt with an error and zero filesystem changes. Untagged
+	// builds nowBootID()=="" skip this guard entirely (legacy behavior).
+	if s.Phase != idle {
+		if err := clockFaultGuard(); err != nil {
+			return err
+		}
+	}
 	if s.Phase == preparing {
 		d := deadlineRecord{s.Nonce, s.BootUntil, nowBootID()}
 		if prev, e := v.deadline(); e != nil || prev.Nonce != s.Nonce {
@@ -288,8 +314,24 @@ func (v *vault) saveWithClock(s record, now func() time.Time) error {
 	// Sync can outlast the job even if the watchdog has not polled.
 	// Check the original deadline last, after all blocking verification.
 	// Initialization and closed recovery states need no admission clock.
-	if s.Phase != idle && s.Phase.open() && (now == nil || v.sealed(s) || bootLeaseExpired(now(), v.leaseBoot(s), s.BootUntil)) {
-		return denied
+	// On clock read failure or torn/cross-domain deadline we refuse publication
+	// (return non-nil error) WITHOUT unlinking pending and without rewriting
+	// state/deadline files.
+	if nowBootID() == "" {
+		// Untagged path: exact legacy condition (nowBootID()=="" inside
+		// bootLeaseExpired makes this identical to !now().Before(BootUntil)).
+		if s.Phase != idle && s.Phase.open() && (now == nil || v.sealed(s) || bootLeaseExpired(now(), v.leaseBoot(s), s.BootUntil)) {
+			return denied
+		}
+	} else if s.Phase != idle && s.Phase.open() {
+		if now == nil || v.sealed(s) {
+			return denied
+		}
+		legacyNow := now()
+		_, expired, crossDomain, gerr := clockLeaseGuard(func() time.Time { return legacyNow }, v.leaseBoot(s), s.BootUntil)
+		if gerr != nil || expired || crossDomain {
+			return denied
+		}
 	}
 	return syscall.Unlinkat(v.fd(), pending)
 }

@@ -105,8 +105,13 @@ func (m *machine) observeParent(job string) error {
 		m.gate.release()
 		return nil
 	}
-	if !s.Phase.open() && bootLeaseExpired(m.env.now(), m.v.leaseBoot(s), s.BootUntil) {
-		return m.fail(&s)
+	if !s.Phase.open() {
+		if err := clockFaultGuard(); err != nil {
+			return err
+		}
+		if bootLeaseExpired(m.env.now(), m.v.leaseBoot(s), s.BootUntil) {
+			return m.fail(&s)
+		}
 	}
 	if s.Phase != armed || m.env.alive(s.Worker.Proc) {
 		return busy
@@ -126,6 +131,9 @@ func (m *machine) execute(a ack) error {
 	if e != nil || s.Phase != armed || s.Attempts != 0 || s.Worker != a.Worker || s.Job != a.Job || s.Nonce != a.Nonce || !m.ackOK(s, a.Worker) || !m.env.upgrader(a.Worker) {
 		return denied
 	}
+	if err := clockFaultGuard(); err != nil {
+		return err
+	}
 	if !m.env.now().Before(s.Until) {
 		return busy
 	}
@@ -142,7 +150,16 @@ func (m *machine) execute(a ack) error {
 		return m.finishOld(&s, recovered)
 	}
 	if m.v.sealed(s) || bootLeaseExpired(m.env.now(), m.v.leaseBoot(s), s.BootUntil) {
-		return m.fail(&s)
+		if err := clockFaultGuard(); err != nil {
+			return err
+		}
+		// Only fail on a confirmed same-domain expiry, never on a mismatched
+		// (torn/cross-domain) leaseBoot snapshot.
+		lb := m.v.leaseBoot(s)
+		if nowBootID() == "" || (lb != "" && lb == nowBootID()) {
+			return m.fail(&s)
+		}
+		return busy
 	}
 	if !m.env.stop(s.Parent, 15*time.Second) || m.env.alive(s.Parent) || !m.env.quiet() {
 		return m.finishOld(&s, refused)
@@ -157,7 +174,14 @@ func (m *machine) execute(a ack) error {
 		return m.rollback(&s)
 	}
 	if m.v.sealed(s) || bootLeaseExpired(m.env.now(), m.v.leaseBoot(s), s.BootUntil) {
-		return m.fail(&s)
+		if err := clockFaultGuard(); err != nil {
+			return err
+		}
+		lb := m.v.leaseBoot(s)
+		if nowBootID() == "" || (lb != "" && lb == nowBootID()) {
+			return m.fail(&s)
+		}
+		return busy
 	}
 	if e = m.replace(s.stage()); e != nil {
 		return m.rollback(&s)
@@ -201,6 +225,9 @@ func (m *machine) verifyLive(s *record, old bool, end phase) error {
 	return m.rollback(s)
 }
 func (m *machine) rollback(s *record) error {
+	if err := clockFaultGuard(); err != nil {
+		return err
+	}
 	if e := m.persist(s, rolling); e != nil {
 		return e
 	}
@@ -266,9 +293,30 @@ func (m *machine) watch() error {
 			}
 			s = record{Nonce: d.Nonce, BootUntil: d.Until, Phase: boot, Job: "pending"}
 		}
+		if s.Phase.open() {
+			return busy
+		}
+		// Single-sample monotonic clock check BEFORE creating failed-<nonce>.
+		// Clock faults return an explicit error with zero filesystem writes;
+		// cross-domain or torn (lb == "") leases are NOT sealed here because
+		// they require recover() rebind, not expiry.
 		lb := m.v.leaseBoot(s)
-		if !s.Phase.open() && (lb == "" || nowBootID() == "" || lb == nowBootID()) && bootLeaseExpired(m.env.now(), lb, s.BootUntil) {
-			if _, err = m.v.create("failed-"+s.Nonce, []byte(manual), 0600); err != nil && !m.v.sealed(s) {
+		now, expired, crossDomain, gerr := clockLeaseGuard(m.env.now, lb, s.BootUntil)
+		if nowBootID() == "" {
+			// Untagged legacy behavior preserved exactly.
+			if !s.Phase.open() && bootLeaseExpired(now, lb, s.BootUntil) {
+				if _, werr := m.v.create("failed-"+s.Nonce, []byte(manual), 0600); werr != nil && !m.v.sealed(s) {
+					return busy
+				}
+				return denied
+			}
+			return busy
+		}
+		if gerr != nil {
+			return gerr
+		}
+		if !s.Phase.open() && !crossDomain && expired {
+			if _, werr := m.v.create("failed-"+s.Nonce, []byte(manual), 0600); werr != nil && !m.v.sealed(s) {
 				return busy
 			}
 			return denied
@@ -289,10 +337,27 @@ func (m *machine) watch() error {
 	if s.Phase == manual {
 		return denied
 	}
+	// Clock fault check before any m.fail (including Attempts>=3 expiry):
+	// clock read failure must NOT write failed_manual_required or any state.
+	if err := clockFaultGuard(); err != nil {
+		return err
+	}
 	if s.Attempts >= 3 && !m.env.alive(s.Worker.Proc) {
 		return m.fail(&s)
 	}
-	if lb := m.v.leaseBoot(s); (lb == "" || nowBootID() == "" || lb == nowBootID()) && bootLeaseExpired(m.env.now(), lb, s.BootUntil) {
+	lb := m.v.leaseBoot(s)
+	_, expired, crossDomain, gerr := clockLeaseGuard(m.env.now, lb, s.BootUntil)
+	if nowBootID() == "" {
+		if (lb == "" || nowBootID() == "") && bootLeaseExpired(m.env.now(), lb, s.BootUntil) {
+			return m.fail(&s)
+		}
+		return busy
+	}
+	if gerr != nil {
+		// ErrTornLeaseDomain: leave unexpired/unverifiable domain to recover().
+		return gerr
+	}
+	if !crossDomain && expired {
 		return m.fail(&s)
 	}
 	return busy
@@ -314,14 +379,23 @@ func (m *machine) recover(job string, x executor) error {
 		return nil
 	}
 	base, ready := m.env.baseline()
+	// Single clock sample governs the lease check and rebind target; we never
+	// run monoClockHealthy() and then a separate clock read. Clock faults
+	// abort here with a non-nil error before ANY persistent write.
+	var rebindUntil time.Time
 	crossBoot := false
 	if bid := nowBootID(); bid != "" {
 		lb := m.v.leaseBoot(s)
-		// Rebind when crossing boot_id OR when persisted BootID is missing/torn:
-		// an unknown-domain deadline is never compared against CLOCK_BOOTTIME.
-		crossBoot = lb != bid
-	}
-	if monoClockHealthy() && !crossBoot && bootLeaseExpired(m.env.now(), m.v.leaseBoot(s), s.BootUntil) {
+		sampleNow, _, crossDomain, gerr := clockLeaseGuard(m.env.now, lb, s.BootUntil)
+		if gerr != nil && !errors.Is(gerr, ErrTornLeaseDomain) {
+			return gerr
+		}
+		if crossDomain || lb != bid {
+			crossBoot = true
+			rebindUntil = sampleNow.Add(60 * time.Second)
+		}
+	} else if !s.Phase.open() && bootLeaseExpired(m.env.now(), m.v.leaseBoot(s), s.BootUntil) {
+		// Untagged legacy wall-clock expiry semantics.
 		return m.fail(&s)
 	}
 	if x.Proc.Boot != base.Dae.Boot || !x.valid() || !m.env.upgrader(x) {
@@ -352,7 +426,7 @@ func (m *machine) recover(job string, x executor) error {
 		if crossBoot {
 			// Reboot crossed boot_id: bind the recovery lease to this boot's
 			// CLOCK_BOOTTIME instead of comparing old monotonic timestamps.
-			if e = m.v.rebindDeadline(&s, m.env.now().Add(60*time.Second)); e != nil {
+			if e = m.v.rebindDeadline(&s, rebindUntil); e != nil {
 				return e
 			}
 		}
@@ -360,13 +434,27 @@ func (m *machine) recover(job string, x executor) error {
 			return e
 		}
 	} else if crossBoot {
-		if e = m.v.rebindDeadline(&s, m.env.now().Add(60*time.Second)); e != nil {
+		if e = m.v.rebindDeadline(&s, rebindUntil); e != nil {
+			return e
+		}
+		if e = m.persist(&s, s.Phase); e != nil {
 			return e
 		}
 	}
 
-	if bootLeaseExpired(m.env.now(), m.v.leaseBoot(s), s.BootUntil) {
-		return m.fail(&s)
+	if nowBootID() == "" {
+		if bootLeaseExpired(m.env.now(), m.v.leaseBoot(s), s.BootUntil) {
+			return m.fail(&s)
+		}
+	} else {
+		lb := m.v.leaseBoot(s)
+		_, exp3, cd3, e3 := clockLeaseGuard(m.env.now, lb, s.BootUntil)
+		if e3 != nil {
+			return e3
+		}
+		if !cd3 && exp3 {
+			return m.fail(&s)
+		}
 	}
 	if !ready {
 		return deferred

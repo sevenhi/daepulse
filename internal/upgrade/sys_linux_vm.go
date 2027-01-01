@@ -161,18 +161,17 @@ func init() {
 		}
 		return nil
 	}
-	// Bind monoNow directly to kernel CLOCK_BOOTTIME in nanoseconds (not wall
-	// clock plus a per-process offset). All in-process and cross-process lease
-	// and timeout comparisons within one boot_id therefore share one monotonic
-	// coordinate and are completely immune to `date -s` wall-clock changes.
-	// Fail-closed: if clock_gettime(CLOCK_BOOTTIME) fails, monoNowE returns an
-	// error and monoNow returns the epoch (0) which is strictly before every
-	// positive lease/timeout deadline -> callers treat it as expired/refuse
-	// advance rather than silently substituting wall-clock time.Now().
+	// Bind monoNowE directly to kernel CLOCK_BOOTTIME in nanoseconds. A single
+	// call performs exactly ONE clockBoottimeHook read; on syscall failure or
+	// non-positive nanosecond value (invalid CLOCK_BOOTTIME reading) it returns
+	// (time.Time{}, ErrMonoClockRead-wrapped error). monoNow delegates to
+	// monoNowE ONLY for non-lease legacy uses; all lease/recovery decisions go
+	// through clockLeaseGuard which samples once and rejects errors without
+	// writing any persistent state.
 	monoNowE = func() (time.Time, error) {
-		ns, _, err := currentMonoNS()
-		if err != nil {
-			return time.Time{}, err
+		ns, err := clockBoottimeHook()
+		if err != nil || ns <= 0 {
+			return time.Time{}, fmt.Errorf("%w: ns=%d err=%v", ErrMonoClockRead, ns, err)
 		}
 		return time.Unix(0, ns), nil
 	}

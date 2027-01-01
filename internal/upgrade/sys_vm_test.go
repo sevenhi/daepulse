@@ -236,13 +236,18 @@ func TestTornDeadlineRecordNeverComparedSameDomain(t *testing.T) {
 	if !bootLeaseExpired(now, lb, d.Until) {
 		t.Fatal("torn deadlineRecord with empty BootID must fail closed, never same-domain compare")
 	}
-	// Concurrent rebind updates d.Until while a worker still holds an older
-	// in-memory s.BootUntil: domain (BootID) must still resolve to current boot
-	// so a valid in-flight job is never misclassified as expired.
+	// Strong binding: d.Until MUST equal s.BootUntil AND d.Nonce MUST equal
+	// s.Nonce. A rebound job-deadline (new Until or new BootID) paired with an
+	// old state record is a torn cross-domain state and must yield "" rather
+	// than binding the new BootID to the old monotonic Until.
 	s := record{Nonce: "0123456789abcdef0123456789abcdef", BootUntil: time.Unix(0, 1000)}
 	dRebound := deadlineRecord{Nonce: s.Nonce, Until: time.Unix(0, 99999), BootID: "current-boot-xyz"}
-	if got := leaseBootDomain(dRebound, true, s); got != "current-boot-xyz" {
-		t.Fatalf("concurrent Until rebind must keep leaseBoot domain, got %q", got)
+	if got := leaseBootDomain(dRebound, true, s); got != "" {
+		t.Fatalf("mismatched Until (interrupted rebind) must yield empty domain, got %q", got)
+	}
+	dMatch := deadlineRecord{Nonce: s.Nonce, Until: s.BootUntil, BootID: "current-boot-xyz"}
+	if got := leaseBootDomain(dMatch, true, s); got != "current-boot-xyz" {
+		t.Fatalf("matching Nonce+Until+BootID must resolve domain, got %q", got)
 	}
 	dTorn := deadlineRecord{Nonce: s.Nonce, Until: time.Unix(0, 99999), BootID: ""}
 	if got := leaseBootDomain(dTorn, true, s); got != "" {
