@@ -5,6 +5,8 @@ package upgrade
 import (
 	"bytes"
 	"crypto/ed25519"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -145,24 +147,28 @@ func inspectVaultReadOnlyWithKeys(dir *os.File, keys []ed25519.PublicKey) VaultP
 		return fail("", "lock file unsafe")
 	}
 
-	// 2. Acquire LOCK_SH|LOCK_NB BEFORE any state read. On EWOULDBLOCK (an
-	// exclusive vault writer holds flock) NEVER read disk without the lock:
-	// fail closed into the closed restricted HTTP barrier with no verified
-	// expected identity (so neither health nor unsigned statics are served).
+	// 2. Acquire LOCK_SH|LOCK_NB. If contended by an external LOCK_EX holder
+	// (e.g. upgrader execute()/recovery startRecover holding LOCK_EX while
+	// running healthy() self-check against the new panel's restricted HTTP),
+	// NEVER allow normal startup: take the restricted verification snapshot
+	// path below. State publication is atomic via renameat, and we still verify
+	// checksum, pending- veto markers and commit witness before trusting it.
 	lockErr := flockNb(int(lfd), syscall.LOCK_SH)
 	locked := lockErr == nil
 	if !locked {
-		if errors.Is(lockErr, syscall.EWOULDBLOCK) || errors.Is(lockErr, syscall.EAGAIN) {
-			return VaultPhaseProbe{
-				Exists: true, Allowed: false, Restricted: false,
-				Phase: "locked", Reason: "exclusive vault lock held: refusing unlocked disk read",
-			}
+		if !errors.Is(lockErr, syscall.EWOULDBLOCK) && !errors.Is(lockErr, syscall.EAGAIN) {
+			return fail("", "flock LOCK_SH failed non-contention")
 		}
-		return fail("", "flock LOCK_SH failed non-contention")
 	}
-	defer func() { _ = syscall.Flock(lfd, syscall.LOCK_UN) }()
+	if locked {
+		defer func() { _ = syscall.Flock(lfd, syscall.LOCK_UN) }()
+	}
 
-	// 3. Now read disk strictly inside the shared lock.
+	// 3. Read state snapshot via O_NOFOLLOW dirfd. When locked, also require
+	// exact witness match; when contended by LOCK_EX, a concurrent atomic save
+	// may legitimately be mid-publication so witness mismatch on a verifying
+	// record is re-checked via a fresh atomic re-read below, while pending- veto
+	// and checksum still gate acceptance.
 	b, sid, err := readAtROFull(dir, stateName, 0600, uid)
 	if err != nil {
 		return fail("", "state unreadable")
@@ -175,7 +181,18 @@ func inspectVaultReadOnlyWithKeys(dir *os.File, keys []ed25519.PublicKey) VaultP
 	if rerr != nil && !errors.Is(rerr, io.EOF) || n != len(lb) {
 		return fail("", "lock witness read short")
 	}
-	if !bytes.Equal(lb, witness(sid, b)) {
+	committed := bytes.Equal(lb, witness(sid, b))
+	if !committed && !locked {
+		// Under LOCK_EX contention a concurrent atomic save renames state BEFORE
+		// updating witness. Re-read the committed pair once; if still not a
+		// committed pair, fail closed (Restricted=false, NO uncommitted trust).
+		b2, sid2, err2 := readAtROFull(dir, stateName, 0600, uid)
+		n2, rerr2 := lf.ReadAt(lb, 0)
+		if err2 == nil && (rerr2 == nil || errors.Is(rerr2, io.EOF)) && n2 == len(lb) && bytes.Equal(lb, witness(sid2, b2)) {
+			b, sid, committed = b2, sid2, true
+		}
+	}
+	if !committed {
 		return fail("", "commit witness mismatch")
 	}
 	// Check pending-<witness> veto (exact marker matching committed witness).
@@ -220,7 +237,14 @@ func inspectVaultReadOnlyWithKeys(dir *os.File, keys []ed25519.PublicKey) VaultP
 		Exists: true, Phase: string(s.Phase), Job: s.Job,
 	}
 	if s.Phase.open() {
-		out.Allowed = true
+		// An open phase found while another process still holds LOCK_EX is not
+		// cleared to open normal routes until the lock is free; serve only the
+		// fail-closed handler (Restricted=false -> health/assets not served).
+		if locked {
+			out.Allowed = true
+		} else {
+			out.Reason = "open phase but exclusive lock still held"
+		}
 		return out
 	}
 	// Non-open phases: only phases admitted by protocol access() (verifying,
@@ -272,9 +296,6 @@ func readAtROFull(dir *os.File, name string, perm uint32, uid uint32) ([]byte, f
 	f := os.NewFile(uintptr(fd), name)
 	defer f.Close()
 	limit := int64(1 << 20)
-	if perm == 0555 {
-		limit = binaryLimit
-	}
 	var st syscall.Stat_t
 	if syscall.Fstat(fd, &st) != nil || st.Mode&syscall.S_IFMT != syscall.S_IFREG || st.Nlink != 1 || uint32(st.Uid) != uid || st.Mode&0777 != perm || st.Size < 0 || st.Size > limit {
 		return nil, fileID{}, ErrUnsafeFS
@@ -288,13 +309,44 @@ func readAtROFull(dir *os.File, name string, perm uint32, uid uint32) ([]byte, f
 	return b, fileID{st.Dev, st.Ino}, nil
 }
 
+// streamPanelSHAAndRead hashes the vault panel via a streaming io.Copy to a
+// SHA-256 hasher bounded by limit+1 (never reading whole binary via ReadAll for
+// hashing), then returns the buffer ONLY for the manifest/signature check which
+// itself enforces exact size + sha256 match against p.SHA.
+func readPanelBounded(dir *os.File, name string, perm uint32, uid uint32) ([]byte, string, error) {
+	fd, err := syscall.Openat(int(dir.Fd()), name, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, "", err
+	}
+	f := os.NewFile(uintptr(fd), name)
+	defer f.Close()
+	limit := int64(binaryLimit)
+	var st syscall.Stat_t
+	if syscall.Fstat(fd, &st) != nil || st.Mode&syscall.S_IFMT != syscall.S_IFREG || st.Nlink != 1 || uint32(st.Uid) != uid || st.Mode&0777 != perm || st.Size < 0 || st.Size > limit {
+		return nil, "", ErrUnsafeFS
+	}
+	h := sha256.New()
+	n, err := io.Copy(h, io.LimitReader(f, limit+1))
+	if err != nil || n > limit || n != st.Size {
+		return nil, "", ErrUnsafeFS
+	}
+	shaHex := hex.EncodeToString(h.Sum(nil))
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return nil, "", err
+	}
+	// Second bounded read of verified-size file for signature/buildinfo verify.
+	data, err := io.ReadAll(io.LimitReader(f, n+1))
+	if err != nil || int64(len(data)) != n || digest(data) != shaHex {
+		return nil, "", ErrUnsafeFS
+	}
+	return data, shaHex, nil
+}
+
 func verifiedVaultWeb(dir *os.File, p proof, uid uint32, keys []ed25519.PublicKey) (map[string]string, bool) {
-	data, _, err := readAtROFull(dir, "panel", 0555, uid)
-	if err != nil || p.Raw == nil || len(p.Sig) == 0 || len(keys) == 0 {
+	data, streamSHA, err := readPanelBounded(dir, "panel", 0555, uid)
+	if err != nil || streamSHA != p.SHA || p.Raw == nil || len(p.Sig) == 0 || len(keys) == 0 {
 		return nil, false
 	}
-	// Full sha256 + Ed25519 manifest signature + ELF buildinfo are all verified by
-	// p.check -> recheck -> verify/inspect; no 1MiB truncation.
 	arch := "arm64"
 	web, err := p.check(keys, data, "0.0.0", arch)
 	if err != nil {

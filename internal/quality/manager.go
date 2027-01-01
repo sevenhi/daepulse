@@ -263,6 +263,10 @@ func (m *Manager) DrainWriters(ctx context.Context) error {
 	go func() { m.wg.Wait(); close(done) }()
 	select {
 	case <-done:
+		// Also honor timeout if both became ready simultaneously.
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		return nil
 	case <-ctx.Done():
 		return ctx.Err()

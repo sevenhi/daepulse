@@ -244,7 +244,7 @@ func TestProcdBoundedContextNoUnboundedHang(t *testing.T) {
 
 func TestProcdNullResponseAndInitServiceNameGuard(t *testing.T) {
 	ps := NewProcdService("daepulse-upgrader", "/etc/init.d/daepulse-upgrader")
-	for _, bad := range []string{"null", " null\n", "", "   ", `{"daepulse-upgrader":null}`} {
+	for _, bad := range []string{"null", " null\n", "", "   ", `{"daepulse-upgrader":null}`, `{"daepulse-upgrader":{"instances":null}}`, `{"daepulse-upgrader":{"instances": null }}`} {
 		badResp := bad
 		ps.Runner = func(ctx context.Context, name string, args ...string) ([]byte, error) { return []byte(badResp), nil }
 		if running, err := ps.ServiceRunning(context.Background()); err == nil || running {
@@ -287,5 +287,53 @@ func TestProcdNullResponseAndInitServiceNameGuard(t *testing.T) {
 	calls, _ := os.ReadFile(logFile)
 	if !strings.Contains(string(calls), "-k 5 75 "+filepath.Join(tmp, "upg")+" --mode=boot-recover") {
 		t.Fatalf("expected timeout -k 5 75 wrapper invocation, got %s", calls)
+	}
+
+	// Exit code propagation: fallback watchdog branch (PATH without timeout) and
+	// timeout branch must BOTH propagate child exit code 7 (not kill/wait status).
+	nbDir := filepath.Join(tmp, "no-timeout-bin")
+	if err := os.MkdirAll(nbDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	for name, content := range map[string]string{
+		"logger": "#!/bin/sh\nexit 0\n",
+		// Immediate sleep stub keeps the watchdog subshell from lingering after kill.
+		"sleep": "#!/bin/sh\nexit 0\n",
+		"child": "#!/bin/sh\nexit 7\n",
+	} {
+		if err := os.WriteFile(filepath.Join(nbDir, name), []byte(content), 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Case A: no `timeout` in PATH -> watchdog fallback runs child (exit 7).
+	hA := ". " + rcPath + "; PATH='" + nbDir + "'; UPGRADER_BIN='" + filepath.Join(nbDir, "child") + "'; boot"
+	cA := exec.Command("/bin/sh", "-c", hA)
+	cA.Stdin = strings.NewReader(body)
+	outA, errA := cA.CombinedOutput()
+	eeA, okA := errA.(*exec.ExitError)
+	if !okA || eeA.ExitCode() != 7 {
+		t.Fatalf("fallback watchdog boot must exit 7, got err=%v out=%s", errA, outA)
+	}
+
+	// Case B: `timeout` present in PATH and exits 7 -> boot returns 7.
+	tDir := filepath.Join(tmp, "with-timeout-bin")
+	if err := os.MkdirAll(tDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	for name, content := range map[string]string{
+		"logger":  "#!/bin/sh\nexit 0\n",
+		"timeout": "#!/bin/sh\nexit 7\n",
+	} {
+		if err := os.WriteFile(filepath.Join(tDir, name), []byte(content), 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	hB := ". " + rcPath + "; PATH='" + tDir + "'; UPGRADER_BIN='" + filepath.Join(nbDir, "child") + "'; boot"
+	cB := exec.Command("/bin/sh", "-c", hB)
+	cB.Stdin = strings.NewReader(body)
+	outB, errB := cB.CombinedOutput()
+	eeB, okB := errB.(*exec.ExitError)
+	if !okB || eeB.ExitCode() != 7 {
+		t.Fatalf("timeout branch boot must exit 7, got err=%v out=%s", errB, outB)
 	}
 }

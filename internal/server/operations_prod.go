@@ -169,10 +169,12 @@ func (s *ProductionOpsStore) Load() (OpsDocument, error) {
 	if err != nil {
 		return OpsDocument{}, err
 	}
-	// Always advance in-memory high-water mark to the max observed sequence.
-	if doc.Seq > s.lastSeq {
-		s.lastSeq = doc.Seq
+	// Reject a persisted sequence lower than the high-water mark this handle
+	// already observed (anti-rollback regression check).
+	if doc.Seq < s.lastSeq {
+		return OpsDocument{}, ErrOpsRollback
 	}
+	s.lastSeq = doc.Seq
 	return *doc, nil
 }
 
@@ -196,9 +198,13 @@ func (s *ProductionOpsStore) Save(doc OpsDocument) error {
 	if err != nil {
 		return err
 	}
-	if cur.Seq > s.lastSeq {
-		s.lastSeq = cur.Seq
+	// A disk seq lower than this handle's known high-water mark is an anomalous
+	// rollback of the persisted state — refuse Save fail-closed (never treat it
+	// as a fresh starting floor).
+	if cur.Seq < s.lastSeq {
+		return ErrOpsRollback
 	}
+	s.lastSeq = cur.Seq
 	floor := s.lastSeq
 	if doc.Seq < floor {
 		return ErrOpsRollback
@@ -273,12 +279,54 @@ func strictOpsObject(raw []byte) (map[string]json.RawMessage, bool) {
 		if dec.Decode(&v) != nil || string(v) == "null" {
 			return nil, false
 		}
+		if ks == "phases" {
+			if _, ok := strictPhasesObject(v); !ok {
+				return nil, false
+			}
+		}
 		out[ks] = v
 	}
 	if end, err := dec.Token(); err != nil || end != json.Delim('}') {
 		return nil, false
 	}
 	if t, err := dec.Token(); err != io.EOF || t != nil {
+		return nil, false
+	}
+	return out, true
+}
+
+// strictPhasesObject validates the nested phases object: non-null object, no
+// duplicate or ToLower-folded duplicate keys, and non-null string values only.
+func strictPhasesObject(raw []byte) (map[string]string, bool) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	t, err := dec.Token()
+	if err != nil || t != json.Delim('{') {
+		return nil, false
+	}
+	seen := map[string]bool{}
+	out := map[string]string{}
+	for dec.More() {
+		kt, err := dec.Token()
+		ks, ok := kt.(string)
+		if err != nil || !ok || ks == "" {
+			return nil, false
+		}
+		lower := strings.ToLower(ks)
+		if seen[lower] {
+			return nil, false
+		}
+		seen[lower] = true
+		vt, err := dec.Token()
+		vs, ok := vt.(string)
+		if err != nil || !ok {
+			return nil, false
+		}
+		out[ks] = vs
+	}
+	if end, err := dec.Token(); err != nil || end != json.Delim('}') {
+		return nil, false
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
 		return nil, false
 	}
 	return out, true

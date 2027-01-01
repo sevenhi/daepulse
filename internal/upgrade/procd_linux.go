@@ -119,11 +119,20 @@ func parseServiceInstances(out []byte, serviceName string) (map[string]ubusInsta
 	if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) || raw == nil {
 		return nil, errors.New("ubus service entry is null (unknown state, refusing stopped assumption)")
 	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil || fields == nil {
+		return nil, errors.New("ubus service entry malformed or non-object")
+	}
+	instRaw, hasInstances := fields["instances"]
+	if hasInstances && bytes.Equal(bytes.TrimSpace(instRaw), []byte("null")) {
+		return nil, errors.New("ubus service instances is explicit null (unknown state, refusing stopped assumption)")
+	}
 	var entry ubusServiceEntry
 	if err := json.Unmarshal(raw, &entry); err != nil {
 		return nil, err
 	}
 	if entry.Instances == nil {
+		// Only omitted "instances" key (not explicit null) maps to 0 instances.
 		return map[string]ubusInstance{}, nil
 	}
 	return entry.Instances, nil

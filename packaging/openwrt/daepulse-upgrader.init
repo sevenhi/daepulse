@@ -44,7 +44,10 @@ boot() {
 		( sleep 75; kill -TERM "$bpid" 2>/dev/null; sleep 5; kill -KILL "$bpid" 2>/dev/null ) &
 		wpid=$!
 		wait "$bpid"
+		rc=$?
 		kill "$wpid" 2>/dev/null
+		wait "$wpid" 2>/dev/null
+		return "$rc"
 	fi
 	rc=$?
 	if [ "$rc" -ne 0 ]; then

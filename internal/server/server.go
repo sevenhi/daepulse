@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log"
 	"net/http"
 	"path"
 	"sort"
@@ -50,6 +51,8 @@ type Server struct {
 	writersMu     sync.Mutex
 	writersClosed bool
 	drainDone     chan struct{}
+	drainErr      error
+	drainTimeout  time.Duration
 	sseCancel     context.CancelFunc
 	sseLoopCtx    context.Context
 	sseWg         sync.WaitGroup
@@ -168,14 +171,14 @@ func (s *Server) DaeClient() *dae.Client { return s.dae }
 
 // Close gracefully stops background quality scheduler, subscriptions loop, and active probe runs.
 func (s *Server) Close() {
-	_ = s.DrainWriters(context.Background())
+	if err := s.DrainWriters(context.Background()); err != nil {
+		log.Printf("drain writers on close: %v", err)
+	}
 }
 
-// DrainWriters blocks new business writes (HTTP non-GET/HEAD and manual run
-// submissions), cancels active SSE streams so Shutdown cannot hang on them, and
-// drains all quality runs/callbacks and background managers. Concurrent and
-// repeated calls share ONE drain sequence and EVERY caller blocks on drainDone
-// until background workers, SSE loops and in-flight writers have all exited.
+// DrainWriters blocks new business writes, cancels SSE streams and drains all
+// background writers. Concurrent and repeated callers all block on the shared
+// drainDone channel and ALL receive the SAME drain error (or nil on clean exit).
 func (s *Server) DrainWriters(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -193,20 +196,30 @@ func (s *Server) DrainWriters(ctx context.Context) error {
 	done := s.drainDone
 	s.writersMu.Unlock()
 
-	select {
-	case <-done:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	}
+	<-done
+	// drainErr is written before close(done); channel close happens-before the
+	// receive from done, so all concurrent callers observe the exact same error.
+	return s.drainErr
 }
 
 func (s *Server) runDrain(done chan struct{}) {
+	// Order matters: close(done) AFTER s.drainErr assignment via defer LIFO.
 	defer close(done)
-	dctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	timeout := s.drainTimeout
+	if timeout <= 0 {
+		timeout = 30 * time.Second
+	}
+	dctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
+
+	var firstErr error
+	keep := func(err error) {
+		if err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
 	if s.quality != nil {
-		s.quality.DrainWriters(dctx)
+		keep(s.quality.DrainWriters(dctx))
 	}
 	if s.subs != nil {
 		s.subs.Stop()
@@ -217,9 +230,19 @@ func (s *Server) runDrain(done chan struct{}) {
 	if s.telemetry != nil {
 		s.telemetry.Stop()
 	}
-	s.manualWg.Wait()
-	s.inflightWg.Wait()
-	s.sseWg.Wait()
+	wgDone := make(chan struct{})
+	go func() {
+		s.manualWg.Wait()
+		s.inflightWg.Wait()
+		s.sseWg.Wait()
+		close(wgDone)
+	}()
+	select {
+	case <-wgDone:
+	case <-dctx.Done():
+		keep(dctx.Err())
+	}
+	s.drainErr = firstErr
 }
 
 func (s *Server) Handler() http.Handler { return s.writerGateMiddleware(s.mux) }

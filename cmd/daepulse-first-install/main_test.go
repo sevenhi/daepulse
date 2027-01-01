@@ -3,9 +3,11 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"testing"
@@ -49,6 +51,7 @@ func TestFirstInstallBackupInstallRollbackAtomic(t *testing.T) {
 		filepath.Join("quality", "runs", "r1.json"):    []byte(`{"id":"r1","score":42}`),
 		filepath.Join("quality", "runs", "index.json"): []byte(`{"runs":["r1"]}`),
 		filepath.Join("studio", "route-history.json"):  []byte(`{"routes":["r1"]}`),
+		filepath.Join("studio", "routing-9f2ac.json"):  []byte(`{"rule":"routing-snapshot"}`),
 		filepath.Join("studio", "route-snap-1.dae"):    []byte("route-snapshot-bytes"),
 		filepath.Join("studio", "previous.dae"):        []byte("previous-dae-config"),
 		filepath.Join("telemetry", "config.json"):      []byte(`{"enabled":true}`),
@@ -373,4 +376,202 @@ func mustRead(t *testing.T, p string) []byte {
 		t.Fatal(err)
 	}
 	return b
+}
+
+func countSelfFDs(t *testing.T) int {
+	t.Helper()
+	ents, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return len(ents)
+}
+
+func TestGenerationReentryNeverOverwritesOriginalAndRestoresOriginal(t *testing.T) {
+	root := t.TempDir()
+	_ = os.Chmod(root, 0700)
+	usrBin := filepath.Join(root, "usr", "bin")
+	if err := os.MkdirAll(usrBin, 0755); err != nil {
+		t.Fatal(err)
+	}
+	orig := []byte("ORIGINAL_0_3_1_BINARY")
+	newBin := []byte("UPGRADED_0_4_0_BINARY")
+	if err := os.WriteFile(filepath.Join(usrBin, "daepulse"), orig, 0755); err != nil {
+		t.Fatal(err)
+	}
+	src := filepath.Join(root, "new-bin")
+	if err := os.WriteFile(src, newBin, 0755); err != nil {
+		t.Fatal(err)
+	}
+	dataDir := "/etc/daepulse"
+	effData := filepath.Join(root, dataDir)
+	routingRel := filepath.Join("studio", "routing-ab12cd.json")
+	routingBody := []byte(`{"route":"original-routing"}`)
+	writeStateFile(t, effData, routingRel, routingBody)
+
+	oldSHA, newSHA := shaHex(orig), shaHex(newBin)
+	const instID = "gen-reentry-1"
+	runI := func() (int, error) {
+		return runFull(modeInstall, "/usr/bin/daepulse", src, "", newSHA, "/usr/bin/daepulse", root, dataDir, instID)
+	}
+	if code, err := runI(); err != nil || code != 0 {
+		t.Fatalf("initial install failed: %d %v", code, err)
+	}
+	// Retry install with same install_id + same payload (already 0.4.0 on disk): must NOT overwrite backup.
+	if code, err := runI(); err != nil || code != 0 {
+		t.Fatalf("same-generation install retry must reuse backup read-only: %d %v", code, err)
+	}
+	// Rollback must restore the TRUE 0.3.1 original and original routing-*.json, NOT the mutated live copy.
+	if err := os.WriteFile(filepath.Join(effData, routingRel), []byte(`{"route":"mutated-again"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	code, err := runFull(modeRollback, "/usr/bin/daepulse", "", "", oldSHA, "/usr/bin/daepulse", root, dataDir, instID)
+	if err != nil || code != 0 {
+		t.Fatalf("rollback failed: %d %v", code, err)
+	}
+	if got := mustRead(t, filepath.Join(usrBin, "daepulse")); string(got) != string(orig) {
+		t.Fatalf("rollback restored %q, want true original %q", got, orig)
+	}
+	if got := mustRead(t, filepath.Join(effData, routingRel)); string(got) != string(routingBody) {
+		t.Fatalf("rollback restored routing fingerprint %q, want %q", got, routingBody)
+	}
+
+	// Different payload with same install_id must be rejected by generation.marker.
+	src2 := filepath.Join(root, "other-bin")
+	other := []byte("DIFFERENT_PAYLOAD")
+	if err := os.WriteFile(src2, other, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if code, err := runFull(modeInstall, "/usr/bin/daepulse", src2, "", shaHex(other), "/usr/bin/daepulse", root, dataDir, instID); err == nil || code == 0 {
+		t.Fatal("same install_id with different payload must be rejected")
+	}
+
+	// Tampered original binary backup: retry must fail non-zero and NOT overwrite backup.
+	bdirPath := filepath.Join(usrBin, backupsRootName, instID)
+	origBak := filepath.Join(bdirPath, "target-"+oldSHA)
+	origBakBytes := mustRead(t, origBak)
+	if err := os.WriteFile(origBak, []byte("TAMPERED_BACKUP"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if code, err := runI(); err == nil || code == 0 {
+		t.Fatal("retry with tampered original binary backup must fail closed")
+	}
+	if got := mustRead(t, origBak); string(got) != "TAMPERED_BACKUP" {
+		t.Fatal("failed retry must never overwrite existing backup bytes")
+	}
+	if err := os.WriteFile(origBak, origBakBytes, 0600); err != nil {
+		t.Fatal(err)
+	}
+	// Tampered archived state file: retry must fail closed and not overwrite archive.
+	archState := filepath.Join(bdirPath, "state", "studio", "routing-ab12cd.json")
+	savedArch := mustRead(t, archState)
+	if err := os.WriteFile(archState, []byte("TAMPERED_STATE"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if code, err := runI(); err == nil || code == 0 {
+		t.Fatal("retry with tampered archived state must fail closed")
+	}
+	if got := mustRead(t, archState); string(got) != "TAMPERED_STATE" {
+		t.Fatal("failed retry must never overwrite archived state bytes")
+	}
+	if err := os.WriteFile(archState, savedArch, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Non-ENOENT errors on fingerprint/state reads (group-writable mode 0622, symlink) must fail closed, never treated as missing.
+	if err := os.Chmod(filepath.Join(effData, routingRel), 0622); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := readOpsFingerprint(filepath.Join(effData, routingRel)); err == nil {
+		t.Fatal("0622 unsafe-mode file must return non-ENOENT error from fingerprint read")
+	}
+	if code, err := runI(); err == nil || code == 0 {
+		t.Fatalf("install retry with unsafe-mode state file must fail closed, got %d %v", code, err)
+	}
+	_ = os.Chmod(filepath.Join(effData, routingRel), 0600)
+	opsP := filepath.Join(effData, opsRelativeDir, opsFileName)
+	if err := os.MkdirAll(filepath.Dir(opsP), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(opsP, []byte(`{"seq":5,"phases":{}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(opsP, 0622); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := readOpsFingerprint(opsP); err == nil {
+		t.Fatal("0622 operations.json must produce error in readOpsFingerprint")
+	}
+	if code, err := runFull(modeRollback, "/usr/bin/daepulse", "", "", oldSHA, "/usr/bin/daepulse", root, dataDir, instID); err == nil || code == 0 {
+		t.Fatalf("rollback must fail closed on non-ENOENT operations.json read error, got %d", code)
+	}
+	if err := os.Symlink(opsP, filepath.Join(effData, "ops-link.json")); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := readOpsFingerprint(filepath.Join(effData, "ops-link.json")); err == nil {
+		t.Fatal("symlink fingerprint path must return non-ENOENT error")
+	}
+}
+
+func TestFirstInstallFDStabilityOverManyFilesAndLoops(t *testing.T) {
+	root := t.TempDir()
+	_ = os.Chmod(root, 0700)
+	dataDir := filepath.Join(root, "data")
+	if err := os.MkdirAll(dataDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 200; i++ {
+		writeStateFile(t, dataDir, filepath.Join("quality", "runs", fmt.Sprintf("r%03d.json", i)), []byte(fmt.Sprintf(`{"i":%d}`, i)))
+	}
+	for i := 0; i < 30; i++ {
+		writeStateFile(t, dataDir, filepath.Join("studio", fmt.Sprintf("routing-%04x.json", i)), []byte(`{"r":1}`))
+		writeStateFile(t, dataDir, filepath.Join("studio", fmt.Sprintf("route-%04x.json", i)), []byte(`{"r":2}`))
+	}
+	writeStateFile(t, dataDir, "state.json", []byte(`{"ok":true}`))
+
+	bdirPath := filepath.Join(root, "bdir")
+	if err := os.Mkdir(bdirPath, 0700); err != nil {
+		t.Fatal(err)
+	}
+	bdir, err := os.Open(bdirPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bdir.Close()
+
+	// Warmup pass before measuring.
+	m, err := backupPrivateState(bdir, dataDir)
+	if err != nil || len(m) < 260 {
+		t.Fatalf("backupPrivateState warm-up failed: n=%d err=%v", len(m), err)
+	}
+	for i := 0; i < 20; i++ {
+		p := filepath.Join(root, "chain", "a", "b", "c")
+		if err := mkdirChainNoFollow(p, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := atomicWriteStatePath(filepath.Join(p, "x.json"), []byte(`{"x":1}`)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	runtime.GC()
+	base := countSelfFDs(t)
+	for loop := 0; loop < 60; loop++ {
+		if _, err := backupPrivateState(bdir, dataDir); err != nil {
+			t.Fatal(err)
+		}
+		if err := verifyBackupArchiveIntegrity(bdir); err != nil {
+			t.Fatal(err)
+		}
+		if err := restorePrivateState(bdir, dataDir); err != nil {
+			t.Fatal(err)
+		}
+		if err := mkdirChainNoFollow(filepath.Join(root, "chain", "a", "b", "c"), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	runtime.GC()
+	after := countSelfFDs(t)
+	if after-base > 3 {
+		t.Fatalf("FD leak detected: baseline=%d after=%d (delta=%d)", base, after, after-base)
+	}
 }

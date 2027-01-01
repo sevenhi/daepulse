@@ -6,10 +6,27 @@
 # NO environment-variable overrides of verifier, manifest, pubkey or binary:
 # all verification inputs and the executed binary are fixed paths.
 set -eu
+# Fixed safe PATH (never inherited from untrusted caller env) and umask 077.
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+umask 077
+# Verify shell-resolved external tools come from safe system directories.
+for tool in dirname readlink wc tr grep awk ls sha256sum openssl; do
+	tool_path=$(command -v "$tool" 2>/dev/null || true)
+	case "$tool_path" in
+		/usr/sbin/*|/usr/bin/*|/sbin/*|/bin/*) ;;
+		*) echo "refusing tool resolved outside safe system PATH: $tool -> $tool_path" >&2; exit 65 ;;
+	esac
+done
 
 HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 HERE_REAL=$(readlink -f -- "$HERE")
 [ "$HERE" = "$HERE_REAL" ] || { echo "material directory resolves via symlink" >&2; exit 65; }
+# Material directory itself must not be writable by group/other (prevents swap attacks).
+here_mode=$(ls -ld "$HERE" | awk '{print substr($1,5,6)}')
+case "$here_mode" in
+	*"w"*) echo "material directory must not be group/world writable: $here_mode" >&2; exit 65 ;;
+esac
 
 MANIFEST="$HERE/mt6000-material.sha256"
 SIG="$MANIFEST.sig"

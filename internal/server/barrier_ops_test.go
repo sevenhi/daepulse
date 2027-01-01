@@ -181,27 +181,59 @@ func TestOpsStoreCrossHandleMonotonicAndStrictJSON(t *testing.T) {
 	if err := a.Save(OpsDocument{Seq: 4, Phases: map[string]string{"a": "x"}}); !errors.Is(err, ErrOpsRollback) {
 		t.Fatalf("A stale Save(4) after B seq=6 must ErrOpsRollback, got %v", err)
 	}
-	// Concurrent racing handles: only strictly increasing seqs ever land on disk.
+	// Concurrent callers writing strictly increasing fresh seqs: EVERY Save must
+	// succeed; collect and assert ALL returned errors (never ignore Save errors).
 	var wg sync.WaitGroup
+	var seqMu sync.Mutex
+	nextSeq := uint64(7)
+	errs := make([]error, 0, 64)
 	for i := 0; i < 4; i++ {
 		wg.Add(1)
-		go func(n uint64) {
+		go func() {
 			defer wg.Done()
-			for s := uint64(7); s <= 40; s += 4 {
-				doc := OpsDocument{Seq: s + n, Phases: map[string]string{"w": "ok"}}
-				_ = a.Save(doc)
-				_ = b.Save(doc)
+			for k := 0; k < 8; k++ {
+				seqMu.Lock()
+				s := nextSeq
+				nextSeq++
+				serr := a.Save(OpsDocument{Seq: s, Phases: map[string]string{"w": "ok"}})
+				if serr != nil {
+					errs = append(errs, serr)
+				}
+				seqMu.Unlock()
 			}
-		}(uint64(i))
+		}()
 	}
 	wg.Wait()
+	if len(errs) != 0 {
+		t.Fatalf("concurrent fresh-seq Saves returned %d errors, first: %v", len(errs), errs[0])
+	}
 	finalDoc, err := a.Load()
-	if err != nil || finalDoc.Seq < 35 {
+	if err != nil || finalDoc.Seq != 38 {
 		t.Fatalf("concurrent saves lost high-water: %+v %v", finalDoc, err)
 	}
 
-	// Strict JSON: missing seq or duplicate/case-aliased keys must fail closed.
+	// Low-seq disk rollback: external actor writes seq=2 while handle lastSeq=38.
+	// Both Load() and Save() must reject it without updating in-memory high-water.
 	p := filepath.Join(dirPath, productionOpsFileName)
+	lowDisk := []byte(`{"seq":2,"phases":{"w":"rollback"}}`)
+	if err := os.WriteFile(p, lowDisk, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Load(); !errors.Is(err, ErrOpsRollback) {
+		t.Fatalf("Load() must reject lowered on-disk seq=2 below lastSeq=38 with ErrOpsRollback, got %v", err)
+	}
+	if err := a.Save(OpsDocument{Seq: 50, Phases: map[string]string{"w": "ok"}}); !errors.Is(err, ErrOpsRollback) {
+		t.Fatalf("Save() must reject anomalous cur.Seq=2 < lastSeq=38, got %v", err)
+	}
+	// Restore a sane higher disk doc so remaining tests run cleanly.
+	if err := os.WriteFile(p, []byte(`{"seq":39,"phases":{}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Load(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Strict JSON: missing seq or duplicate/case-aliased/nested phases keys must fail closed.
 	for _, bad := range []string{
 		`{"phases":{}}`,
 		`{"seq":50,"seq":1,"phases":{}}`,
@@ -209,6 +241,10 @@ func TestOpsStoreCrossHandleMonotonicAndStrictJSON(t *testing.T) {
 		`{"seq":50,"Phases":{}}`,
 		`{"seq":null,"phases":{}}`,
 		`{"seq":50,"phases":null}`,
+		`{"seq":50,"phases":{"a":"x","a":"y"}}`,
+		`{"seq":50,"phases":{"a":"x","A":"y"}}`,
+		`{"seq":50,"phases":{"op":null}}`,
+		`{"seq":50,"phases":{"":""}}`,
 	} {
 		if err := os.WriteFile(p, []byte(bad), 0600); err != nil {
 			t.Fatal(err)
@@ -513,4 +549,42 @@ func countRegularFiles(root string) int {
 		return nil
 	})
 	return n
+}
+
+func TestDrainWritersTimeoutReturnsErrorToAllCallers(t *testing.T) {
+	srv := newBarrierTestServer(t, t.TempDir())
+	srv.drainTimeout = 80 * time.Millisecond
+
+	release := make(chan struct{})
+	srv.inflightWg.Add(1)
+	go func() {
+		<-release
+		srv.inflightWg.Done()
+	}()
+	defer close(release)
+
+	const callers = 8
+	errCh := make(chan error, callers)
+	start := make(chan struct{})
+	for i := 0; i < callers; i++ {
+		go func() {
+			<-start
+			errCh <- srv.DrainWriters(context.Background())
+		}()
+	}
+	close(start)
+	for i := 0; i < callers; i++ {
+		select {
+		case err := <-errCh:
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("caller %d: expected context.DeadlineExceeded from timed-out drain, got %v", i, err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("DrainWriters caller hung instead of returning timeout error")
+		}
+	}
+	// Repeated caller after completion must still see the same timeout error.
+	if err := srv.DrainWriters(context.Background()); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("subsequent DrainWriters must return recorded drain error, got %v", err)
+	}
 }

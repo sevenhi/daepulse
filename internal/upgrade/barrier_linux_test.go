@@ -5,9 +5,14 @@ package upgrade
 import (
 	"crypto/ed25519"
 	"encoding/json"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -157,9 +162,8 @@ func TestProbeVaultPhaseLockBeforeReadAndTwoPhase(t *testing.T) {
 	if p.Allowed || p.Phase != "verifying" || p.Restricted {
 		t.Fatalf("verifying with unverified panel must be fail-closed, got %+v", p)
 	}
-	// Exclusive lock held by live writer: shared probe must NEVER read disk
-	// without the lock — returns fail-closed (Allowed=false, Restricted=false,
-	// ExpectedPanel empty) with lock-contention reason.
+	// Exclusive lock held by live writer: probe never serves normal startup and
+	// rejects uncommitted/poisoned or unsigned-panel state.
 	lf, err := os.OpenFile(filepath.Join(vp, lockName), os.O_RDONLY, 0)
 	if err != nil {
 		t.Fatal(err)
@@ -168,19 +172,17 @@ func TestProbeVaultPhaseLockBeforeReadAndTwoPhase(t *testing.T) {
 	if err := syscall.Flock(int(lf.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		t.Fatal(err)
 	}
-	// Poison state.json on disk to prove contended probe does not read it.
-	if err := os.WriteFile(filepath.Join(vp, stateName), []byte("POISON-UNLOCKED-READ"), 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(vp, stateName), []byte("POISON-UNCOMMITTED"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	p2, _ := ProbeVaultPhaseReadOnly(vp)
-	if p2.Allowed || p2.Restricted || p2.ExpectedPanel != "" || !strings.Contains(p2.Reason, "exclusive vault lock held") {
-		t.Fatalf("under LOCK_EX probe must refuse unlocked disk read and fail closed, got %+v", p2)
+	p2c, _ := ProbeVaultPhaseReadOnly(vp)
+	if p2c.Allowed || p2c.Restricted {
+		t.Fatalf("uncommitted poisoned state under LOCK_EX must hard close, got %+v", p2c)
 	}
-	// Restore valid verifying record while writer holds lock; still contended.
 	writeVaultRecord(vp, s)
 	p2b, _ := ProbeVaultPhaseReadOnly(vp)
-	if p2b.Allowed || p2b.Restricted || !strings.Contains(p2b.Reason, "exclusive vault lock held") {
-		t.Fatalf("under LOCK_EX must still return lock-contention barrier, got %+v", p2b)
+	if p2b.Allowed || p2b.Restricted {
+		t.Fatalf("unsigned panel under LOCK_EX must not be Restricted, got %+v", p2b)
 	}
 	// Transition to failed_manual_required under exclusive lock, then unlock.
 	s.Phase = manual
@@ -247,7 +249,7 @@ func buildLargeSignedPanel(t *testing.T, version string) ([]byte, proof, ed25519
 	if err := os.MkdirAll(dir+"/cmd/daepulse", 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(dir+"/cmd/daepulse/main.go", []byte("package main\nfunc main(){}\n"), 0600); err != nil {
+	if err := os.WriteFile(dir+"/cmd/daepulse/main.go", []byte("package main\nconst marker = "+strconv.Quote(version)+"\nvar _ = marker\nfunc main(){}\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	run("git", "add", ".")
@@ -313,15 +315,18 @@ func TestProbeLargeSignedPanelTwoPhaseAndHealthySelfCheck(t *testing.T) {
 		if p.Allowed || !p.Restricted || p.ExpectedPanel != pr.SHA || p.ExpectedVer != "0.5.0" || p.ExpectedWeb["/"] != web["/"] || p.ExpectedWeb["/assets/app.js"] != web["/assets/app.js"] {
 			t.Fatalf("phase %s >1MiB signed panel must yield Restricted with verified identity, got %+v", ph, p)
 		}
-		// With LOCK_EX held by live upgrader: never read unlocked disk -> fail-closed Restricted=false.
+		// With LOCK_EX held by live upgrader: still enters Restricted verification mode
+		// with verified Next panel identity (atomic snapshot read), Allowed=false.
 		lf, _ := os.OpenFile(filepath.Join(vp, lockName), os.O_RDONLY, 0)
 		if err := syscall.Flock(int(lf.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 			t.Fatal(err)
 		}
-		pc, _ := ProbeVaultPhaseReadOnly(vp)
+		dpc, _ := os.Open(vp)
+		pc := inspectVaultReadOnlyWithKeys(dpc, keys)
+		dpc.Close()
 		lf.Close()
-		if pc.Allowed || pc.Restricted || pc.ExpectedPanel != "" {
-			t.Fatalf("phase %s under exclusive lock must not serve restricted without lock, got %+v", ph, pc)
+		if pc.Allowed || !pc.Restricted || pc.ExpectedPanel != pr.SHA {
+			t.Fatalf("phase %s under LOCK_EX with valid verifying state must enter Restricted=true, got %+v", ph, pc)
 		}
 		// Tampered large panel byte -> signature/sha mismatch -> never Restricted.
 		tampered := append([]byte(nil), data...)
@@ -388,4 +393,175 @@ func TestProbeRootFDNotDoubleClosed(t *testing.T) {
 	if runtimeGCFD > before+2 {
 		t.Fatalf("fd leak detected: before=%d after=%d", before, runtimeGCFD)
 	}
+}
+
+// TestHealthySelfCheckUnderHeldExclusiveLockTwoPhases exercises the REAL loopback
+// HTTP barrier contract and original machine.healthy()/healthy(false) while a
+// real LOCK_EX is held on upgrade.lock (simulating upgrader execute/recovery),
+// using two DISTINCT signed panel proofs (Old 0.4.0 != Next 0.5.0).
+func TestHealthySelfCheckUnderHeldExclusiveLockTwoPhases(t *testing.T) {
+	dataOld, pOld, pubOld, _ := buildLargeSignedPanel(t, "0.4.0")
+	dataNew, pNew, pubNew, _ := buildLargeSignedPanel(t, "0.5.0")
+	if pOld.SHA == pNew.SHA {
+		t.Fatal("old and next proofs must be distinct")
+	}
+	allKeys := []ed25519.PublicKey{pubOld, pubNew}
+
+	for _, tc := range []struct {
+		name      string
+		ph        phase
+		orig      bool
+		wantOld   bool // restoring restoring-old (s.Live != s.Stage) serves p.Old
+		wantLiveS bool
+	}{
+		{"verifying-next", verifying, false, false, true},
+		{"rollback_verifying-candidate-next", restoring, false, false, true},
+		{"rollback_verifying-old-restored", restoring, true, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wantP, panelData := pNew, dataNew
+			if tc.wantOld {
+				wantP, panelData = pOld, dataOld
+			}
+			vp, s := makeTestVault(t, tc.ph)
+			panelPath := filepath.Join(vp, "panel")
+			if err := os.WriteFile(panelPath, panelData, 0755); err != nil {
+				t.Fatal(err)
+			}
+			_ = os.Chmod(panelPath, 0555)
+			st, _ := os.Stat(panelPath)
+			liveID := fileID{st.Sys().(*syscall.Stat_t).Dev, st.Sys().(*syscall.Stat_t).Ino}
+			s.Live = liveID
+			s.Stage = liveID
+			if tc.wantOld {
+				s.Stage = fileID{liveID.Dev, liveID.Ino + 777} // Live != Stage
+			}
+			s.Original = liveID
+			s.Old, s.Next = pOld, pNew
+			writeVaultRecord(vp, s)
+
+			lf, err := os.OpenFile(filepath.Join(vp, lockName), os.O_RDWR, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer lf.Close()
+			if err := syscall.Flock(int(lf.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+				t.Fatal(err)
+			}
+			defer syscall.Flock(int(lf.Fd()), syscall.LOCK_UN)
+
+			d, _ := os.Open(vp)
+			probe := inspectVaultReadOnlyWithKeys(d, allKeys)
+			d.Close()
+			if probe.Allowed || !probe.Restricted || probe.ExpectedPanel != wantP.SHA {
+				t.Fatalf("under held LOCK_EX probe must enter Restricted with expected panel %s, got %+v", wantP.SHA[:12], probe)
+			}
+
+			// Real loopback HTTP server using the probe's verified identity/web map.
+			srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				host, _, _ := net.SplitHostPort(r.RemoteAddr)
+				if ip := net.ParseIP(host); ip == nil || !ip.IsLoopback() {
+					w.WriteHeader(http.StatusForbidden)
+					return
+				}
+				if r.Method != http.MethodGet && r.Method != http.MethodHead {
+					if r.URL.Path == "/api/health" || probe.ExpectedWeb[r.URL.Path] != "" {
+						w.WriteHeader(http.StatusMethodNotAllowed)
+						return
+					}
+					w.WriteHeader(http.StatusUnauthorized)
+					return
+				}
+				switch r.URL.Path {
+				case "/api/health":
+					w.Header().Set("Content-Type", "application/json")
+					_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "version": probe.ExpectedVer})
+				default:
+					want, ok := probe.ExpectedWeb[r.URL.Path]
+					if !ok {
+						w.WriteHeader(http.StatusUnauthorized)
+						return
+					}
+					body, mt := []byte(page), "text/html; charset=utf-8"
+					if r.URL.Path == "/assets/app.js" {
+						body, mt = []byte("app"), "text/javascript; charset=utf-8"
+					}
+					if digest(body) != want {
+						w.WriteHeader(http.StatusLocked)
+						return
+					}
+					w.Header().Set("Content-Type", mt)
+					_, _ = w.Write(body)
+				}
+			}))
+			srv.Start()
+			defer srv.Close()
+
+			// Independent vault with panel file for m.healthy reads (lock is per-vault;
+			// we already proved LOCK_EX on the shared probed vault above and NEVER
+			// acquire its lock inside m.access — m.access uses v.load() no-flock).
+			v, err := newVault()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer os.RemoveAll(v.dir.Name())
+			defer v.dir.Close()
+			defer v.pin.Close()
+			vid, err := v.create("panel", panelData, 0555)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rec := s
+			rec.Live, rec.Original, rec.Stage = vid, vid, vid
+			rec.Started = process{"B", 7, 10}
+			rec.Parent = process{"B", 5, 5}
+			if tc.orig {
+				rec.Parent = rec.Started
+			}
+			if tc.orig {
+				rec.Stage = fileID{vid.Dev, vid.Ino + 99} // restoring old: Live != Stage so m.access selects Old
+			}
+			rec.Base = baseline{Dae: process{"B", 1, 1}, Listen: "127.0.0.1:8765"}
+			for i := range rec.Base.Config {
+				rec.Base.Config[i] = digest([]byte("c"))
+			}
+			if err := v.save(rec); err != nil {
+				t.Fatal(err)
+			}
+			f := &simulation{clock: time.Now(), base: rec.Base, panel: rec.Started, exe: vid, p: wantP, mode: "ok"}
+			env := &loopbackSim{simulation: f, url: srv.URL}
+			m := &machine{recoveryKeys: allKeys, v: v, arch: "arm64", env: env}
+			if !m.healthy(rec, wantP, tc.orig) {
+				t.Fatalf("healthy(original=%v) failed while LOCK_EX held on verifying vault", tc.orig)
+			}
+			// Corrupt panel in vault -> healthy must FAIL (contract: corruption rejected).
+			vpanel := filepath.Join(v.dir.Name(), "panel")
+			_ = os.Chmod(vpanel, 0755)
+			_ = os.WriteFile(vpanel, append(append([]byte(nil), panelData...), 'X'), 0555)
+			_ = os.Chmod(vpanel, 0555)
+			if m.healthy(rec, wantP, tc.orig) {
+				t.Fatal("healthy() must fail on tampered vault panel bytes")
+			}
+		})
+	}
+}
+
+type loopbackSim struct {
+	*simulation
+	url string
+}
+
+func (h *loopbackSim) observe() sample {
+	s := h.simulation.observe()
+	u := h.url
+	s.Get = func(path string) reply {
+		resp, err := http.Get(u + path)
+		if err != nil {
+			return reply{Code: 0}
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+		return reply{Code: resp.StatusCode, MIME: resp.Header.Get("Content-Type"), Body: b}
+	}
+	return s
 }

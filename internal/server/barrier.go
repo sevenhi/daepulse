@@ -89,11 +89,12 @@ func selfExeDigest() (string, bool) {
 	if err != nil || !fi.Mode().IsRegular() {
 		return "", false
 	}
-	b, err := io.ReadAll(f)
-	if err != nil || len(b) == 0 {
+	h := sha256.New()
+	n, err := io.Copy(h, f)
+	if err != nil || n == 0 {
 		return "", false
 	}
-	return digestHex(b), true
+	return hex.EncodeToString(h.Sum(nil)), true
 }
 
 func isLoopbackRemote(remoteAddr string) bool {
