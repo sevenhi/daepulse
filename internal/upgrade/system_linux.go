@@ -177,7 +177,7 @@ func OpenChainDirUID(path string, perm uint32, wantUID uint32) (*os.File, error)
 	return walkChainDir(path, func(st syscall.Stat_t, _ bool) bool {
 		return (uint32(st.Uid) == wantUID || uint32(st.Uid) == rootUID) && (st.Mode&0022 == 0 || st.Mode&syscall.S_ISVTX != 0)
 	}, func(st syscall.Stat_t) bool {
-		return uint32(st.Uid) == wantUID && st.Mode&0777 == perm
+		return uint32(st.Uid) == wantUID && st.Mode&07777 == perm
 	})
 }
 
@@ -201,7 +201,7 @@ func ReadFileAtNoFollow(dir *os.File, name string, maxBytes int64, wantUID uint3
 	if dir == nil || ValidateName(name) != nil || maxBytes <= 0 {
 		return nil, ErrUnsafeFS
 	}
-	fd, err := syscall.Openat(int(dir.Fd()), name, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	fd, err := syscall.Openat(int(dir.Fd()), name, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -564,7 +564,7 @@ func ReadFileAtNoFollowAnyUID(dir *os.File, name string, maxBytes int64) ([]byte
 	if dir == nil || ValidateName(name) != nil || maxBytes <= 0 {
 		return nil, 0, ErrUnsafeFS
 	}
-	fd, err := syscall.Openat(int(dir.Fd()), name, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	fd, err := syscall.Openat(int(dir.Fd()), name, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, 0, err
 	}

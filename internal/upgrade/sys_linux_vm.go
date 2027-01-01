@@ -58,26 +58,24 @@ func init() {
 		}
 		return nil
 	}
-	// Bind monoNowE directly to kernel CLOCK_BOOTTIME in nanoseconds. A single
-	// call performs exactly ONE clockBoottimeHook read; on syscall failure or
-	// non-positive nanosecond value (invalid CLOCK_BOOTTIME reading) it returns
-	// (time.Time{}, ErrMonoClockRead-wrapped error).
-	monoNowE = func() (time.Time, error) {
-		ns, err := clockBoottimeHook()
-		if err != nil || ns <= 0 {
-			return time.Time{}, fmt.Errorf("%w: ns=%d err=%v", ErrMonoClockRead, ns, err)
+	// Bind monoNowE directly to shared CLOCK_BOOTTIME helper (mono_clock_linux.go).
+	// Identical behavior to production BindProductionMonotonicHooks: one syscall
+	// sample, non-positive/errno returns ErrMonoClockRead, never wall clock.
+	monoNowE = func() (time.Time, error) { return sampleClockBoottime() }
+	monoNow = sampleMonoNowForHooks
+	clockBootID = readBootIDMonotonic
+	nowBootID = readBootIDMonotonic
+	// Bind strictBootIDCheck to the shared strict reader wrapper that delegates
+	// to the current nowBootID hook (so harness tests injecting simulated boot_id
+	// via nowBootID keep identical semantics, while real boot_id failures never
+	// silently fall back to wall-clock inside checkLeaseExpired).
+	strictBootIDCheck = func() (string, error) {
+		s := nowBootID()
+		if s == "" {
+			return "", ErrBootIDRead
 		}
-		return time.Unix(0, ns), nil
+		return s, nil
 	}
-	monoNow = func() time.Time {
-		t, err := monoNowE()
-		if err != nil {
-			return time.Time{}
-		}
-		return t
-	}
-	clockBootID = readBootID
-	nowBootID = readBootID
 	monoOffset = func() time.Duration { return 0 }
 }
 

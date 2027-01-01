@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"mime"
 	"mime/multipart"
@@ -18,11 +19,16 @@ import (
 	"time"
 
 	"github.com/sevenhi/daepulse/internal/auth"
+	"github.com/sevenhi/daepulse/internal/upgrade"
 )
 
-// No production controller is linked. Only tests construct a runnable API.
-const UpgradeExecutionEnabled = false
+// UpgradeExecutionEnabled is defined per build target in execution_*.go.
 const upgradePath = "/api/system/upgrade"
+
+// platformExecutionEnabled mirrors compile-time UpgradeExecutionEnabled; it is a
+// package variable solely so unit tests on amd64 hosts can exercise the arm64
+// enablement-gate branch deterministically (never overridden in production).
+var platformExecutionEnabled = UpgradeExecutionEnabled
 
 type upgradeBackup struct {
 	ID      string    `json:"backup_id"`
@@ -58,6 +64,38 @@ type upgradeAPI struct {
 	mu               sync.Mutex
 	tokens           map[string]confirmation
 	clock            func() time.Time
+	// checkEnablement validates the root-only local enablement credential before
+	// any upgrade write is admitted. Nil uses the default production check on
+	// /etc/daepulse/upgrade/enablement.json (path overrideable via
+	// localEnablementPaths for package tests).
+	checkEnablement func() error
+}
+
+// localEnablementPaths can be overridden by package tests to point into t.TempDir().
+// Production values are empty -> upgrade.CheckLocalEnablement production paths.
+var localEnablementPaths struct {
+	cred, upgrader, initScript string
+	uid, gid                   uint32
+}
+
+func (a *upgradeAPI) verifyLocalEnablement() error {
+	if a.checkEnablement != nil {
+		return a.checkEnablement()
+	}
+	cred := localEnablementPaths.cred
+	upg := localEnablementPaths.upgrader
+	initS := localEnablementPaths.initScript
+	if cred == "" {
+		cred = upgrade.ProductionEnablementPath
+	}
+	if upg == "" {
+		upg = upgrade.EnablementTargetUpgraderPath
+	}
+	if initS == "" {
+		initS = upgrade.EnablementTargetInitPath
+	}
+	_, err := upgrade.CheckLocalEnablement(cred, upg, initS, localEnablementPaths.uid, localEnablementPaths.gid)
+	return err
 }
 
 // Per-route write deadlines for the four upgrade write endpoints.
@@ -143,7 +181,11 @@ func (a *upgradeAPI) snapshot(job string) upgradeStatus {
 	if a.controller != nil {
 		s = a.controller.status("")
 		if a.journal != nil {
+			serr := a.journal.syncManualLockWithVault()
 			o, err := a.journal.observe(s)
+			if serr != nil && err == nil {
+				err = serr
+			}
 			if err != nil {
 				s = upgradeStatus{Phase: "unknown"}
 			} else {
@@ -226,10 +268,32 @@ func (a *upgradeAPI) serve(w http.ResponseWriter, r *http.Request, action string
 		return
 	}
 	if action == "status" {
+		if a.journal != nil {
+			if serr := a.journal.syncManualLockWithVault(); serr != nil {
+				upgradeError(w, 503, "ERR_OPERATION_UNKNOWN")
+				return
+			}
+		}
 		writeJSON(w, 200, a.snapshot(r.URL.Query().Get("job_id")))
 		return
 	}
-	if !a.enabled || a.controller == nil {
+	if !a.enabled {
+		upgradeError(w, 503, "ERR_UPGRADE_EXECUTION_DISABLED")
+		return
+	}
+	// Local enablement gate: capability enabled on this build still requires a
+	// valid root-only enablement credential matching live upgrader+init SHA-256.
+	// Auth already passed above (401 for anonymous); failures here are 503 with
+	// zero disk writes and zero task creation. Checked BEFORE controller==nil /
+	// trust-anchor / manual-lock short-circuits so arm64 without credential always
+	// answers ERR_LOCAL_ENABLEMENT_REQUIRED rather than controller-disabled.
+	if platformExecutionEnabled {
+		if err := a.verifyLocalEnablement(); err != nil {
+			upgradeError(w, 503, "ERR_LOCAL_ENABLEMENT_REQUIRED")
+			return
+		}
+	}
+	if a.controller == nil {
 		upgradeError(w, 503, "ERR_UPGRADE_EXECUTION_DISABLED")
 		return
 	}
@@ -245,6 +309,15 @@ func (a *upgradeAPI) serve(w http.ResponseWriter, r *http.Request, action string
 	if !opaqueID.MatchString(job) || len(r.Header.Values("X-Operation-ID")) != 1 {
 		upgradeError(w, 400, "ERR_OPERATION_ID")
 		return
+	}
+	// Attempt journal manual-lock reconciliation BEFORE evaluating 423: when
+	// vault is clean idle and clearManualLock persist fails (EIO), respond 503
+	// (ERR_OPERATION_UNKNOWN) — never mask the persist failure as 423/409.
+	if a.journal != nil {
+		if serr := a.journal.syncManualLockWithVault(); serr != nil {
+			upgradeError(w, 503, "ERR_OPERATION_UNKNOWN")
+			return
+		}
 	}
 	view := a.snapshot("")
 	if view.Phase == "failed_manual_required" || view.Phase == "unknown" || a.journal == nil {
@@ -304,28 +377,44 @@ func (a *upgradeAPI) serve(w http.ResponseWriter, r *http.Request, action string
 		return
 	}
 	defer a.busy.Store(false)
-	if !a.journal.reserve(job) {
+	if ok, rerr := a.journal.reserveErr(job); rerr != nil {
+		upgradeError(w, 503, "ERR_OPERATION_UNKNOWN")
+		return
+	} else if !ok {
 		upgradeError(w, 409, "ERR_BUSY")
 		return
 	}
-	reject := func() { a.journal.observe(upgradeStatus{Job: job, Phase: "aborted_recovered"}) }
+	// abortPreparing unifies cleanup of `preparing` reserved placeholders on
+	// reject / failure paths in a SINGLE WithOpsLock transaction (including
+	// single-lock compensation of stranded preparing on write failure — NO
+	// second lock acquisition). ANY persistence error returns non-nil and maps
+	// strictly to HTTP 503 (never 409/400).
+	abortPreparing := func(terminalPhase string) error {
+		return a.journal.finishPreparing(job, terminalPhase)
+	}
 	var parts map[string][]byte
 	if action == "offline" {
 		var status int
 		parts, status = readBundle(w, r)
 		if status != 0 {
-			reject()
+			if cerr := abortPreparing("aborted_recovered"); cerr != nil {
+				upgradeError(w, 503, "ERR_OPERATION_UNKNOWN")
+				return
+			}
 			upgradeError(w, status, "ERR_BUNDLE")
 			return
 		}
 		if hex.EncodeToString(parts["binary"]) != target {
-			reject()
+			if cerr := abortPreparing("aborted_recovered"); cerr != nil {
+				upgradeError(w, 503, "ERR_OPERATION_UNKNOWN")
+				return
+			}
 			upgradeError(w, 400, "ERR_DIGEST")
 			return
 		}
 	}
 	if !a.controller.accept(c.job, action, target, parts) {
-		if _, err := a.journal.observe(upgradeStatus{Job: job, Phase: "aborted_rejected"}); err != nil {
+		if cerr := abortPreparing("aborted_rejected"); cerr != nil {
 			upgradeError(w, 503, "ERR_OPERATION_UNKNOWN")
 			return
 		}
@@ -333,6 +422,33 @@ func (a *upgradeAPI) serve(w http.ResponseWriter, r *http.Request, action string
 		return
 	}
 	writeJSON(w, 202, map[string]string{"job_id": c.job})
+}
+
+// manualFailureClearer is implemented by controllers that support local manual
+// failure clearing (e.g. ProdMachineController).
+type manualFailureClearer interface {
+	ClearManualFailure() error
+}
+
+// clearManualFailure performs controller manual-failure clearing and then, in
+// the same logical operation, unlocks the persisted operations journal manual
+// lock (failed_manual_required -> aborted_recovered keeping ID anti-replay) so
+// new requests can enter acceptance after clear and stay aligned across restart.
+func (a *upgradeAPI) clearManualFailure() error {
+	if a.controller == nil || a.journal == nil {
+		return errors.New("manual failure clear unavailable")
+	}
+	cl, ok := a.controller.(manualFailureClearer)
+	if !ok {
+		return errors.New("controller does not support ClearManualFailure")
+	}
+	if err := cl.ClearManualFailure(); err != nil {
+		return err
+	}
+	if err := a.journal.clearManualLock(); err != nil {
+		return fmt.Errorf("controller manual failure cleared but journal unlock failed: %w", err)
+	}
+	return nil
 }
 
 const overhead = 256 << 10

@@ -25,10 +25,17 @@ const (
 	recoveryMaxSize   = binaryLimit
 )
 
-// productionRecoveryKeys returns the independently provisioned recovery trust
-// anchor. It is intentionally EMPTY until the offline recovery public key is
-// separately approved and embedded: an empty recovery anchor fails closed.
-func productionRecoveryKeys() []ed25519.PublicKey { return []ed25519.PublicKey{} }
+// productionRecoveryKeys returns the independently provisioned offline recovery
+// trust anchor R (32-byte raw Ed25519 public key ONLY; NO private key or seed is
+// ever embedded). Distinct and disjoint from release signing key P.
+// KEY_ID (SHA-256 of R_PUB): 49ecc92cabd37040fd95a082d71957250e7497148f708b39d862309a231fd961
+func productionRecoveryKeys() []ed25519.PublicKey {
+	pub, err := hex.DecodeString("ef1f13bc3bfa1b05e38e8c27776a4a115571ee4450c6efeabc5fc184f61fa52b")
+	if err != nil || len(pub) != ed25519.PublicKeySize {
+		panic("invalid embedded production recovery public key")
+	}
+	return []ed25519.PublicKey{ed25519.PublicKey(pub)}
+}
 
 var (
 	ErrRecoveryAnchorEmpty   = errors.New("production recovery anchor unconfigured (fail-closed)")
@@ -303,7 +310,7 @@ func validateRecoveryFields(c RecoveryCredential) error {
 
 // VerifyRecoveryCredential verifies a signed credential A against the embedded
 // recovery trust anchor using external raw 64-byte signature sig and the exact
-// original raw bytes of A. Fails closed while productionRecoveryKeys() is empty.
+// original raw bytes of A. Fails closed if productionRecoveryKeys() is empty.
 func VerifyRecoveryCredential(raw, sig []byte) (RecoveryCredential, error) {
 	return verifyRecoveryWithKeys(productionKeys(), productionRecoveryKeys(), raw, sig)
 }

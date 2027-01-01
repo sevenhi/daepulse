@@ -52,6 +52,25 @@ func (f *fakeUpgrade) accept(job, action, target string, parts map[string][]byte
 	return action != "offline" || len(parts) == 3
 }
 func TestUpgradeContract(t *testing.T) {
+	// Isolate platform execution capability AND enablement credential paths
+	// for the ENTIRE test (including arm64 where UpgradeExecutionEnabled=true)
+	// so NO subtest ever touches host /etc/daepulse/upgrade/operations.json or
+	// host enablement credential paths. Do NOT call t.Parallel with globals.
+	savedCap, savedPaths := platformExecutionEnabled, localEnablementPaths
+	platformExecutionEnabled = false
+	tmpCredDir := t.TempDir()
+	localEnablementPaths = struct {
+		cred, upgrader, initScript string
+		uid, gid                   uint32
+	}{
+		cred:       filepath.Join(tmpCredDir, "enablement.json"),
+		upgrader:   filepath.Join(tmpCredDir, "daepulse-upgrader"),
+		initScript: filepath.Join(tmpCredDir, "daepulse-upgrader.init"),
+		uid:        uint32(os.Geteuid()),
+		gid:        uint32(os.Getegid()),
+	}
+	t.Cleanup(func() { platformExecutionEnabled, localEnablementPaths = savedCap, savedPaths })
+
 	cfg := config.Default()
 	cfg.Storage.DataDir = t.TempDir()
 	cfg.Auth.AdminToken = "test-admin-upgrade"
@@ -110,8 +129,8 @@ func TestUpgradeContract(t *testing.T) {
 			}
 			a.enabled = false
 		}
-		if len(a.tokens) != 0 || UpgradeExecutionEnabled {
-			t.Fatal()
+		if len(a.tokens) != 0 || UpgradeExecutionEnabled != expectedBuildExecEnabled {
+			t.Fatalf("unexpected tokens or UpgradeExecutionEnabled=%v (want %v)", UpgradeExecutionEnabled, expectedBuildExecEnabled)
 		}
 	})
 	a.trusted = true
@@ -136,7 +155,7 @@ func TestUpgradeContract(t *testing.T) {
 	if e := os.WriteFile(filepath.Join(dir, "operations.json"), []byte(`{"Phases":{}}`), 0600); e != nil {
 		t.Fatal(e)
 	}
-	a.journal = &operationStore{dir}
+	a.journal = &operationStore{dir: dir}
 	sum := sha256.Sum256([]byte("binary"))
 	target := hex.EncodeToString(sum[:])
 	headers := func(op string) map[string]string {
@@ -276,7 +295,7 @@ func TestUpgradeContract(t *testing.T) {
 		want(send(mux, "upgrade", nil, first), 409)
 		mock.reject = false
 		fresh := http.NewServeMux()
-		s.mountUpgrade(fresh, &upgradeAPI{enabled: true, trusted: true, controller: mock, journal: &operationStore{dir}})
+		s.mountUpgrade(fresh, &upgradeAPI{enabled: true, trusted: true, controller: mock, journal: &operationStore{dir: dir}})
 		w := send(fresh, "status?job_id="+first["X-Operation-ID"], nil, first)
 		want(w, 200)
 		if !strings.Contains(w.Body.String(), "aborted_rejected") {
@@ -300,7 +319,7 @@ func TestUpgradeContract(t *testing.T) {
 		want(send(mux, "upgrade", nil, first), 202) // discard the response and reconstruct the API
 		want(send(mux, "upgrade", nil, second), 409)
 		want(send(mux, "upgrade", nil, first), 403)
-		again := &upgradeAPI{enabled: true, trusted: true, controller: mock, journal: &operationStore{dir}}
+		again := &upgradeAPI{enabled: true, trusted: true, controller: mock, journal: &operationStore{dir: dir}}
 		fresh := http.NewServeMux()
 		s.mountUpgrade(fresh, again)
 		mock.view = upgradeStatus{Phase: "idle"}

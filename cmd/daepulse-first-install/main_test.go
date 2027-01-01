@@ -803,14 +803,11 @@ func TestCrossGenerationAndTamperedAbsentTargetRollbackRefused(t *testing.T) {
 	if _, err := os.Lstat(targetAbs); err != nil {
 		t.Fatal("symlink must remain untouched")
 	}
-	// Restore original A target and confirm clean rollback succeeds for valid sha.
+	// Even after restoring payload A bytes, generation advanced to B: stale A rollback refused.
 	_ = os.Remove(targetAbs)
 	_ = os.WriteFile(targetAbs, payloadA, 0755)
-	if code, err := runFull(modeRollback, targetUpgrader, "", "", targetAbsentMark, targetUpgrader, root, dataDir, idA); err != nil || code != 0 {
-		t.Fatalf("valid same-generation rollback should succeed: %d %v", code, err)
-	}
-	if _, err := os.Lstat(targetAbs); !errors.Is(err, os.ErrNotExist) {
-		t.Fatal("valid rollback should have removed target")
+	if code, err := runFull(modeRollback, targetUpgrader, "", "", targetAbsentMark, targetUpgrader, root, dataDir, idA); err == nil || code == 0 {
+		t.Fatalf("stale A rollback after B advanced generation must still refuse, got %d %v", code, err)
 	}
 }
 
@@ -853,5 +850,87 @@ func TestRollbackPrecheckZeroDirCreationOrPermChange(t *testing.T) {
 	}
 	if ents, _ := os.ReadDir(bdirPath); len(ents) != 1 || ents[0].Name() != "state" {
 		t.Fatalf("rollback wrote files into bad generation dir: %+v", ents)
+	}
+}
+
+func TestSamePayloadDifferentInstallIDAndFlockGuard(t *testing.T) {
+	root := t.TempDir()
+	_ = os.Chmod(root, 0700)
+	usrBin := filepath.Join(root, "usr", "bin")
+	if err := os.MkdirAll(usrBin, 0755); err != nil {
+		t.Fatal(err)
+	}
+	orig := []byte("ORIG_PANEL_0_3_1")
+	_ = os.WriteFile(filepath.Join(usrBin, "daepulse"), orig, 0755)
+	payload := []byte("SAME_PAYLOAD_BYTES")
+	src := filepath.Join(root, "src")
+	_ = os.WriteFile(src, payload, 0755)
+	sum := shaHex(payload)
+	dataDir := defaultDataDir
+
+	// Same payload installed first with install_id=A then install_id=B.
+	if code, err := runFull(modeInstall, "/usr/bin/daepulse", src, "", sum, "/usr/bin/daepulse", root, dataDir, "A"); err != nil || code != 0 {
+		t.Fatalf("install A failed: %d %v", code, err)
+	}
+	if code, err := runFull(modeInstall, "/usr/bin/daepulse", src, "", sum, "/usr/bin/daepulse", root, dataDir, "B"); err != nil || code != 0 {
+		t.Fatalf("install B failed: %d %v", code, err)
+	}
+	// Rollback A (stale install_id, SAME payload sha) MUST be rejected and leave B's target untouched.
+	// Pass the REAL original sha (shaHex(orig)), not the installed payload sum, so
+	// the expected-sha mismatch check does not mask the cross-generation guard.
+	origSHA := shaHex(orig)
+	if code, err := runFull(modeRollback, "/usr/bin/daepulse", "", "", origSHA, "/usr/bin/daepulse", root, dataDir, "A"); err == nil || code == 0 {
+		t.Fatalf("same-payload cross-install_id rollback A must fail, got code=%d err=%v", code, err)
+	}
+	if got := mustRead(t, filepath.Join(usrBin, "daepulse")); string(got) != string(payload) {
+		t.Fatalf("target modified by refused cross-gen rollback: %q", got)
+	}
+
+	// External flock hold on .first-install.lock blocks BOTH install and rollback with zero live change.
+	lockPath := filepath.Join(root, strings.TrimPrefix(dataDir, "/"), "upgrade", maintLockName)
+	lf, err := os.OpenFile(lockPath, os.O_RDWR, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lf.Close()
+	if err := syscall.Flock(int(lf.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		t.Fatal(err)
+	}
+	defer syscall.Flock(int(lf.Fd()), syscall.LOCK_UN)
+
+	beforeSHA := shaHex(mustRead(t, filepath.Join(usrBin, "daepulse")))
+	if code, err := runFull(modeInstall, "/usr/bin/daepulse", src, "", sum, "/usr/bin/daepulse", root, dataDir, "B"); err == nil || code == 0 {
+		t.Fatal("install must fail fast while external process holds maintenance flock")
+	}
+	if code, err := runFull(modeRollback, "/usr/bin/daepulse", "", "", sum, "/usr/bin/daepulse", root, dataDir, "B"); err == nil || code == 0 {
+		t.Fatal("rollback must fail fast while external process holds maintenance flock")
+	}
+	if shaHex(mustRead(t, filepath.Join(usrBin, "daepulse"))) != beforeSHA {
+		t.Fatal("live target changed while lock acquisition failed")
+	}
+	_ = syscall.Flock(int(lf.Fd()), syscall.LOCK_UN)
+
+	// Valid same-generation re-entry (install_id=B) and rollback B pass; B's original was payload A.
+	if code, err := runFull(modeInstall, "/usr/bin/daepulse", src, "", sum, "/usr/bin/daepulse", root, dataDir, "B"); err != nil || code != 0 {
+		t.Fatalf("legit B reentry after releasing lock failed: %d %v", code, err)
+	}
+	if code, err := runFull(modeRollback, "/usr/bin/daepulse", "", "", sum, "/usr/bin/daepulse", root, dataDir, "B"); err != nil || code != 0 {
+		t.Fatalf("legit B rollback failed: %d %v", code, err)
+	}
+	if got := mustRead(t, filepath.Join(usrBin, "daepulse")); string(got) != string(payload) {
+		t.Fatalf("B rollback restored %q want %q", got, payload)
+	}
+
+	// generation.marker strict format: reject trailing tokens / wrong install_id / dup keys.
+	canon, _ := json.Marshal(generationMarkerDoc{InstallID: "A", PayloadSHA: sum})
+	for _, bad := range [][]byte{
+		append(canon, []byte(" {}")...),
+		[]byte(`{"install_id":"A","payload_sha256":"` + sum + `","extra":"x"}`),
+		[]byte(`{"install_id":"A","install_id":"B","payload_sha256":"` + sum + `"}`),
+		[]byte(`{"install_id":"A","payload_sha256":null}`),
+	} {
+		if _, _, err := parseGenerationMarker(bad); err == nil {
+			t.Fatalf("parseGenerationMarker must reject malformed %s", bad)
+		}
 	}
 }

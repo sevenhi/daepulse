@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 
 	"github.com/sevenhi/daepulse/internal/upgrade"
 )
@@ -44,12 +45,21 @@ type ProductionOpsStore struct {
 }
 
 var (
-	ErrOpsCorrupt  = errors.New("operations.json corrupt or unsafe (fail-closed)")
-	ErrOpsMissing  = errors.New("operations.json missing (fail-closed; first-install init required)")
-	ErrOpsRollback = errors.New("operations.json sequence rollback rejected")
-	ErrOpsSeqStale = errors.New("operations.json stale sequence")
-	ErrOpsExists   = errors.New("operations.json already exists; refusing re-init")
+	ErrOpsCorrupt     = errors.New("operations.json corrupt or unsafe (fail-closed)")
+	ErrOpsMissing     = errors.New("operations.json missing (fail-closed; first-install init required)")
+	ErrOpsRollback    = errors.New("operations.json sequence rollback rejected")
+	ErrOpsSeqStale    = errors.New("operations.json stale sequence")
+	ErrOpsExists      = errors.New("operations.json already exists; refusing re-init")
+	ErrOpsLockTimeout = errors.New("operations.lock acquire timeout (busy)")
 )
+
+// DefaultOpsLockTimeout is the bounded exclusive lock acquisition budget for
+// Load/Update/Save paths (never blocks indefinitely on a wedged holder).
+const DefaultOpsLockTimeout = 2 * time.Second
+
+// prodVaultCleanIdleProbeFn, when bound by upgrade_prod_wiring.go init, returns
+// true ONLY if the real vault currently has NO manual seal and clean Phase=idle.
+var prodVaultCleanIdleProbeFn func() bool
 
 // OpenProductionOpsStore opens the fixed production directory. Requires root.
 func OpenProductionOpsStore() (*ProductionOpsStore, error) {
@@ -130,6 +140,13 @@ func InitFirstInstallOpsAt(dirPath string, wantUID uint32, initialSeq uint64) (*
 // operations.json — whose inode is replaced by atomic renameat — operations.lock
 // keeps a stable inode so flock serializes Save/Init across all handles/processes.
 func (s *ProductionOpsStore) lockOpsFile(how int) (*os.File, error) {
+	return s.lockOpsFileTimeout(how, DefaultOpsLockTimeout)
+}
+
+// lockOpsFileTimeout acquires operations.lock with LOCK_NB, polling on a short
+// bounded backoff until timeout. Returns ErrOpsLockTimeout on deadline instead
+// of blocking forever in kernel flock.
+func (s *ProductionOpsStore) lockOpsFileTimeout(how int, timeout time.Duration) (*os.File, error) {
 	fd, err := syscall.Openat(int(s.dir.Fd()), productionOpsLockName, syscall.O_RDWR|syscall.O_CREAT|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0600)
 	if err != nil {
 		return nil, err
@@ -140,11 +157,51 @@ func (s *ProductionOpsStore) lockOpsFile(how int) (*os.File, error) {
 		f.Close()
 		return nil, ErrOpsCorrupt
 	}
-	if err := syscall.Flock(fd, how); err != nil {
-		f.Close()
-		return nil, err
+	if timeout <= 0 {
+		timeout = DefaultOpsLockTimeout
 	}
-	return f, nil
+	deadline := time.Now().Add(timeout)
+	for {
+		err := syscall.Flock(fd, how|syscall.LOCK_NB)
+		if err == nil {
+			return f, nil
+		}
+		if err != syscall.EWOULDBLOCK && err != syscall.EAGAIN && err != syscall.EINTR {
+			f.Close()
+			return nil, err
+		}
+		if !time.Now().Before(deadline) {
+			f.Close()
+			return nil, ErrOpsLockTimeout
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// WithOpsLock executes fn under ONE bounded exclusive LOCK_EX on operations.lock
+// (plus s.mu for this handle). The provided save callback writes a new sequence
+// via non-reentrant unlocked helpers (NO nested flock, NO self-deadlock), and fn
+// must ONLY use doc + save (never st.Load/st.SaveNext inside fn).
+func (s *ProductionOpsStore) WithOpsLock(timeout time.Duration, fn func(doc OpsDocument, save func(map[string]string) (uint64, error)) error) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	lf, err := s.lockOpsFileTimeout(syscall.LOCK_EX, timeout)
+	if err != nil {
+		return err
+	}
+	defer unlockOpsFile(lf)
+	doc, err := s.loadUnlocked()
+	if err != nil {
+		return err
+	}
+	if doc.Seq < s.lastSeq {
+		return ErrOpsRollback
+	}
+	s.lastSeq = doc.Seq
+	save := func(phases map[string]string) (uint64, error) {
+		return s.saveNextUnlocked(phases)
+	}
+	return fn(doc, save)
 }
 
 func unlockOpsFile(f *os.File) {
@@ -161,17 +218,21 @@ func (s *ProductionOpsStore) Close() {
 func (s *ProductionOpsStore) Load() (OpsDocument, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	lf, err := s.lockOpsFile(syscall.LOCK_SH)
+	lf, err := s.lockOpsFileTimeout(syscall.LOCK_SH, DefaultOpsLockTimeout)
 	if err != nil {
 		return OpsDocument{}, err
 	}
 	defer unlockOpsFile(lf)
+	return s.loadUnlocked()
+}
+
+// loadUnlocked reads and validates operations.json. Caller MUST hold operations.lock
+// (SH or EX) and s.mu, and must NOT call public Load/SaveNext.
+func (s *ProductionOpsStore) loadUnlocked() (OpsDocument, error) {
 	doc, err := s.loadLocked()
 	if err != nil {
 		return OpsDocument{}, err
 	}
-	// Reject a persisted sequence lower than the high-water mark this handle
-	// already observed (anti-rollback regression check).
 	if doc.Seq < s.lastSeq {
 		return OpsDocument{}, ErrOpsRollback
 	}
@@ -180,28 +241,29 @@ func (s *ProductionOpsStore) Load() (OpsDocument, error) {
 }
 
 // SaveNext atomically allocates and persists the next monotonic sequence number
-// under the cross-process LOCK_EX lock. Inside the lock it reloads the latest
-// on-disk seq and computes next = max(disk.Seq, handle.lastSeq)+1, so two handles
-// racing concurrently never clobber each other, skip, or reuse a seq.
+// under the bounded cross-process LOCK_EX lock. Inside the lock it reloads the
+// latest on-disk seq and computes next = cur.Seq+1.
 func (s *ProductionOpsStore) SaveNext(phases map[string]string) (uint64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if phases == nil {
-		phases = map[string]string{}
-	}
-	lf, err := s.lockOpsFile(syscall.LOCK_EX)
+	lf, err := s.lockOpsFileTimeout(syscall.LOCK_EX, DefaultOpsLockTimeout)
 	if err != nil {
 		return 0, err
 	}
 	defer unlockOpsFile(lf)
+	return s.saveNextUnlocked(phases)
+}
+
+// saveNextUnlocked persists next sequence. Caller MUST hold EX lock and s.mu.
+func (s *ProductionOpsStore) saveNextUnlocked(phases map[string]string) (uint64, error) {
+	if phases == nil {
+		phases = map[string]string{}
+	}
 	cur, err := s.loadLocked()
 	if err != nil {
 		return 0, err
 	}
-	if cur.Seq < s.lastSeq {
-		return 0, ErrOpsRollback
-	}
-	if cur.Seq == math.MaxUint64 {
+	if cur.Seq < s.lastSeq || cur.Seq == math.MaxUint64 {
 		return 0, ErrOpsRollback
 	}
 	next := cur.Seq + 1

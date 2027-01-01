@@ -4,8 +4,11 @@ import (
 	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -39,35 +42,153 @@ func makeRawCredentialA(t *testing.T, priv ed25519.PrivateKey) []byte {
 }
 
 func TestRecoveryAnchorSeparationPR(t *testing.T) {
-	if len(productionRecoveryKeys()) != 0 {
-		t.Fatal("productionRecoveryKeys must remain empty (fail-closed) in this stage")
+	const wantRHex = "ef1f13bc3bfa1b05e38e8c27776a4a115571ee4450c6efeabc5fc184f61fa52b"
+	const wantRKeyID = "49ecc92cabd37040fd95a082d71957250e7497148f708b39d862309a231fd961"
+	const wantPKeyID = "cb56dab67cecfd15eb1ffacba37ac6f495d2784083219f506c60730575d3a4fc"
+	recs := productionRecoveryKeys()
+	if len(recs) != 1 || len(recs[0]) != 32 {
+		t.Fatalf("productionRecoveryKeys must contain exactly one 32-byte key, got %d", len(recs))
+	}
+	if hex.EncodeToString(recs[0]) != wantRHex {
+		t.Fatalf("R public key mismatch: got %x", recs[0])
+	}
+	if sum := sha256.Sum256(recs[0]); hex.EncodeToString(sum[:]) != wantRKeyID || RecoveryKeyID(recs[0]) != wantRKeyID {
+		t.Fatalf("R_KEY_ID mismatch: sha256=%x", sum)
 	}
 	if err := CheckProductionAnchorSeparation(); err != nil {
-		t.Fatalf("disjoint production anchors must pass: %v", err)
+		t.Fatalf("disjoint production anchors P and R must pass separation: %v", err)
 	}
 	prodPub := productionKeys()[0]
-	if err := checkAnchorDisjoint([]ed25519.PublicKey{prodPub}, []ed25519.PublicKey{prodPub}); !errors.Is(err, ErrRecoveryOverlap) {
-		t.Fatalf("expected overlap rejection for same key, got %v", err)
+	pSum := sha256.Sum256(prodPub)
+	if hex.EncodeToString(pSum[:]) != wantPKeyID {
+		t.Fatalf("P_KEY_ID unexpected: %x", pSum)
 	}
-	_, recPriv, _ := ed25519.GenerateKey(rand.Reader)
-	recPub := recPriv.Public().(ed25519.PublicKey)
-	if err := checkAnchorDisjoint([]ed25519.PublicKey{prodPub}, []ed25519.PublicKey{recPub}); err != nil {
-		t.Fatalf("distinct keys must pass: %v", err)
+	// Strict P != R mutual exclusion: neither bytes nor key_id may match.
+	if bytes.Equal(prodPub, recs[0]) || digest(prodPub) == digest(recs[0]) {
+		t.Fatal("P and R must be strictly distinct in both key bytes and KEY_ID")
 	}
-	// Empty production recovery anchor fails closed on verify regardless of valid sig.
+	// Empty recovery anchor STILL fails closed when explicitly passed (parameter-level fail-closed).
 	_, priv, _ := ed25519.GenerateKey(rand.Reader)
 	raw := makeRawCredentialA(t, priv)
 	sig, err := SignRecoveryRaw(priv, raw)
 	if err != nil || len(sig) != ed25519.SignatureSize {
 		t.Fatalf("sign raw failed: %v", err)
 	}
-	if _, err := VerifyRecoveryCredential(raw, sig); !errors.Is(err, ErrRecoveryAnchorEmpty) {
-		t.Fatalf("empty production recovery anchor must fail closed, got %v", err)
+	if _, err := verifyRecoveryWithKeys(productionKeys(), nil, raw, sig); !errors.Is(err, ErrRecoveryAnchorEmpty) {
+		t.Fatalf("empty recovery anchor passed explicitly must fail closed with ErrRecoveryAnchorEmpty, got %v", err)
 	}
-	// P/R swap: signing with prod key and putting key in rec overlap must reject.
-	if _, err := verifyRecoveryWithKeys([]ed25519.PublicKey{prodPub}, []ed25519.PublicKey{prodPub}, raw, sig); !errors.Is(err, ErrRecoveryOverlap) {
-		t.Fatalf("P==R overlap must fail with ErrRecoveryOverlap, got %v", err)
+	// Valid production anchor: unknown/ephemeral signer fails closed under VerifyRecoveryCredential.
+	if _, err := VerifyRecoveryCredential(raw, sig); !errors.Is(err, ErrRecoveryAuthSignature) && !errors.Is(err, ErrRecoveryAuthInvalid) {
+		t.Fatalf("untrusted signer must fail closed against production R anchor, got %v", err)
 	}
+	// P/R swap: overlap must reject.
+	if err := checkAnchorDisjoint([]ed25519.PublicKey{prodPub}, []ed25519.PublicKey{prodPub}); !errors.Is(err, ErrRecoveryOverlap) {
+		t.Fatalf("expected overlap rejection for same key, got %v", err)
+	}
+}
+
+func TestRecoveryProductionAnchorCrossImpersonationPR(t *testing.T) {
+	recs := productionRecoveryKeys()
+	prods := productionKeys()
+	rID := RecoveryKeyID(recs[0])
+
+	// 1. Attacker with P's role (simulated by an external key not in R) signs A claiming
+	//    R_KEY_ID or P key_id -> production VerifyRecoveryCredential hard-rejects.
+	_, pSimPriv, _ := ed25519.GenerateKey(rand.Reader)
+	rawP := makeRawCredentialA(t, pSimPriv) // key_id = attacker key hash
+	sigP, err := SignRecoveryRaw(pSimPriv, rawP)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := VerifyRecoveryCredential(rawP, sigP); err == nil {
+		t.Fatal("P-role (non-R) signature on A must be rejected by production R anchor")
+	}
+	// Even if attacker sets A's key_id field to R_KEY_ID with non-R signature, reject.
+	rawFakeRID := makeRawCredentialAWithKeyID(t, rID)
+	sigFakeR, err := SignRecoveryRaw(pSimPriv, rawFakeRID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := VerifyRecoveryCredential(rawFakeRID, sigFakeR); err == nil {
+		t.Fatal("non-R private key signing A with key_id=R_KEY_ID must be rejected (key_id must match pub hash)")
+	}
+	// key_id mismatch directly rejected by verifyRecoveryWithKeys with R in trust set.
+	if _, err := verifyRecoveryWithKeys(prods, recs, rawFakeRID, sigFakeR); err == nil {
+		t.Fatal("key_id R_KEY_ID must not be trusted without matching public key hash and signature")
+	}
+
+	// 2. R private key role signing release manifest M via manifest.go verify():
+	//    we cannot use R's offline private key (never in repo); test both directions:
+	//    (a) actual production P keys table rejects a manifest signed by simulated R priv
+	//        whose key_id equals real R_KEY_ID? verify() requires digest(pub)==hint.ID, so
+	//        to bind R_KEY_ID to a signer we verify with verify() using R pub as table and
+	//        a signature produced by non-R key -> hard reject ("invalid release signature").
+	// Full schema_version=2 manifest fixture passing parse()/validWeb() format
+	// checks so verify() reaches signature verification (fails BEFORE parse()).
+	fullManifest := func(keyID string) []byte {
+		h := strings.Repeat("a", 64)
+		web := fmt.Sprintf(`{"/":"%s","/assets/app.js":"%s"}`, strings.Repeat("b", 64), h)
+		m := fmt.Sprintf(`{"schema_version":2,"repo":"sevenhi/daepulse","tag":"v0.4.0","version":"0.4.0","commit":"%s","published_at":"2026-12-28T08:00:00Z","web_assets_sha256":%s,"assets":[{"name":"daepulse-linux-arm64","os":"linux","arch":"arm64","size":1024,"sha256":"%s"},{"name":"daepulse-linux-amd64","os":"linux","arch":"amd64","size":1024,"sha256":"%s"}],"key_id":"%s"}`,
+			strings.Repeat("c", 40), web, strings.Repeat("d", 64), strings.Repeat("e", 64), keyID)
+		// Sanity: if signed with its matching key, the fixture itself passes verify().
+		return []byte(m)
+	}
+	rawM := fullManifest(rID)
+	// Verify fixture completeness: R's pubkey is in recs, a signature by non-R key
+	// must fail specifically with "invalid release signature", NOT a format error.
+	forgedSig := make([]byte, ed25519.SignatureSize)
+	_, rndPriv, _ := ed25519.GenerateKey(rand.Reader)
+	forgedSig = ed25519.Sign(rndPriv, rawM)
+	if _, _, err := verify(recs, rawM, forgedSig, "v0.4.0", "0.3.1", "arm64"); err == nil ||
+		!strings.Contains(err.Error(), "invalid release signature") {
+		t.Fatalf("manifest M with key_id=R_KEY_ID signed by non-R key must fail signature verification, got %v", err)
+	}
+	// Same fixture signed by a key that is NOT in recs (and signed by rndPriv whose
+	// key_id does not match) fails key lookup -> also "invalid release signature".
+	// Simulated R-role private key (not P) signing M for P's key_id also fails verify().
+	pID := RecoveryKeyID(prods[0])
+	rawM2 := fullManifest(pID)
+	sigSimR := ed25519.Sign(rndPriv, rawM2)
+	if _, _, err := verify(prods, rawM2, sigSimR, "v0.4.0", "0.3.1", "arm64"); err == nil ||
+		!strings.Contains(err.Error(), "invalid release signature") {
+		t.Fatalf("manifest M with key_id=P_KEY_ID signed by non-P key must fail signature verification, got %v", err)
+	}
+	// Positive fixture control: signed by rndPriv with its own key_id, verify()
+	// with [pubOf(rndPriv)] passes parse() + signature completely, proving the
+	// fixture is format-complete and only the signer/key binding fails above.
+	otherPub := rndPriv.Public().(ed25519.PublicKey)
+	rawSelf := fullManifest(RecoveryKeyID(otherPub))
+	sigSelf := ed25519.Sign(rndPriv, rawSelf)
+	if _, _, err := verify([]ed25519.PublicKey{otherPub}, rawSelf, sigSelf, "v0.4.0", "0.3.1", "arm64"); err != nil {
+		t.Fatalf("complete manifest fixture must pass format+signature verify with matching key: %v", err)
+	}
+	// Also VerifyRelease production path rejects R-role/random key manifest.
+	if err := VerifyRelease(rawM, forgedSig, "v0.4.0"); err == nil ||
+		!strings.Contains(err.Error(), "invalid release signature") {
+		t.Fatalf("VerifyRelease production must reject manifest claiming R_KEY_ID with signature error, got %v", err)
+	}
+
+	// 3. P public key is NOT inside R trust set.
+	for _, rk := range recs {
+		if bytes.Equal(rk, prods[0]) {
+			t.Fatal("P public key must not be in R trust set")
+		}
+	}
+}
+
+func makeRawCredentialAWithKeyID(t *testing.T, keyID string) []byte {
+	t.Helper()
+	raw := makeRawCredentialA(t, ed25519.NewKeyFromSeed(make([]byte, 32)))
+	var m map[string]any
+	if err := json.Unmarshal(raw, &m); err != nil {
+		t.Fatal(err)
+	}
+	m["key_id"] = keyID
+	out, err := json.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
 }
 
 func TestRecoveryCredentialRawBytesDomainAndStrictJSON(t *testing.T) {

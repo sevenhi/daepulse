@@ -6,11 +6,97 @@ import (
 	"errors"
 	"reflect"
 	"slices"
+	"sync"
 	"syscall"
 	"time"
 )
 
 var deferred = errors.New("recovery handed to later supervisor")
+
+// managedPanelLifecycle is implemented ONLY by the production procd-backed env
+// (prodRecoverEnv). Under procd the supervised daemon runs the installed binary
+// at its fixed target path (e.g. /usr/bin/daepulse) — NOT a direct exec of the
+// vault `panel` file — so its /proc/<pid>/exe inode is the on-disk target inode,
+// while s.Live is synchronized to that installed inode. VM harness and test
+// simulations do not implement this interface and keep vault inode == exe inode.
+// managedHandoffPending tracks machines whose verifyLive durably persisted an
+// open terminal phase and must perform managedRestartHandoff AFTER the caller
+// releases vault LOCK_EX (never synchronously inside the flock-held section,
+// which would deadlock the restarted panel's startup barrier / state.Open).
+var managedHandoffPending sync.Map // map[*machine]string (end phase)
+
+func (m *machine) deferManagedHandoff(end phase) {
+	if _, ok := m.env.(managedPanelLifecycle); ok {
+		managedHandoffPending.Store(m, string(end))
+	}
+}
+
+func (m *machine) runPendingManagedHandoffPeek() (string, bool) {
+	v, ok := managedHandoffPending.Load(m)
+	if !ok {
+		return "", false
+	}
+	s, _ := v.(string)
+	return s, true
+}
+
+// runPendingManagedHandoff executes a deferred managed handoff. Caller MUST NOT
+// hold vault LOCK_EX. Returns true when a handoff was pending (so callers such
+// as RecoverInFlight do not spin after a handoff error/success).
+func (m *machine) runPendingManagedHandoff() (bool, error) {
+	_, ok := managedHandoffPending.LoadAndDelete(m)
+	if !ok {
+		return false, nil
+	}
+	ml, ok := m.env.(managedPanelLifecycle)
+	if !ok {
+		return true, nil
+	}
+	if err := ml.managedRestartHandoff(); err != nil {
+		return true, err
+	}
+	m.gate.release()
+	return true, nil
+}
+
+type managedPanelLifecycle interface {
+	managedPanelExeID() (fileID, bool) // current on-disk managed binary inode (stat, no symlink follow)
+	managedDiskSHAOK(proofSHA string) bool
+	// managedRestartHandoff performs a controlled procd restart AFTER restricted
+	// verification has durably persisted its open terminal phase, returning the
+	// supervised process once it runs the installed managed binary again and is
+	// healthy (normal routes restored).
+	managedRestartHandoff() error
+}
+
+// panelLiveMatches reports whether vault "panel" inode id matches the live
+// identity s.Live. Under procd-managed mode the supervised executable is the
+// installed managed target inode (s.Live is synced to it after start); vault
+// "panel" holds the same verified ELF bytes and must have digest == wantSHA.
+// Non-managed envs require exact vault inode identity id == s.Live.
+func (m *machine) panelLiveMatches(s record, id fileID) bool {
+	if _, managed := m.env.(managedPanelLifecycle); managed {
+		return m.managedLiveID(fileID{}) == s.Live
+	}
+	return id == s.Live
+}
+
+func (m *machine) managedLiveID(fallback fileID) fileID {
+	if ml, ok := m.env.(managedPanelLifecycle); ok {
+		if id, ok := ml.managedPanelExeID(); ok && id.Ino != 0 {
+			return id
+		}
+	}
+	return fallback
+}
+
+func (m *machine) syncLiveToManaged(s *record) {
+	if ml, ok := m.env.(managedPanelLifecycle); ok {
+		if id, ok := ml.managedPanelExeID(); ok && id.Ino != 0 {
+			s.Live = id
+		}
+	}
+}
 
 func (m *machine) healthy(s record, p proof, original bool) bool {
 	var first process
@@ -27,14 +113,27 @@ func (m *machine) healthy(s record, p proof, original bool) bool {
 		}
 		first = o.Panel
 		data, id, e := m.v.read("panel", 0555)
-		if e != nil || id != s.Live {
+		if e != nil || !m.panelLiveMatches(s, id) {
+			return false
+		}
+		if ml, ok := m.env.(managedPanelLifecycle); ok && !ml.managedDiskSHAOK(p.SHA) {
 			return false
 		}
 		web, e := p.check(m.recoveryKeys, data, "0.0.0", m.arch)
 		if e != nil {
 			return false
 		}
-		if m.access("GET", o.SHA, "/api/health", true, false) != 200 {
+		accessCode := 0
+		if _, managed := m.env.(managedPanelLifecycle); managed {
+			// Managed mode: process runs /usr/bin/daepulse (managed inode s.Live)
+			// whereas vault "panel" keeps its own inode; protocol_linux.go's
+			// access() checks vault inode == s.Live. Enforce identical restricted
+			// route policy here directly against verified `web` and live `o`.
+			accessCode = route("GET", "/api/health", false, web)
+		} else {
+			accessCode = m.access("GET", o.SHA, "/api/health", true, false)
+		}
+		if accessCode != 200 {
 			return false
 		}
 		get := func(path string) reply {
@@ -135,7 +234,27 @@ func (m *machine) execute(a ack) error {
 	if e != nil {
 		return e
 	}
-	defer l.Close()
+	locked := true
+	defer func() {
+		if locked {
+			_ = l.Close()
+		}
+	}()
+	execErr := m.executeLocked(a)
+	if _, ok := m.env.(managedPanelLifecycle); ok {
+		if _, pend := m.runPendingManagedHandoffPeek(); pend {
+			// Release vault LOCK_EX BEFORE controlled procd restart handoff.
+			_ = l.Close()
+			locked = false
+			if _, herr := m.runPendingManagedHandoff(); herr != nil {
+				return herr
+			}
+		}
+	}
+	return execErr
+}
+
+func (m *machine) executeLocked(a ack) error {
 	s, e := m.v.load()
 	if e != nil || s.Phase != armed || s.Attempts != 0 || s.Worker != a.Worker || s.Job != a.Job || s.Nonce != a.Nonce || !m.ackOK(s, a.Worker) || !m.env.upgrader(a.Worker) {
 		return denied
@@ -167,7 +286,11 @@ func (m *machine) execute(a ack) error {
 	}
 	// Re-read both signed artifacts from pinned identities immediately before stop.
 	o := m.env.observe()
-	if o.Panel != s.Parent || o.Exe != s.Original || o.SHA != s.Old.SHA {
+	origExeID := s.Original
+	if _, ok := m.env.(managedPanelLifecycle); ok {
+		origExeID = m.managedLiveID(origExeID)
+	}
+	if o.Panel != s.Parent || o.Exe != origExeID || o.SHA != s.Old.SHA {
 		if _, ferr := checkLeaseExpired(m.env.now, lb, s.BootUntil); ferr != nil {
 			return ferr
 		}
@@ -247,7 +370,7 @@ func (m *machine) execute(a ack) error {
 	if e = m.point("swapped"); e != nil {
 		return e
 	}
-	s.Live = s.Stage
+	s.Live = m.managedLiveID(s.Stage)
 	return m.verifyLive(&s, false, complete)
 }
 func (m *machine) replace(name string) error {
@@ -272,18 +395,39 @@ func (m *machine) verifyLive(s *record, old bool, end phase) error {
 		return e
 	}
 	data, id, e := m.v.read("panel", 0555)
-	if e == nil && id == s.Live {
+	_, managed := m.env.(managedPanelLifecycle)
+	if e == nil && (id == s.Live || (managed && m.managedLiveID(s.Live) == s.Live)) {
 		// Probe clock health before startChecked's boolean v.save so an EIO
 		// inside save is never silently converted into rollback/fail.
 		if _, err := checkLeaseExpired(m.env.now, m.v.leaseBoot(*s), s.BootUntil); err != nil {
 			return err
 		}
-		if _, e = p.check(m.recoveryKeys, data, "0.0.0", m.arch); e == nil && m.startChecked(s, p, id) && m.healthy(*s, p, false) {
-			if e = m.finish(s, end); e != nil {
-				return e
+		if _, e = p.check(m.recoveryKeys, data, "0.0.0", m.arch); e == nil && m.startChecked(s, p, id) {
+			if managed {
+				// Managed only: record installed target inode in s.Live.
+				// Non-managed path performs ZERO extra save here (PR #12 order).
+				m.syncLiveToManaged(s)
+				if m.v.save(*s) != nil {
+					return denied
+				}
 			}
-			m.gate.release()
-			return nil
+			if m.healthy(*s, p, false) {
+				if e = m.finish(s, end); e != nil {
+					return e
+				}
+				if _, managed := m.env.(managedPanelLifecycle); managed {
+					// Open terminal phase is durably persisted above (finish ->
+					// persist(end)), but the caller still holds vault LOCK_EX.
+					// Defer managedRestartHandoff to the outer lock-free boundary
+					// (execute / recover / stepRecoverOnce after unlock) so the
+					// restarted panel's startup barrier can acquire LOCK_SH and
+					// open normal business routes without cross-process deadlock.
+					m.deferManagedHandoff(end)
+					return nil
+				}
+				m.gate.release()
+				return nil
+			}
 		}
 	}
 	if old {
@@ -320,7 +464,11 @@ func (m *machine) rollback(s *record) error {
 	}
 	if !m.env.quiet() {
 		o := m.env.observe()
-		if !s.Started.valid() || o.Panel != s.Started || o.Exe != s.Stage || o.SHA != s.Next.SHA || !m.env.stop(s.Started, 15*time.Second) || !m.env.quiet() {
+		stageExeID := s.Stage
+		if _, ok := m.env.(managedPanelLifecycle); ok {
+			stageExeID = m.managedLiveID(stageExeID)
+		}
+		if !s.Started.valid() || o.Panel != s.Started || o.Exe != stageExeID || o.SHA != s.Next.SHA || !m.env.stop(s.Started, 15*time.Second) || !m.env.quiet() {
 			if _, ferr := checkLeaseExpired(m.env.now, lb, s.BootUntil); ferr != nil {
 				return ferr
 			}
@@ -371,7 +519,7 @@ func (m *machine) rollback(s *record) error {
 		m.v.remove(name, id, 0555)
 		return m.fail(s)
 	}
-	s.Live = id
+	s.Live = m.managedLiveID(id)
 	if e = m.point("restored"); e != nil {
 		return e
 	}
@@ -482,7 +630,32 @@ func (m *machine) recover(job string, x executor) error {
 	if e != nil {
 		return e
 	}
-	defer l.Close()
+	locked := true
+	defer func() {
+		if locked {
+			_ = l.Close()
+		}
+	}()
+	rerr := m.recoverUnderLock(job, x)
+	if _, ok := m.env.(managedPanelLifecycle); ok {
+		if pv, _ := managedHandoffPending.Load(m); pv != nil {
+			// Release vault LOCK_EX before running managed restart handoff.
+			_ = l.Close()
+			locked = false
+			_, herr := m.runPendingManagedHandoff()
+			if rerr == nil || errors.Is(rerr, deferred) || errors.Is(rerr, busy) {
+				return herr
+			}
+		}
+	}
+	return rerr
+}
+
+// recoverUnderLock runs the recover state transition with the caller ALREADY
+// holding the exclusive vault lock continuously (so caller-side job/nonce
+// pre-verification, recovery and seal writes share ONE single lock section
+// without re-acquiring flock on a separate open file description).
+func (m *machine) recoverUnderLock(job string, x executor) error {
 	s, e := m.v.load()
 	if e != nil || s.Job != job || s.Phase == manual {
 		return denied
@@ -610,18 +783,18 @@ func (m *machine) recover(job string, x executor) error {
 	s.Base = base
 	data, id, e := m.v.read("panel", 0555)
 	if e == nil && id == s.Restore && digest(data) == s.Old.SHA {
-		s.Live = id
+		s.Live = m.managedLiveID(id)
 		return m.verifyLive(&s, true, rolled)
 	}
-	if s.Resume == rolling || s.Resume == restoring && s.Live != s.Stage {
+	if s.Resume == rolling || s.Resume == restoring && s.Live != s.Stage && m.managedLiveID(s.Live) != s.Stage {
 		return m.rollback(&s)
 	}
 	if e == nil && id == s.Stage && digest(data) == s.Next.SHA {
-		s.Live = id
+		s.Live = m.managedLiveID(id)
 		return m.verifyLive(&s, false, complete)
 	}
 	if m.oldDisk(s) {
-		s.Live = s.Original
+		s.Live = m.managedLiveID(s.Original)
 		return m.verifyLive(&s, true, recovered)
 	}
 	return m.rollback(&s)
@@ -657,7 +830,11 @@ func (m *machine) startup(expected proof, deadline time.Time) error {
 	}
 	if !m.env.quiet() {
 		o := m.env.observe()
-		if o.Exe != id || o.SHA != expected.SHA {
+		expExeID := id
+		if _, ok := m.env.(managedPanelLifecycle); ok {
+			expExeID = m.managedLiveID(id)
+		}
+		if o.Exe != expExeID || o.SHA != expected.SHA {
 			return denied
 		}
 		return nil
