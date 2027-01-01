@@ -75,23 +75,23 @@ func TestRestrictedHandlerLoopbackAndAssets(t *testing.T) {
 	if w.Code != http.StatusOK || w.Header().Get("Content-Type") != "text/html; charset=utf-8" || w.Body.String() != string(indexHTML) {
 		t.Fatalf("root page failed: %d ct=%q body=%q", w.Code, w.Header().Get("Content-Type"), w.Body.String())
 	}
-	// Business routes return 423 (protocol access policy).
-	for _, p := range []string{"/api/settings", "/api/system/updates", "/index.html", "/../etc/passwd"} {
+	// Business routes return 401 (matching protocol route() and healthy() self-check).
+	for _, p := range []string{"/api/settings", "/api/system/updates", "/api/overview", "/api/system/upgrade/status", "/index.html", "/../etc/passwd"} {
 		req = httptest.NewRequest("GET", p, nil)
 		req.RemoteAddr = "127.0.0.1:5555"
 		w = httptest.NewRecorder()
 		h.ServeHTTP(w, req)
-		if w.Code != http.StatusLocked {
-			t.Fatalf("restricted business/unknown path %s must return 423, got %d", p, w.Code)
+		if w.Code != http.StatusUnauthorized {
+			t.Fatalf("restricted business/unknown path %s must return 401, got %d", p, w.Code)
 		}
 	}
-	// Non-GET/HEAD on business returns 423, on health returns 405.
+	// Non-GET/HEAD on business returns 401, on health returns 405.
 	for _, tc := range []struct {
 		method, path string
 		want         int
 	}{
 		{"POST", "/api/health", http.StatusMethodNotAllowed},
-		{"POST", "/api/settings", http.StatusLocked},
+		{"POST", "/api/settings", http.StatusUnauthorized},
 	} {
 		req = httptest.NewRequest(tc.method, tc.path, nil)
 		req.RemoteAddr = "127.0.0.1:5555"
@@ -104,6 +104,118 @@ func TestRestrictedHandlerLoopbackAndAssets(t *testing.T) {
 	// Self-exe digest must be computed from real /proc/self/exe.
 	if h.ExeSHA == "" || !h.ExeVerified {
 		t.Fatal("self /proc/self/exe identity must be verified")
+	}
+
+	// Missing expected identity (nil or empty ExpectedAssets): NEVER serve
+	// health or unsigned static/root — health 503, unsigned assets 423.
+	for _, m := range []map[string]string{nil, {}} {
+		uh := NewRestrictedHandler(fsys, m, "unverified")
+		for _, p := range []string{"/api/health", "/", "/icon.svg", "/assets/app.js"} {
+			ur := httptest.NewRequest("GET", p, nil)
+			ur.RemoteAddr = "127.0.0.1:5555"
+			uw := httptest.NewRecorder()
+			uh.ServeHTTP(uw, ur)
+			if uw.Code != http.StatusServiceUnavailable && uw.Code != http.StatusLocked {
+				t.Fatalf("unverified identity must not serve %s, got %d", p, uw.Code)
+			}
+		}
+	}
+	// ExpectedExeSHA mismatch (e.g. running binary != expected signed panel) -> refuse health/assets.
+	badExe := NewRestrictedHandler(fsys, expected, "mismatch")
+	badExe.ExpectedExeSHA = repeatHex64("9")
+	badExe.ExeSHA = repeatHex64("8")
+	badExe.ExeVerified = true
+	bw := httptest.NewRecorder()
+	br := httptest.NewRequest("GET", "/api/health", nil)
+	br.RemoteAddr = "127.0.0.1:5555"
+	badExe.ServeHTTP(bw, br)
+	if bw.Code != http.StatusLocked {
+		t.Fatalf("exe identity mismatch must be locked, got %d", bw.Code)
+	}
+}
+
+func repeatHex64(c string) string {
+	b := make([]byte, 64)
+	for i := range b {
+		b[i] = c[0]
+	}
+	return string(b)
+}
+
+func TestOpsStoreCrossHandleMonotonicAndStrictJSON(t *testing.T) {
+	uid := uint32(os.Geteuid())
+	baseDir := t.TempDir()
+	_ = os.Chmod(baseDir, 0700)
+	dirPath := filepath.Join(baseDir, "ops")
+	if err := os.Mkdir(dirPath, 0700); err != nil {
+		t.Fatal(err)
+	}
+	a, err := InitFirstInstallOpsAt(dirPath, uid, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	b, err := OpenOpsStoreAt(dirPath, uid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+
+	// A advances to seq=5; B still holds lastSeq=1 in memory from Open — B.Save(2)
+	// MUST re-read disk under flock and refuse overwriting A's seq=5.
+	if err := a.Save(OpsDocument{Seq: 5, Phases: map[string]string{"a": "verifying"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Save(OpsDocument{Seq: 2, Phases: map[string]string{"b": "armed"}}); !errors.Is(err, ErrOpsRollback) {
+		t.Fatalf("stale handle B must be rejected with ErrOpsRollback, got %v", err)
+	}
+	// Load updates B's in-memory high-water to max (5).
+	doc, err := b.Load()
+	if err != nil || doc.Seq != 5 {
+		t.Fatalf("Load must observe seq=5: %+v %v", doc, err)
+	}
+	// B can now write seq=6; A.Save(4) must also fail; concurrent A/B writers never regress seq.
+	if err := b.Save(OpsDocument{Seq: 6, Phases: map[string]string{"b": "done"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Save(OpsDocument{Seq: 4, Phases: map[string]string{"a": "x"}}); !errors.Is(err, ErrOpsRollback) {
+		t.Fatalf("A stale Save(4) after B seq=6 must ErrOpsRollback, got %v", err)
+	}
+	// Concurrent racing handles: only strictly increasing seqs ever land on disk.
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func(n uint64) {
+			defer wg.Done()
+			for s := uint64(7); s <= 40; s += 4 {
+				doc := OpsDocument{Seq: s + n, Phases: map[string]string{"w": "ok"}}
+				_ = a.Save(doc)
+				_ = b.Save(doc)
+			}
+		}(uint64(i))
+	}
+	wg.Wait()
+	finalDoc, err := a.Load()
+	if err != nil || finalDoc.Seq < 35 {
+		t.Fatalf("concurrent saves lost high-water: %+v %v", finalDoc, err)
+	}
+
+	// Strict JSON: missing seq or duplicate/case-aliased keys must fail closed.
+	p := filepath.Join(dirPath, productionOpsFileName)
+	for _, bad := range []string{
+		`{"phases":{}}`,
+		`{"seq":50,"seq":1,"phases":{}}`,
+		`{"seq":50,"SEQ":51,"phases":{}}`,
+		`{"seq":50,"Phases":{}}`,
+		`{"seq":null,"phases":{}}`,
+		`{"seq":50,"phases":null}`,
+	} {
+		if err := os.WriteFile(p, []byte(bad), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.Load(); !errors.Is(err, ErrOpsCorrupt) {
+			t.Fatalf("strict parse must reject %s, got %v", bad, err)
+		}
 	}
 }
 
@@ -298,6 +410,84 @@ func TestServerDrainWritersBlocksWritesAndClosesSSE(t *testing.T) {
 		go func() { defer wg2.Done(); _ = srv.DrainWriters(ctx) }()
 	}
 	wg2.Wait()
+}
+
+func TestDrainWritersConcurrentSecondCallerBlocksAndLanOpen401(t *testing.T) {
+	srv := newBarrierTestServer(t, t.TempDir())
+	// Simulate an in-flight tracked write/SSE holder that exits only when released.
+	release := make(chan struct{})
+	entered := make(chan struct{})
+	srv.inflightWg.Add(1)
+	go func() {
+		close(entered)
+		<-release
+		srv.inflightWg.Done()
+	}()
+	<-entered
+
+	errCh1 := make(chan error, 1)
+	go func() { errCh1 <- srv.DrainWriters(context.Background()) }()
+	// Wait until writersClosed is set (gate closed) by first caller.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		srv.writersMu.Lock()
+		closed := srv.writersClosed
+		srv.writersMu.Unlock()
+		if closed {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("first DrainWriters never closed gate")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	// Second concurrent DrainWriters MUST ALSO block while inflight holder is alive.
+	errCh2 := make(chan error, 1)
+	go func() { errCh2 <- srv.DrainWriters(context.Background()) }()
+	select {
+	case err := <-errCh2:
+		t.Fatalf("second concurrent DrainWriters returned early (err=%v) before background work exited", err)
+	case <-time.After(150 * time.Millisecond):
+	}
+
+	// lan_open mode: anonymous requests to normal POST get 401 after drain only for
+	// upgrade endpoints; normal lan_open non-upgrade POST gets 503 (authorized).
+	if err := srv.store.Update(func(st *state.AppState) error {
+		st.SetupCompleted = true
+		st.AuthMode = "lan_open"
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Anonymous upgrade write while gate closed -> 401 BEFORE 503 even under lan_open.
+	uw := httptest.NewRecorder()
+	ur := httptest.NewRequest("POST", upgradePath+"/upgrade", nil)
+	srv.Handler().ServeHTTP(uw, ur)
+	if uw.Code != http.StatusUnauthorized {
+		t.Fatalf("lan_open anonymous upgrade write after drain must get 401, got %d", uw.Code)
+	}
+	// Normal settings write under lan_open is authorized -> 503 ERR_WRITERS_DRAINED.
+	sw := httptest.NewRecorder()
+	sr := httptest.NewRequest("POST", "/api/settings", nil)
+	srv.Handler().ServeHTTP(sw, sr)
+	if sw.Code != http.StatusServiceUnavailable {
+		t.Fatalf("lan_open authorized normal write after drain must get 503, got %d", sw.Code)
+	}
+
+	// Release holder -> BOTH callers return.
+	close(release)
+	if err := <-errCh1; err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-errCh2:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("second DrainWriters did not unblock after background exit")
+	}
 }
 
 func newBarrierTestServer(t *testing.T, dataDir string) *Server {

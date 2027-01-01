@@ -49,6 +49,7 @@ type Server struct {
 	tickFrame     []byte
 	writersMu     sync.Mutex
 	writersClosed bool
+	drainDone     chan struct{}
 	sseCancel     context.CancelFunc
 	sseLoopCtx    context.Context
 	sseWg         sync.WaitGroup
@@ -172,47 +173,53 @@ func (s *Server) Close() {
 
 // DrainWriters blocks new business writes (HTTP non-GET/HEAD and manual run
 // submissions), cancels active SSE streams so Shutdown cannot hang on them, and
-// drains all quality runs/callbacks and background managers.
+// drains all quality runs/callbacks and background managers. Concurrent and
+// repeated calls share ONE drain sequence and EVERY caller blocks on drainDone
+// until background workers, SSE loops and in-flight writers have all exited.
 func (s *Server) DrainWriters(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	s.writersMu.Lock()
-	first := !s.writersClosed
-	s.writersClosed = true
-	if s.sseCancel != nil {
-		s.sseCancel()
+	if !s.writersClosed {
+		s.writersClosed = true
+		if s.sseCancel != nil {
+			s.sseCancel()
+		}
+		s.drainDone = make(chan struct{})
+		done := s.drainDone
+		go s.runDrain(done)
 	}
+	done := s.drainDone
 	s.writersMu.Unlock()
 
-	if first {
-		if s.quality != nil {
-			s.quality.DrainWriters(ctx)
-		}
-		if s.subs != nil {
-			s.subs.Stop()
-		}
-		if s.studio != nil {
-			s.studio.Stop()
-		}
-		if s.telemetry != nil {
-			s.telemetry.Stop()
-		}
-	}
-	// Wait for all background/SSE/manual/in-flight writers truly to exit.
-	done := make(chan struct{})
-	go func() {
-		s.manualWg.Wait()
-		s.inflightWg.Wait()
-		s.sseWg.Wait()
-		close(done)
-	}()
 	select {
 	case <-done:
 		return nil
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+}
+
+func (s *Server) runDrain(done chan struct{}) {
+	defer close(done)
+	dctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if s.quality != nil {
+		s.quality.DrainWriters(dctx)
+	}
+	if s.subs != nil {
+		s.subs.Stop()
+	}
+	if s.studio != nil {
+		s.studio.Stop()
+	}
+	if s.telemetry != nil {
+		s.telemetry.Stop()
+	}
+	s.manualWg.Wait()
+	s.inflightWg.Wait()
+	s.sseWg.Wait()
 }
 
 func (s *Server) Handler() http.Handler { return s.writerGateMiddleware(s.mux) }
@@ -252,8 +259,15 @@ func (s *Server) writerGateMiddleware(next http.Handler) http.Handler {
 			}
 			s.writersMu.Unlock()
 			if closed {
+				// lan_open grants local network access to normal admin routes,
+				// NEVER upgrade execution endpoints: those always require real
+				// admin credentials and return 401 for anonymous callers first.
+				upgradeEndpoint := strings.HasPrefix(r.URL.Path, upgradePath+"/")
 				st := s.store.Snapshot()
-				if s.isAdminRoute(r) && !auth.IsAuthorized(r, st, s.cfg.Auth.AdminToken) {
+				if upgradeEndpoint {
+					st.AuthMode = ""
+				}
+				if (upgradeEndpoint || s.isAdminRoute(r)) && !auth.IsAuthorized(r, st, s.cfg.Auth.AdminToken) {
 					writeJSON(w, http.StatusUnauthorized, map[string]any{"detail": "需要管理员凭据"})
 					return
 				}

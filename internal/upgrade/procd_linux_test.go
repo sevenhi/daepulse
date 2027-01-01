@@ -41,9 +41,15 @@ func TestPackagingExactFourWhitelistAndInitScript(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := string(raw)
-	// boot uses only --mode=boot-recover (single arg).
-	if !strings.Contains(s, `"$UPGRADER_BIN" --mode=boot-recover`) {
+	// boot uses only --mode=boot-recover (single arg) wrapped in bounded timeout.
+	if !strings.Contains(s, `--mode=boot-recover`) {
 		t.Fatal("init boot() must invoke --mode=boot-recover")
+	}
+	if !strings.Contains(s, "timeout -k 5 75") {
+		t.Fatal("init boot() must wrap foreground boot-recover with bounded timeout -k 5 75")
+	}
+	if !strings.Contains(s, `SERVICE_NAME="daepulse-upgrader"`) || !strings.Contains(s, `[ "$SERVICE_NAME" = "daepulse-upgrader" ]`) {
+		t.Fatal("init must fix and validate SERVICE_NAME == daepulse-upgrader")
 	}
 	if strings.Contains(s, "--timeout=60s") || strings.Contains(s, "--dir=") || strings.Contains(s, "--job=") || strings.Contains(s, "upgrader-wrapper") {
 		t.Fatal("init must not pass extra args rejected by parseMode or reference wrapper")
@@ -233,5 +239,53 @@ func TestProcdBoundedContextNoUnboundedHang(t *testing.T) {
 	}
 	if err := ps2.Stop(ctx, 300*time.Millisecond); err == nil {
 		t.Fatal("hanging Stop must return error when bounded context expires")
+	}
+}
+
+func TestProcdNullResponseAndInitServiceNameGuard(t *testing.T) {
+	ps := NewProcdService("daepulse-upgrader", "/etc/init.d/daepulse-upgrader")
+	for _, bad := range []string{"null", " null\n", "", "   ", `{"daepulse-upgrader":null}`} {
+		badResp := bad
+		ps.Runner = func(ctx context.Context, name string, args ...string) ([]byte, error) { return []byte(badResp), nil }
+		if running, err := ps.ServiceRunning(context.Background()); err == nil || running {
+			t.Fatalf("ubus null/empty response %q must return unknown/error, never running=false success (got %v %v)", bad, running, err)
+		}
+	}
+	// Service absent from object map is legitimately 0 instances (stopped).
+	ps.Runner = func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		return []byte(`{"other":{}}`), nil
+	}
+	if running, err := ps.ServiceRunning(context.Background()); err != nil || running {
+		t.Fatalf("omitted service key should report not running, got %v %v", running, err)
+	}
+
+	// Execute real init script logic in sh with rc.common stub to verify service name guard and timeout wrapper.
+	tmp := t.TempDir()
+	binDir := filepath.Join(tmp, "bin")
+	_ = os.MkdirAll(binDir, 0755)
+	initSrc, err := os.ReadFile(filepath.Join("..", "..", "packaging", "openwrt", "daepulse-upgrader.init"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Strip shebang `/bin/sh /etc/rc.common` for direct /bin/sh harness sourcing.
+	body := strings.Join(strings.Split(string(initSrc), "\n")[1:], "\n")
+	logFile := filepath.Join(tmp, "timeout-calls.log")
+	_ = os.WriteFile(filepath.Join(binDir, "timeout"), []byte("#!/bin/sh\necho \"$@\" >> "+logFile+"\nexit 0\n"), 0755)
+	_ = os.WriteFile(filepath.Join(binDir, "logger"), []byte("#!/bin/sh\nexit 0\n"), 0755)
+	_ = os.WriteFile(filepath.Join(binDir, "procd_open_instance"), []byte("#!/bin/sh\nexit 0\n"), 0755)
+	upgPath := filepath.Join(tmp, "upg")
+	rcPath := filepath.Join(tmp, "rc")
+	harness := "cat > " + rcPath + "; . " + rcPath +
+		"; validate_service_name || exit 91; SERVICE_NAME='evil'; if validate_service_name; then exit 92; fi" +
+		"; SERVICE_NAME='daepulse-upgrader'; validate_service_name || exit 93" +
+		"; export PATH='" + binDir + ":" + os.Getenv("PATH") + "'; UPGRADER_BIN=" + upgPath + "; touch \"$UPGRADER_BIN\"; chmod 755 \"$UPGRADER_BIN\"; boot || exit 94"
+	cmd := exec.Command("/bin/sh", "-c", harness)
+	cmd.Stdin = strings.NewReader(body)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("init guard/timeout harness failed: %v %s", err, out)
+	}
+	calls, _ := os.ReadFile(logFile)
+	if !strings.Contains(string(calls), "-k 5 75 "+filepath.Join(tmp, "upg")+" --mode=boot-recover") {
+		t.Fatalf("expected timeout -k 5 75 wrapper invocation, got %s", calls)
 	}
 }

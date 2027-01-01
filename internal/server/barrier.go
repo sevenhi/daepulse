@@ -44,11 +44,13 @@ func isAllowedRestrictedWebPath(urlPath string) bool {
 // Access policy mirrors protocol_linux.go access()/route():
 //   - Only verified local loopback RemoteAddr may be served; everything else 403.
 //   - Only GET/HEAD; other methods get 405 (or 423 for business paths).
-//   - GET/HEAD /api/health returns 200 JSON including "version".
-//   - Signed web assets from whitelist (including root "/" and exact MIME) are
-//     served only if embedded bytes match ExpectedAssets digest when non-nil.
-//   - All business /api/* and unknown routes return 423 Locked (never normal
-//     authenticated routes; never mutating).
+//   - GET/HEAD /api/health returns 200 JSON including the real binary "version"
+//     ONLY when signed ExpectedAssets identity is present; otherwise 503.
+//   - Signed web assets (including root "/" and strict MIME) are served ONLY
+//     when every byte matches ExpectedAssets digests; without ExpectedAssets
+//     nothing unsigned is ever served (423).
+//   - Protected business /api/* and unknown routes return 401 Unauthorized
+//     (matching protocol route() and recovery healthy() self-check contract).
 type RestrictedHandler struct {
 	Assets         fs.FS
 	ExpectedAssets map[string]string // signed web_assets map (url path -> sha256 hex)
@@ -121,10 +123,14 @@ func (h *RestrictedHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			upgradeError(w, http.StatusMethodNotAllowed, "ERR_BARRIER_METHOD")
 			return
 		}
-		upgradeError(w, http.StatusLocked, "ERR_BARRIER_RESTRICTED")
+		upgradeError(w, http.StatusUnauthorized, "ERR_BARRIER_AUTH_REQUIRED")
 		return
 	}
 	if p == "/api/health" {
+		if len(h.ExpectedAssets) == 0 {
+			upgradeError(w, http.StatusServiceUnavailable, "ERR_BARRIER_UNVERIFIED")
+			return
+		}
 		v := h.Version
 		if v == "" {
 			v = Version
@@ -134,13 +140,12 @@ func (h *RestrictedHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	// Protocol route(): non-public business routes are locked (423) in barrier mode.
 	if !isAllowedRestrictedWebPath(p) {
-		upgradeError(w, http.StatusLocked, "ERR_BARRIER_RESTRICTED")
+		upgradeError(w, http.StatusUnauthorized, "ERR_BARRIER_AUTH_REQUIRED")
 		return
 	}
-	if h.Assets == nil {
-		upgradeError(w, http.StatusServiceUnavailable, "ERR_BARRIER_UNAVAILABLE")
+	if h.Assets == nil || len(h.ExpectedAssets) == 0 {
+		upgradeError(w, http.StatusLocked, "ERR_BARRIER_UNSIGNED_PAGE")
 		return
 	}
 	name := "index.html"
@@ -152,19 +157,9 @@ func (h *RestrictedHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		upgradeError(w, http.StatusNotFound, "ERR_BARRIER_NOT_FOUND")
 		return
 	}
-	// When signed web_assets are known, require membership + exact digest;
-	// without signed map (unverified/corrupt vault state) refuse root and any
-	// non-allowlisted or digest-unverified HTML by only serving allowlisted
-	// statics with exact strict MIME.
-	if h.ExpectedAssets != nil {
-		want, ok := h.ExpectedAssets[p]
-		if !ok || want != digestHex(b) {
-			upgradeError(w, http.StatusLocked, "ERR_BARRIER_ASSET_DIGEST")
-			return
-		}
-	} else if p == "/" {
-		// Never serve unsigned root HTML page when web_assets fingerprints unknown.
-		upgradeError(w, http.StatusLocked, "ERR_BARRIER_UNSIGNED_PAGE")
+	want, ok := h.ExpectedAssets[p]
+	if !ok || want != digestHex(b) {
+		upgradeError(w, http.StatusLocked, "ERR_BARRIER_ASSET_DIGEST")
 		return
 	}
 	w.Header().Set("Content-Type", restrictedMIME(p))

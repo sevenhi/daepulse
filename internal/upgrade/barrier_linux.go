@@ -4,6 +4,7 @@ package upgrade
 
 import (
 	"bytes"
+	"crypto/ed25519"
 	"encoding/json"
 	"errors"
 	"io"
@@ -25,8 +26,9 @@ const ProductionVaultDir = "/etc/daepulse/upgrade/vault"
 //     non-manual state, and no failed seal; or shared lock contention by a live
 //     exclusive writer during verifying/rollback_verifying).
 //   - Allowed=false and Restricted=false: caller still fails closed by serving
-//     ONLY the minimal loopback health/static handler without state.Open, never
-//     opening normal routes; Restricted flag signals failed/manual/corrupt state.
+//     ONLY the minimal closed restricted handler without state.Open (no health or
+//     unsigned statics are served because ExpectedPanel/ExpectedWeb are empty),
+//     never opening normal routes; Restricted=false signals hard-closed state.
 type VaultPhaseProbe struct {
 	Exists        bool
 	Allowed       bool
@@ -44,9 +46,8 @@ type VaultPhaseProbe struct {
 //   - Opens upgrade.lock via Openat(O_RDONLY|O_NOFOLLOW|O_CLOEXEC) (never O_CREAT)
 //     and acquires LOCK_SH|LOCK_NB BEFORE reading state from disk.
 //   - If shared lock is contended (an active exclusive vault writer holds flock),
-//     re-verifies witness/seal/failed status and permits restricted loopback mode
-//     ONLY for verifying / rollback_verifying / armed phases; failed_manual_required,
-//     seal markers, pending vetoes or witness corruption never pass.
+//     NEVER reads disk without the lock — returns fail-closed (Restricted=false)
+//     with an empty expected identity so only closed barrier HTTP is served.
 //   - Never writes, never acquires exclusive locks, never calls startup/persist.
 func ProbeVaultPhaseReadOnly(vaultDir string) (VaultPhaseProbe, error) {
 	return probeVaultPhaseReadOnlyOpts(vaultDir, true)
@@ -63,12 +64,12 @@ func probeVaultPhaseReadOnlyOpts(vaultDir string, checkParentPerms bool) (VaultP
 	if !filepath.IsAbs(clean) {
 		return VaultPhaseProbe{Allowed: false, Reason: "vault path not absolute"}, ErrUnsafeFS
 	}
-	rootFD, err := syscall.Open("/", syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	curFD, err := syscall.Open("/", syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
 	if err != nil {
 		return VaultPhaseProbe{Allowed: false, Reason: "open root failed"}, err
 	}
-	defer syscall.Close(rootFD)
-	curFD := rootFD
+	// Single owner model: curFD is closed exactly once on exit unless ownership
+	// was transferred to dir (whose Close closes it once).
 	owned := true
 	defer func() {
 		if owned {
@@ -111,11 +112,15 @@ func probeVaultPhaseReadOnlyOpts(vaultDir string, checkParentPerms bool) (VaultP
 	owned = false
 	dir := os.NewFile(uintptr(curFD), vaultDir)
 	defer dir.Close()
-	return inspectVaultReadOnly(dir), nil
+	return inspectVaultReadOnlyWithKeys(dir, productionKeys()), nil
 }
 
 // inspectVaultReadOnly locks BEFORE reading disk.
 func inspectVaultReadOnly(dir *os.File) VaultPhaseProbe {
+	return inspectVaultReadOnlyWithKeys(dir, productionKeys())
+}
+
+func inspectVaultReadOnlyWithKeys(dir *os.File, keys []ed25519.PublicKey) VaultPhaseProbe {
 	fail := func(phase, reason string) VaultPhaseProbe {
 		return VaultPhaseProbe{Exists: true, Allowed: false, Phase: phase, Reason: reason}
 	}
@@ -140,29 +145,32 @@ func inspectVaultReadOnly(dir *os.File) VaultPhaseProbe {
 		return fail("", "lock file unsafe")
 	}
 
-	// 2. Acquire LOCK_SH|LOCK_NB BEFORE any state read. On EWOULDBLOCK (exclusive
-	// writer active) we must NOT trust unlocked disk: re-check below with
-	// non-locking read still gated by failed/seal/witness and strict phase set.
+	// 2. Acquire LOCK_SH|LOCK_NB BEFORE any state read. On EWOULDBLOCK (an
+	// exclusive vault writer holds flock) NEVER read disk without the lock:
+	// fail closed into the closed restricted HTTP barrier with no verified
+	// expected identity (so neither health nor unsigned statics are served).
 	lockErr := flockNb(int(lfd), syscall.LOCK_SH)
 	locked := lockErr == nil
 	if !locked {
-		if !errors.Is(lockErr, syscall.EWOULDBLOCK) && !errors.Is(lockErr, syscall.EAGAIN) {
-			return fail("", "flock LOCK_SH failed non-contention")
+		if errors.Is(lockErr, syscall.EWOULDBLOCK) || errors.Is(lockErr, syscall.EAGAIN) {
+			return VaultPhaseProbe{
+				Exists: true, Allowed: false, Restricted: false,
+				Phase: "locked", Reason: "exclusive vault lock held: refusing unlocked disk read",
+			}
 		}
+		return fail("", "flock LOCK_SH failed non-contention")
 	}
-	if locked {
-		defer func() { _ = syscall.Flock(lfd, syscall.LOCK_UN) }()
-	}
+	defer func() { _ = syscall.Flock(lfd, syscall.LOCK_UN) }()
 
-	// 3. Now read disk inside lock (or contended state with strict fail-closed gates).
+	// 3. Now read disk strictly inside the shared lock.
 	b, sid, err := readAtROFull(dir, stateName, 0600, uid)
 	if err != nil {
 		return fail("", "state unreadable")
 	}
-	lb := make([]byte, lst.Size)
-	if len(lb) == 0 || len(lb) > 4096 {
+	if lst.Size <= 0 || lst.Size > 4096 {
 		return fail("", "lock witness size invalid")
 	}
+	lb := make([]byte, int(lst.Size))
 	n, rerr := lf.ReadAt(lb, 0)
 	if rerr != nil && !errors.Is(rerr, io.EOF) || n != len(lb) {
 		return fail("", "lock witness read short")
@@ -211,26 +219,29 @@ func inspectVaultReadOnly(dir *os.File) VaultPhaseProbe {
 	out := VaultPhaseProbe{
 		Exists: true, Phase: string(s.Phase), Job: s.Job,
 	}
-	if s.Phase.open() && locked {
+	if s.Phase.open() {
 		out.Allowed = true
 		return out
 	}
-	// Non-open phases (verifying, rollback_verifying, armed, switching, etc.)
-	// trigger startup pre-Open restricted handler. Only verified healthy
-	// verifying/rollback_verifying/armed phases are marked Restricted (expected
-	// restricted serving), others carry Restricted=false (still fail-closed
-	// restricted HTTP, never normal startup).
+	// Non-open phases: only phases admitted by protocol access() (verifying,
+	// rollback_verifying, armed) with a cryptographically verified panel ELF and
+	// signed web_assets may enter Restricted=true serving. If panel verification
+	// fails, Restricted=false and no expected identity is published (fail closed).
 	out.Restricted = s.Phase == verifying || s.Phase == restoring || s.Phase == armed
 	if out.Restricted {
 		p := s.Next
 		if s.Phase == armed || s.Phase == restoring && s.Live != s.Stage {
 			p = s.Old
 		}
+		web, ok := verifiedVaultWeb(dir, p, uid, keys)
+		if !ok {
+			out.Restricted = false
+			out.Reason = "vault panel signature/size/identity verification failed"
+			return out
+		}
 		out.ExpectedPanel = p.SHA
 		out.ExpectedVer = p.Version
-		if web, ok := verifiedVaultWeb(dir, p, uid); ok {
-			out.ExpectedWeb = web
-		}
+		out.ExpectedWeb = web
 	}
 	if !locked && !out.Restricted {
 		out.Reason = "phase not open under exclusive lock"
@@ -260,24 +271,32 @@ func readAtROFull(dir *os.File, name string, perm uint32, uid uint32) ([]byte, f
 	}
 	f := os.NewFile(uintptr(fd), name)
 	defer f.Close()
+	limit := int64(1 << 20)
+	if perm == 0555 {
+		limit = binaryLimit
+	}
 	var st syscall.Stat_t
-	if syscall.Fstat(fd, &st) != nil || st.Mode&syscall.S_IFMT != syscall.S_IFREG || st.Nlink != 1 || uint32(st.Uid) != uid || st.Mode&0777 != perm || st.Size > 1<<20 {
+	if syscall.Fstat(fd, &st) != nil || st.Mode&syscall.S_IFMT != syscall.S_IFREG || st.Nlink != 1 || uint32(st.Uid) != uid || st.Mode&0777 != perm || st.Size < 0 || st.Size > limit {
 		return nil, fileID{}, ErrUnsafeFS
 	}
-	b, err := io.ReadAll(io.LimitReader(f, st.Size+1))
-	if err != nil || int64(len(b)) != st.Size {
+	// Read via LimitReader capped at limit+1 so allocation grows from actual
+	// bytes streamed (never from an untrusted oversized stat size).
+	b, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if err != nil || int64(len(b)) != st.Size || int64(len(b)) > limit {
 		return nil, fileID{}, ErrUnsafeFS
 	}
 	return b, fileID{st.Dev, st.Ino}, nil
 }
 
-func verifiedVaultWeb(dir *os.File, p proof, uid uint32) (map[string]string, bool) {
+func verifiedVaultWeb(dir *os.File, p proof, uid uint32, keys []ed25519.PublicKey) (map[string]string, bool) {
 	data, _, err := readAtROFull(dir, "panel", 0555, uid)
-	if err != nil || p.Raw == nil || p.Sig == nil {
+	if err != nil || p.Raw == nil || len(p.Sig) == 0 || len(keys) == 0 {
 		return nil, false
 	}
+	// Full sha256 + Ed25519 manifest signature + ELF buildinfo are all verified by
+	// p.check -> recheck -> verify/inspect; no 1MiB truncation.
 	arch := "arm64"
-	web, err := p.check(productionKeys(), data, "0.0.0", arch)
+	web, err := p.check(keys, data, "0.0.0", arch)
 	if err != nil {
 		return nil, false
 	}

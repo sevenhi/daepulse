@@ -3,48 +3,88 @@
 # NEVER execs daepulse-first-install before an INDEPENDENT trusted verifier
 # validates the material manifest signature and each whitelisted file digest.
 # NEVER uses SSH shell cp/mv to overwrite protected files.
+# NO environment-variable overrides of verifier, manifest, pubkey or binary:
+# all verification inputs and the executed binary are fixed paths.
 set -eu
 
 HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-MANIFEST="${DAEPULSE_MATERIAL_MANIFEST:-$HERE/mt6000-material.sha256}"
-SIG="${DAEPULSE_MATERIAL_SIG:-$MANIFEST.sig}"
-PUBKEY="${DAEPULSE_MATERIAL_PUBKEY:-/etc/daepulse/keys/release-pubkey.pem}"
+HERE_REAL=$(readlink -f -- "$HERE")
+[ "$HERE" = "$HERE_REAL" ] || { echo "material directory resolves via symlink" >&2; exit 65; }
 
-# Independent trusted verifier: OpenSSL at a system path OUTSIDE this material
-# directory (never a verifier shipped inside the untrusted bundle). Tests may
-# point DAEPULSE_TRUSTED_VERIFIER to an absolute verifier wrapper outside $HERE.
-VERIFIER="${DAEPULSE_TRUSTED_VERIFIER:-/usr/bin/openssl}"
+MANIFEST="$HERE/mt6000-material.sha256"
+SIG="$MANIFEST.sig"
+PUBKEY="/etc/daepulse/keys/release-pubkey.pem"
+VERIFIER="/usr/bin/openssl"
+BIN="$HERE/daepulse-first-install-linux-arm64"
+VERIFY_ONLY=0
 
-case "$VERIFIER" in
-	/*) ;;
-	*) echo "verifier path must be absolute" >&2; exit 64 ;;
-esac
+# Non-exec self-test/CI verification mode: validates signature + all 4 digests
+# against an explicit pubkey file and exits WITHOUT ever executing a payload.
+# Production invocation takes NO arguments and ignores all env overrides.
+if [ "${1:-}" = "--verify-only" ] && [ "$#" -eq 2 ]; then
+	VERIFY_ONLY=1
+	PUBKEY="$2"
+elif [ "$#" -gt 0 ] && [ "${1:-}" = "--verify-only" ]; then
+	echo "--verify-only requires exactly one pubkey path" >&2
+	exit 64
+fi
+
+# Reject if any component of an absolute path is a symlink or final node is not
+# a regular file, then verify realpath identity (readlink -f) agrees exactly.
+check_real_regular() {
+	p="$1"
+	case "$p" in /*) ;; *) echo "path must be absolute: $p" >&2; return 1 ;; esac
+	rest=${p#/}
+	cur=""
+	oldIFS=$IFS
+	IFS='/'
+	for part in $rest; do
+		[ -n "$part" ] || continue
+		cur="$cur/$part"
+		if [ -L "$cur" ]; then
+			echo "refusing symlink path component: $cur" >&2
+			IFS=$oldIFS
+			return 1
+		fi
+	done
+	IFS=$oldIFS
+	rp=$(readlink -f -- "$p") || return 1
+	if [ "$rp" != "$p" ] || [ ! -f "$p" ] || [ -L "$p" ]; then
+		echo "path fails realpath/regular-file check: $p" >&2
+		return 1
+	fi
+	return 0
+}
+
 case "$VERIFIER" in
 	"$HERE"/*) echo "refusing verifier inside untrusted material directory" >&2; exit 65 ;;
 esac
-if [ ! -x "$VERIFIER" ]; then
-	echo "trusted verifier missing or not executable: $VERIFIER" >&2
+if ! check_real_regular "$VERIFIER" || [ ! -x "$VERIFIER" ]; then
+	echo "trusted verifier missing, symlinked, or not executable" >&2
 	exit 65
 fi
-
 for f in "$MANIFEST" "$SIG" "$PUBKEY"; do
-	if [ ! -f "$f" ]; then
-		echo "missing verification input: $f" >&2
+	if ! check_real_regular "$f"; then
+		echo "verification input missing or unsafe (symlink/non-regular)" >&2
 		exit 66
 	fi
 done
+if [ ! -f "$PUBKEY" ]; then
+	echo "release pubkey missing: $PUBKEY" >&2
+	exit 66
+fi
 
-# 1. Verify detached manifest signature via independent verifier.
-if [ "$VERIFIER" = "/usr/bin/openssl" ]; then
-	if ! "$VERIFIER" dgst -sha256 -verify "$PUBKEY" -signature "$SIG" "$MANIFEST" >/dev/null 2>&1; then
-		echo "material manifest signature verification FAILED" >&2
-		exit 65
-	fi
-else
-	if ! "$VERIFIER" verify-manifest "$PUBKEY" "$MANIFEST" "$SIG" >/dev/null 2>&1; then
-		echo "material manifest verification FAILED" >&2
-		exit 65
-	fi
+# 1. Verify detached Ed25519 signature over RAW manifest bytes via OpenSSL
+# pkeyutl -rawin (pure Ed25519 signs raw message bytes directly; openssl dgst
+# -sha256 -verify is NOT compatible with raw Ed25519 and is intentionally absent).
+sig_bytes=$(wc -c < "$SIG" | tr -d ' ')
+if [ "$sig_bytes" != "64" ]; then
+	echo "detached signature must be exactly 64 raw bytes" >&2
+	exit 65
+fi
+if ! "$VERIFIER" pkeyutl -verify -pubin -inkey "$PUBKEY" -rawin -in "$MANIFEST" -sigfile "$SIG" >/dev/null 2>&1; then
+	echo "material manifest Ed25519 signature verification FAILED" >&2
+	exit 65
 fi
 
 # 2. Enforce exact 4-file whitelist digests from the VERIFIED manifest.
@@ -63,13 +103,9 @@ for rel in $EXPECTED_X; do
 		echo "verified manifest lacks valid sha256 for $rel" >&2
 		exit 65
 	fi
-	case "$rel" in
-		mt6000-first-install) target="$HERE/mt6000-first-install" ;;
-		daepulse-first-install-linux-arm64) target="$HERE/daepulse-first-install-linux-arm64" ;;
-		*) target="$HERE/$rel" ;;
-	esac
-	if [ ! -f "$target" ]; then
-		echo "material file missing: $rel" >&2
+	target="$HERE/$rel"
+	if ! check_real_regular "$target"; then
+		echo "material file missing, symlinked, or non-regular: $rel" >&2
 		exit 66
 	fi
 	got=$(sha256sum "$target" | awk '{print $1}')
@@ -79,15 +115,14 @@ for rel in $EXPECTED_X; do
 	fi
 done
 
-# 3. Only now exec the verified static helper binary.
-BIN="${DAEPULSE_FIRST_INSTALL_BIN:-$HERE/daepulse-first-install-linux-arm64}"
-if [ ! -f "$BIN" ] || [ ! -x "$BIN" ]; then
-	# Fallback to local dev binary name ONLY after manifest verification above.
-	BIN="$HERE/daepulse-first-install"
-fi
-if [ ! -f "$BIN" ] || [ ! -x "$BIN" ]; then
-	echo "verified daepulse-first-install binary missing: $BIN" >&2
-	exit 66
+if [ "$VERIFY_ONLY" -eq 1 ]; then
+	echo "verified-ok: signature and exact 4-file sha256 manifest validated (no exec)"
+	exit 0
 fi
 
+# 3. Only now exec the exact verified static helper (no env override, no fallback).
+if ! check_real_regular "$BIN" || [ ! -x "$BIN" ]; then
+	echo "verified daepulse-first-install binary missing or unsafe" >&2
+	exit 66
+fi
 exec "$BIN" "$@"

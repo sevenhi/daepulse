@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"strings"
 	"sync"
 	"syscall"
 
@@ -19,6 +20,7 @@ const ProductionOperationsPath = "/etc/daepulse/upgrade/operations.json"
 const ProductionOperationsDir = "/etc/daepulse/upgrade"
 
 const productionOpsFileName = "operations.json"
+const productionOpsLockName = "operations.lock"
 
 // OpsDocument is the strict on-disk schema for production operations.json.
 type OpsDocument struct {
@@ -81,14 +83,25 @@ func InitFirstInstallOpsAt(dirPath string, wantUID uint32, initialSeq uint64) (*
 		return nil, err
 	}
 	s := &ProductionOpsStore{dir: dir, path: dirPath + "/" + productionOpsFileName, uid: wantUID}
+	lf, lerr := s.lockOpsFile(syscall.LOCK_EX)
+	if lerr != nil {
+		dir.Close()
+		return nil, lerr
+	}
+	defer lf.Close()
+
 	// O_EXCL create of 0600 file then atomic content write prevents clobbering.
 	raw, _ := json.Marshal(OpsDocument{Seq: initialSeq, Phases: map[string]string{}})
 	fd, err := syscall.Openat(int(dir.Fd()), productionOpsFileName, syscall.O_WRONLY|syscall.O_CREAT|syscall.O_EXCL|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0600)
 	if err != nil {
-		dir.Close()
 		if errors.Is(err, syscall.EEXIST) {
+			// Concurrent writer already initialized: never clobber/reset it.
+			// Report ErrOpsExists so callers explicitly OpenOpsStoreAt and read
+			// the existing high-water mark (which may be higher than initialSeq).
+			dir.Close()
 			return nil, ErrOpsExists
 		}
+		dir.Close()
 		return nil, err
 	}
 	f := os.NewFile(uintptr(fd), productionOpsFileName)
@@ -112,6 +125,32 @@ func InitFirstInstallOpsAt(dirPath string, wantUID uint32, initialSeq uint64) (*
 	return s, nil
 }
 
+// lockOpsFile flocks the persistent sibling lock inode (operations.lock). Unlike
+// operations.json — whose inode is replaced by atomic renameat — operations.lock
+// keeps a stable inode so flock serializes Save/Init across all handles/processes.
+func (s *ProductionOpsStore) lockOpsFile(how int) (*os.File, error) {
+	fd, err := syscall.Openat(int(s.dir.Fd()), productionOpsLockName, syscall.O_RDWR|syscall.O_CREAT|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0600)
+	if err != nil {
+		return nil, err
+	}
+	f := os.NewFile(uintptr(fd), productionOpsLockName)
+	var st syscall.Stat_t
+	if syscall.Fstat(fd, &st) != nil || st.Mode&syscall.S_IFMT != syscall.S_IFREG || st.Nlink != 1 || uint32(st.Uid) != s.uid || st.Mode&0777 != 0600 {
+		f.Close()
+		return nil, ErrOpsCorrupt
+	}
+	if err := syscall.Flock(fd, how); err != nil {
+		f.Close()
+		return nil, err
+	}
+	return f, nil
+}
+
+func unlockOpsFile(f *os.File) {
+	_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+	_ = f.Close()
+}
+
 func (s *ProductionOpsStore) Close() {
 	if s != nil && s.dir != nil {
 		_ = s.dir.Close()
@@ -121,35 +160,46 @@ func (s *ProductionOpsStore) Close() {
 func (s *ProductionOpsStore) Load() (OpsDocument, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	lf, err := s.lockOpsFile(syscall.LOCK_SH)
+	if err != nil {
+		return OpsDocument{}, err
+	}
+	defer unlockOpsFile(lf)
 	doc, err := s.loadLocked()
 	if err != nil {
 		return OpsDocument{}, err
 	}
-	if doc.Seq < s.lastSeq {
-		return OpsDocument{}, ErrOpsRollback
+	// Always advance in-memory high-water mark to the max observed sequence.
+	if doc.Seq > s.lastSeq {
+		s.lastSeq = doc.Seq
 	}
 	return *doc, nil
 }
 
 // Save writes doc atomically via dirfd temp O_CREAT|O_EXCL 0600 + fsync +
-// renameat + dir fsync, refusing sequence regression below either the on-disk
-// record or the highest persisted sequence observed by this handle. If the
-// on-disk file disappeared or is corrupt, Save fails closed (ErrOpsMissing /
-// ErrOpsCorrupt) and never silently re-creates it.
+// renameat + dir fsync while holding an EXCLUSIVE lock on operations.lock.
+// Inside that lock it reloads the latest on-disk sequence and refuses regression
+// below max(disk.Seq, handle.lastSeq) so two handles can never clobber a newer
+// write with a stale in-memory value.
 func (s *ProductionOpsStore) Save(doc OpsDocument) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if doc.Phases == nil {
 		doc.Phases = map[string]string{}
 	}
+	lf, err := s.lockOpsFile(syscall.LOCK_EX)
+	if err != nil {
+		return err
+	}
+	defer unlockOpsFile(lf)
 	cur, err := s.loadLocked()
 	if err != nil {
 		return err
 	}
-	floor := s.lastSeq
-	if cur.Seq > floor {
-		floor = cur.Seq
+	if cur.Seq > s.lastSeq {
+		s.lastSeq = cur.Seq
 	}
+	floor := s.lastSeq
 	if doc.Seq < floor {
 		return ErrOpsRollback
 	}
@@ -178,6 +228,10 @@ func (s *ProductionOpsStore) loadLocked() (*OpsDocument, error) {
 		}
 		return nil, ErrOpsCorrupt
 	}
+	fields, ok := strictOpsObject(raw)
+	if !ok {
+		return nil, ErrOpsCorrupt
+	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
 	var doc OpsDocument
@@ -188,8 +242,44 @@ func (s *ProductionOpsStore) loadLocked() (*OpsDocument, error) {
 	if err := dec.Decode(&extra); err != io.EOF {
 		return nil, ErrOpsCorrupt
 	}
-	if doc.Phases == nil {
+	if _, hasSeq := fields["seq"]; !hasSeq || doc.Phases == nil {
 		return nil, ErrOpsCorrupt
 	}
 	return &doc, nil
+}
+
+// strictOpsObject rejects duplicate/case-folded duplicate/unknown keys and
+// requires exact top-level keys {seq, phases} before typed decoding.
+func strictOpsObject(raw []byte) (map[string]json.RawMessage, bool) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	t, err := dec.Token()
+	if err != nil || t != json.Delim('{') {
+		return nil, false
+	}
+	seen := map[string]bool{}
+	out := map[string]json.RawMessage{}
+	for dec.More() {
+		kt, err := dec.Token()
+		ks, ok := kt.(string)
+		if err != nil || !ok || (ks != "seq" && ks != "phases") {
+			return nil, false
+		}
+		lower := strings.ToLower(ks)
+		if seen[lower] {
+			return nil, false
+		}
+		seen[lower] = true
+		var v json.RawMessage
+		if dec.Decode(&v) != nil || string(v) == "null" {
+			return nil, false
+		}
+		out[ks] = v
+	}
+	if end, err := dec.Token(); err != nil || end != json.Delim('}') {
+		return nil, false
+	}
+	if t, err := dec.Token(); err != io.EOF || t != nil {
+		return nil, false
+	}
+	return out, true
 }

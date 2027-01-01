@@ -1,7 +1,7 @@
 #!/bin/sh /etc/rc.common
 
 # OpenWrt procd init script for the independent daepulse-upgrader worker.
-# Deliverable whitelist X (mt6000-v1) has EXACTLY 4 items:
+# Deliverable whitelist X (signed release manifest) has EXACTLY 4 items:
 #   daepulse-upgrader-linux-arm64, daepulse-upgrader.init,
 #   daepulse-first-install-linux-arm64, mt6000-first-install.
 # There is intentionally NO separate wrapper script file (exact 4 files only).
@@ -11,19 +11,41 @@ START=95
 STOP=11
 
 UPGRADER_BIN="${DAEPULSE_UPGRADER_BIN:-/usr/libexec/daepulse-upgrader}"
-SERVICE_NAME="${DAEPULSE_UPGRADER_SERVICE:-daepulse-upgrader}"
-VAULT_DIR="${DAEPULSE_VAULT_DIR:-/etc/daepulse/upgrade/vault}"
+SERVICE_NAME="daepulse-upgrader"
+VAULT_DIR="/etc/daepulse/upgrade/vault"
 JOB_FILE="${VAULT_DIR}/job"
+
+# Fixed service name is mandatory: reject any non-exact override before passing
+# SERVICE_NAME to procd or ubus so arbitrary service names can never be injected.
+validate_service_name() {
+	[ "$SERVICE_NAME" = "daepulse-upgrader" ] || {
+		logger -t daepulse-upgrader "refusing unexpected service name: $SERVICE_NAME"
+		return 1
+	}
+}
 
 # boot() blocks synchronously during system boot with bounded recovery.
 # cmd/daepulse-upgrader parseMode accepts EXACTLY one --mode=<mode> argument,
-# so pass ONLY --mode=boot-recover (no --timeout= flag).
+# so pass ONLY --mode=boot-recover (no --timeout= flag) and wrap the child with
+# BusyBox-compatible `timeout -k 5 75` (SIGKILL 5s after SIGTERM at 75s; outer
+# budget slightly exceeds the CLI's internal 60s budget). Fall back to a bounded
+# background+watchdog wait if timeout applet were absent (BusyBox provides it).
 boot() {
+	validate_service_name || return 1
 	if [ ! -x "$UPGRADER_BIN" ]; then
 		logger -t daepulse-upgrader "boot-recover binary missing: $UPGRADER_BIN"
 		return 1
 	fi
-	"$UPGRADER_BIN" --mode=boot-recover
+	if command -v timeout >/dev/null 2>&1; then
+		timeout -k 5 75 "$UPGRADER_BIN" --mode=boot-recover
+	else
+		"$UPGRADER_BIN" --mode=boot-recover &
+		bpid=$!
+		( sleep 75; kill -TERM "$bpid" 2>/dev/null; sleep 5; kill -KILL "$bpid" 2>/dev/null ) &
+		wpid=$!
+		wait "$bpid"
+		kill "$wpid" 2>/dev/null
+	fi
 	rc=$?
 	if [ "$rc" -ne 0 ]; then
 		logger -t daepulse-upgrader "boot-recover failed rc=$rc; refusing background start"
@@ -58,6 +80,7 @@ read_job_nonce() {
 # "name" and "instance" (3 retries, 1s apart). Never service-wide delete, never
 # deletes a newer concurrent instance. Non-zero exits return rc for respawn.
 start_service() {
+	validate_service_name || return 1
 	if ! read_job_nonce; then
 		logger -t daepulse-upgrader "cannot determine valid vault job/nonce; refusing start"
 		return 1

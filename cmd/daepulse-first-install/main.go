@@ -16,6 +16,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"syscall"
 
@@ -23,11 +24,11 @@ import (
 )
 
 const (
-	backupDirName = ".daepulse-first-install-backup"
-	modeInspect   = "inspect"
-	modeVerify    = "verify"
-	modeInstall   = "install"
-	modeRollback  = "rollback"
+	backupsRootName = "backups"
+	modeInspect     = "inspect"
+	modeVerify      = "verify"
+	modeInstall     = "install"
+	modeRollback    = "rollback"
 
 	// Fixed production targets. No arbitrary target paths are accepted.
 	targetPanel       = "/usr/bin/daepulse"
@@ -57,10 +58,9 @@ var fixedTargetPerms = map[string]uint32{
 	targetUpgraderIni: permInit,
 }
 
-// privateStateRelPaths lists panel private state files restored on E rollback.
-// quality/watch.json is explicitly included.
-// /etc/daepulse/upgrade/operations.json is deliberately NEVER in this list and
-// never restored on rollback (its monotonic seq must never regress).
+// privateStateRelPaths lists exact panel private state files backed up/restored.
+// Directory trees (quality/runs, telemetry/*, studio/route-*) are collected via
+// privateStateRelPathsGlob below. operations.json is NEVER included.
 var privateStateRelPaths = []string{
 	"state.json",
 	"audit.jsonl",
@@ -72,12 +72,98 @@ var privateStateRelPaths = []string{
 	filepath.Join("quality", "watch.json"),
 	filepath.Join("studio", "state.json"),
 	filepath.Join("studio", "rules.json"),
+	filepath.Join("studio", "previous.dae"),
+	filepath.Join("studio", "route-history.json"),
+	filepath.Join("studio", "route-pending.json"),
 	filepath.Join("telemetry", "config.json"),
+	filepath.Join("telemetry", "snapshots.jsonl"),
 }
 
-var ErrDryRunOnly = errors.New("write mode requires explicit --confirm-target equal to --target and --expected-sha256")
-var ErrForbiddenTarget = errors.New("--target is not in the fixed install target allowlist")
-var ErrOpsExcluded = errors.New("operations.json is protected against rollback overwrite")
+// privateStateDirSpecs collects all regular non-symlink files directly inside
+// state subdirectories (quality/runs/<id>.json, telemetry/* snapshots, studio
+// route-* files) without ever crossing symlinks.
+var privateStateDirSpecs = []struct {
+	dir    string
+	prefix string
+}{
+	{filepath.Join("quality", "runs"), ""},
+	{filepath.Join("studio"), "route-"},
+	{"telemetry", ""},
+}
+
+var (
+	ErrDryRunOnly      = errors.New("write mode requires explicit --confirm-target equal to --target and --expected-sha256")
+	ErrForbiddenTarget = errors.New("--target is not in the fixed install target allowlist")
+	ErrOpsExcluded     = errors.New("operations.json is protected against rollback overwrite")
+	ErrFingerprint     = errors.New("target/state fingerprint changed unexpectedly; refusing success")
+	ErrBadInstallID    = errors.New("install_id must match [A-Za-z0-9][A-Za-z0-9._-]{0,63} (no path traversal)")
+)
+
+var installIDRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
+
+func validInstallID(id string) bool {
+	return installIDRE.MatchString(id) && !strings.Contains(id, "..")
+}
+
+// collectPrivateStateFiles enumerates all private state files (relative to
+// dataDir) to back up or reconcile.
+func collectPrivateStateFiles(dataDir string) ([]string, error) {
+	out := append([]string(nil), privateStateRelPaths...)
+	seen := map[string]bool{}
+	for _, r := range out {
+		seen[r] = true
+	}
+	for _, spec := range privateStateDirSpecs {
+		dirPath := filepath.Join(dataDir, spec.dir)
+		entries, err := os.ReadDir(dirPath)
+		if err != nil {
+			if errors.Is(err, syscall.ENOENT) {
+				continue
+			}
+			return nil, err
+		}
+		for _, e := range entries {
+			name := e.Name()
+			if spec.prefix != "" && !strings.HasPrefix(name, spec.prefix) {
+				continue
+			}
+			rel := filepath.Join(spec.dir, name)
+			if name == opsFileName || rel == opsFileName || strings.Contains(name, "operations.json") {
+				continue
+			}
+			// Skip symlinks / non-regular entries safely via Lstat.
+			fi, lerr := os.Lstat(filepath.Join(dirPath, name))
+			if lerr != nil || !fi.Mode().IsRegular() {
+				continue
+			}
+			if !seen[rel] {
+				seen[rel] = true
+				out = append(out, rel)
+			}
+		}
+	}
+	return out, nil
+}
+
+// snapshotTreeFingerprints hashes current target + all existing private state
+// files (keyed by relative path, with "target" for the installed ELF) so we can
+// detect unexpected external mutation during install/rollback operations.
+func snapshotTreeFingerprints(targetPath, dataDir string) (map[string]string, error) {
+	out := map[string]string{}
+	if b, _, _, err := readFileChecked(targetPath); err == nil {
+		out["target"] = shaHex(b)
+	}
+	rels, err := collectPrivateStateFiles(dataDir)
+	if err != nil {
+		return nil, err
+	}
+	for _, rel := range rels {
+		if b, _, _, err := readFileChecked(filepath.Join(dataDir, rel)); err == nil {
+			out[rel] = shaHex(b)
+		}
+	}
+	return out, nil
+}
 
 func shaHex(b []byte) string { h := sha256.Sum256(b); return hex.EncodeToString(h[:]) }
 
@@ -85,23 +171,25 @@ func main() {
 	mode := flag.String("mode", modeInspect, "inspect|verify|install|rollback")
 	target := flag.String("target", targetPanel, "fixed target path (/usr/bin/daepulse, /usr/libexec/daepulse-upgrader, /etc/init.d/daepulse-upgrader)")
 	src := flag.String("src", "", "absolute path of source payload (install only)")
-	backupDir := flag.String("backup-dir", "", "protected backup directory (default <target-dir>/.daepulse-first-install-backup)")
+	backupDir := flag.String("backup-dir", "", "protected backup root directory (generation stored under <backup-root>/backups/<install_id>)")
 	expectedSHA := flag.String("expected-sha256", "", "expected hex sha256 of new or backup payload")
 	confirm := flag.String("confirm-target", "", "explicit confirmation: must equal target path for install/rollback")
 	rootPrefix := flag.String("root", "", "test root prefix prepended to paths (used for non-destructive staging/tests)")
 	dataDir := flag.String("data-dir", defaultDataDir, "panel private data directory (default /etc/daepulse)")
+	installID := flag.String("install-id", "", "install generation ID ([A-Za-z0-9._-], <=64 chars) isolating backups per batch")
 	flag.Parse()
 
-	code, err := runFull(*mode, *target, *src, *backupDir, *expectedSHA, *confirm, *rootPrefix, *dataDir)
+	code, err := runFull(*mode, *target, *src, *backupDir, *expectedSHA, *confirm, *rootPrefix, *dataDir, *installID)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
 	}
 	os.Exit(code)
 }
 
-// run preserves the narrow entry signature for callers/tests with default data dir.
+// run preserves the narrow entry signature for callers/tests with default data
+// dir and a default validated install generation ("default").
 func run(mode, target, src, backupDir, expectedSHA, confirm, rootPrefix string) (int, error) {
-	return runFull(mode, target, src, backupDir, expectedSHA, confirm, rootPrefix, defaultDataDir)
+	return runFull(mode, target, src, backupDir, expectedSHA, confirm, rootPrefix, defaultDataDir, "default")
 }
 
 func prefixedPath(prefix, abs string) string {
@@ -111,7 +199,7 @@ func prefixedPath(prefix, abs string) string {
 	return filepath.Join(prefix, abs)
 }
 
-func runFull(mode, target, src, backupDir, expectedSHA, confirm, rootPrefix, dataDir string) (int, error) {
+func runFull(mode, target, src, backupDir, expectedSHA, confirm, rootPrefix, dataDir, installID string) (int, error) {
 	if target == "" || !filepath.IsAbs(target) {
 		return 64, errors.New("--target must be an absolute path")
 	}
@@ -167,6 +255,9 @@ func runFull(mode, target, src, backupDir, expectedSHA, confirm, rootPrefix, dat
 		if expectedSHA != strings.ToLower(expectedSHA) {
 			return 64, errors.New("--expected-sha256 must be lowercase hex")
 		}
+		if !validInstallID(installID) {
+			return 64, ErrBadInstallID
+		}
 	default:
 		return 64, fmt.Errorf("unsupported --mode %q", mode)
 	}
@@ -190,6 +281,18 @@ func runFull(mode, target, src, backupDir, expectedSHA, confirm, rootPrefix, dat
 		}
 	}()
 
+	// Generation-isolated backup root: <backup-root>/backups/<install_id>.
+	rootBdir, err := upgrade.MkdirAtDir(pdir, backupsRootName, permBackup)
+	if err != nil {
+		return 1, fmt.Errorf("open backups root dir: %w", err)
+	}
+	defer rootBdir.Close()
+	bdir, err := upgrade.MkdirAtDir(rootBdir, installID, permBackup)
+	if err != nil {
+		return 1, fmt.Errorf("open generation backup dir: %w", err)
+	}
+	defer bdir.Close()
+
 	if mode == modeInstall {
 		if src == "" {
 			return 64, errors.New("--src is required for install")
@@ -202,11 +305,17 @@ func runFull(mode, target, src, backupDir, expectedSHA, confirm, rootPrefix, dat
 		if sum != expectedSHA {
 			return 1, fmt.Errorf("src sha256 %s != expected %s", sum, expectedSHA)
 		}
-		bdir, err := upgrade.MkdirAtDir(pdir, backupDirName, permBackup)
-		if err != nil {
-			return 1, fmt.Errorf("open backup dir: %w", err)
+		// Generation marker binds expected payload SHA for later rollback matching.
+		marker := []byte(sum + "\n")
+		if existing, rerr := upgrade.ReadFileAtNoFollow(bdir, "generation.marker", 4096, uint32(os.Geteuid()), permState); rerr == nil {
+			if string(existing) != string(marker) {
+				return 1, fmt.Errorf("install_id %s already belongs to a different generation payload", installID)
+			}
+		} else if errors.Is(rerr, syscall.ENOENT) {
+			if err := upgrade.AtomicInstallAt(bdir, "generation.marker", marker, permState); err != nil {
+				return 1, fmt.Errorf("write generation marker: %w", err)
+			}
 		}
-		defer bdir.Close()
 
 		// 1. Back up old binary (if present) + private state BEFORE replacing anything.
 		oldBytes, _, _, oldErr := readFileChecked(effectiveTarget)
@@ -240,42 +349,50 @@ func runFull(mode, target, src, backupDir, expectedSHA, confirm, rootPrefix, dat
 			return 1, errors.New("reopen verify mode mismatch after atomic replace")
 		}
 		if shaHex(gotBytes) != sum {
-			return 1, errors.New("reopen verify sha256 mismatch after atomic replace")
+			return 1, fmt.Errorf("%w: installed target sha256 mismatch", ErrFingerprint)
+		}
+		// Verify private state fingerprints still match what we backed up (no
+		// unexpected concurrent mutation between snapshot and completion).
+		if err := verifyBackedUpStateFingerprints(bdir, effectiveData); err != nil {
+			return 1, err
 		}
 		// 4. Explicit first-install operations.json high-water init (only if absent).
 		if err := ensureFirstInstallOpsHighWater(effectiveData, gotUID); err != nil {
 			return 1, fmt.Errorf("initialize operations high-water: %w", err)
 		}
-		fmt.Printf("installed=%s mode=%04o sha256=%s verified=true\n", target, wantPerm, sum)
+		fmt.Printf("installed=%s install_id=%s mode=%04o sha256=%s verified=true\n", target, installID, wantPerm, sum)
 		return 0, nil
 	}
 
-	// modeRollback: restore directly from local protected backup WITHOUT ever
-	// calling, opening or depending on daepulse-upgrader, and NEVER touching
-	// /etc/daepulse/upgrade/operations.json.
-	bdir, err := upgrade.OpenDirAt(pdir, backupDirName)
-	if err != nil {
-		return 1, fmt.Errorf("open backup dir: %w", err)
-	}
-	defer bdir.Close()
+	// modeRollback: restore from THIS install_id generation backup ONLY, WITHOUT
+	// ever calling daepulse-upgrader and NEVER touching operations.json.
 	backupBytes, _, err := upgrade.ReadFileAtNoFollowAnyUID(bdir, "target-"+expectedSHA, 64<<20)
 	if err != nil {
-		return 1, fmt.Errorf("read verified backup: %w", err)
+		return 1, fmt.Errorf("read verified backup for install_id %s: %w", installID, err)
 	}
 	if shaHex(backupBytes) != expectedSHA {
-		return 1, errors.New("backup content sha256 mismatch")
+		return 1, fmt.Errorf("%w: backup content sha256 mismatch", ErrFingerprint)
 	}
 	base := filepath.Base(effectiveTarget)
 	if err := upgrade.AtomicInstallAt(pdir, base, backupBytes, wantPerm); err != nil {
 		return 1, fmt.Errorf("atomic restore: %w", err)
 	}
 	if got, _, _, err := reopenVerify(effectiveTarget, wantPerm); err != nil || shaHex(got) != expectedSHA {
-		return 1, errors.New("reopen verify after rollback failed")
+		return 1, fmt.Errorf("%w: reopen verify after rollback failed", ErrFingerprint)
 	}
 	if err := restorePrivateState(bdir, effectiveData); err != nil {
 		return 1, fmt.Errorf("restore private state: %w", err)
 	}
-	fmt.Printf("rolled_back=%s mode=%04o sha256=%s operations_preserved=true (upgrader binary not used)\n", target, wantPerm, expectedSHA)
+	// Post-restore reconciliation: every backed-up state file must equal the
+	// restored on-disk fingerprint and operations.json must be unchanged.
+	if err := verifyBackedUpStateFingerprints(bdir, effectiveData); err != nil {
+		return 1, err
+	}
+	afterOps, afterOpsExists := readOpsFingerprint(opsPath)
+	if afterOpsExists != opsBeforeExists || afterOps != beforeOps {
+		return 1, fmt.Errorf("%w: operations.json changed during rollback", ErrOpsExcluded)
+	}
+	fmt.Printf("rolled_back=%s install_id=%s mode=%04o sha256=%s operations_preserved=true (upgrader binary not used)\n", target, installID, wantPerm, expectedSHA)
 	return 0, nil
 }
 
@@ -330,10 +447,18 @@ func readOpsFingerprint(path string) (string, bool) {
 }
 
 // backupPrivateState saves existing private state files (including
-// quality/watch.json) into bdir/state/... atomically; operations.json is NEVER
-// copied into the rollback set.
+// quality/watch.json, quality/runs/*, studio/route-*, previous.dae, telemetry/*)
+// into bdir/state/... atomically; operations.json is NEVER copied.
 func backupPrivateState(bdir *os.File, dataDir string) error {
-	for _, rel := range privateStateRelPaths {
+	rels, err := collectPrivateStateFiles(dataDir)
+	if err != nil {
+		return err
+	}
+	manifest := map[string]string{}
+	for _, rel := range rels {
+		if rel == opsFileName || filepath.Base(rel) == opsFileName {
+			return ErrOpsExcluded
+		}
 		src := filepath.Join(dataDir, rel)
 		b, _, _, err := readFileChecked(src)
 		if errors.Is(err, syscall.ENOENT) {
@@ -344,6 +469,31 @@ func backupPrivateState(bdir *os.File, dataDir string) error {
 		}
 		if err := writeStateInBackup(bdir, rel, b); err != nil {
 			return err
+		}
+		manifest[rel] = shaHex(b)
+	}
+	raw, _ := json.Marshal(manifest)
+	if err := upgrade.AtomicInstallAt(bdir, "state-manifest.json", raw, permState); err != nil {
+		return err
+	}
+	return nil
+}
+
+// verifyBackedUpStateFingerprints compares on-disk private state fingerprints
+// against the recorded backup manifest and returns ErrFingerprint on mismatch.
+func verifyBackedUpStateFingerprints(bdir *os.File, dataDir string) error {
+	raw, err := upgrade.ReadFileAtNoFollow(bdir, "state-manifest.json", 16<<20, uint32(os.Geteuid()), permState)
+	if err != nil {
+		return fmt.Errorf("read state backup manifest: %w", err)
+	}
+	want := map[string]string{}
+	if json.Unmarshal(raw, &want) != nil {
+		return ErrFingerprint
+	}
+	for rel, sum := range want {
+		b, _, _, err := readFileChecked(filepath.Join(dataDir, rel))
+		if err != nil || shaHex(b) != sum {
+			return fmt.Errorf("%w: state file %s fingerprint mismatch", ErrFingerprint, rel)
 		}
 	}
 	return nil
@@ -383,19 +533,30 @@ func restorePrivateState(bdir *os.File, dataDir string) error {
 	// Open backup root state dir; missing backup state dir is fine for fresh install.
 	stateRoot, err := upgrade.OpenDirAt(bdir, "state")
 	if err != nil {
-		return nil
+		if errors.Is(err, syscall.ENOENT) {
+			return nil
+		}
+		return err
 	}
 	defer stateRoot.Close()
-	for _, rel := range privateStateRelPaths {
-		if filepath.Base(rel) == opsFileName || rel == opsFileName {
+	raw, err := upgrade.ReadFileAtNoFollow(bdir, "state-manifest.json", 16<<20, uint32(os.Geteuid()), permState)
+	if err != nil {
+		return fmt.Errorf("read state-manifest.json: %w", err)
+	}
+	manifest := map[string]string{}
+	if json.Unmarshal(raw, &manifest) != nil {
+		return ErrFingerprint
+	}
+	for rel, sum := range manifest {
+		if filepath.Base(rel) == opsFileName || rel == opsFileName || strings.Contains(rel, "..") {
 			return ErrOpsExcluded
 		}
 		b, err := readBackupStateFile(stateRoot, rel)
-		if errors.Is(err, syscall.ENOENT) {
-			continue
-		}
 		if err != nil {
 			return fmt.Errorf("read backup state %s: %w", rel, err)
+		}
+		if shaHex(b) != sum {
+			return fmt.Errorf("%w: backup manifest sha mismatch for %s", ErrFingerprint, rel)
 		}
 		dst := filepath.Join(dataDir, rel)
 		if err := atomicWriteStatePath(dst, b); err != nil {
@@ -469,7 +630,7 @@ func atomicWriteStatePath(dst string, data []byte) error {
 	owned = false
 	dir := os.NewFile(uintptr(curFD), dirPath)
 	defer dir.Close()
-	if err := syscall.Fchmod(int(dir.Fd()), permDir); err != nil {
+	if err := dir.Chmod(os.FileMode(permDir)); err != nil {
 		return err
 	}
 	if err := upgrade.AtomicInstallAt(dir, base, data, permState); err != nil {
@@ -483,15 +644,13 @@ func atomicWriteStatePath(dst string, data []byte) error {
 }
 
 // ensureFirstInstallOpsHighWater explicitly initializes operations.json ONLY
-// when absent (seq=1, phases={}), matching server.OpsDocument so subsequent
-// server.OpenOpsStoreAt opens cleanly. If present, it validates and leaves it
-// untouched (monotonic seq is never rewound).
+// when absent (seq=1, phases={}) using O_EXCL create inside a shared flock on
+// operations.lock (same lock inode as server.operations_prod.go). If it already
+// exists (including a concurrent writer's higher seq), it validates and leaves
+// it untouched (monotonic seq is NEVER reset to a lower value).
 func ensureFirstInstallOpsHighWater(dataDir string, uid uint32) error {
 	upDirPath := filepath.Join(dataDir, opsRelativeDir)
-	if err := os.MkdirAll(upDirPath, os.FileMode(permDir)); err != nil {
-		return err
-	}
-	if err := os.Chmod(upDirPath, os.FileMode(permDir)); err != nil {
+	if err := mkdirChainNoFollow(upDirPath, permDir); err != nil {
 		return err
 	}
 	dir, err := upgrade.OpenChainDirUID(upDirPath, permDir, uid)
@@ -499,9 +658,20 @@ func ensureFirstInstallOpsHighWater(dataDir string, uid uint32) error {
 		return err
 	}
 	defer dir.Close()
+
+	lfd, err := syscall.Openat(int(dir.Fd()), "operations.lock", syscall.O_RDWR|syscall.O_CREAT|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0600)
+	if err != nil {
+		return err
+	}
+	lf := os.NewFile(uintptr(lfd), "operations.lock")
+	defer lf.Close()
+	if err := syscall.Flock(lfd, syscall.LOCK_EX); err != nil {
+		return err
+	}
+	defer syscall.Flock(lfd, syscall.LOCK_UN)
+
 	existing, rerr := upgrade.ReadFileAtNoFollow(dir, opsFileName, 64<<10, uid, 0600)
 	if rerr == nil {
-		// Present: verify valid strict JSON with non-nil phases and seq>=1; never overwrite.
 		var doc struct {
 			Seq    uint64            `json:"seq"`
 			Phases map[string]string `json:"phases"`
@@ -515,8 +685,28 @@ func ensureFirstInstallOpsHighWater(dataDir string, uid uint32) error {
 		return errors.New("operations.json unsafe or unreadable; refusing init")
 	}
 	raw := []byte(`{"seq":1,"phases":{}}`)
-	if err := upgrade.AtomicInstallAt(dir, opsFileName, raw, 0600); err != nil {
+	// O_WRONLY|O_CREAT|O_EXCL: if another process created it since our read,
+	// never overwrite — re-read and validate the winner's high-water instead.
+	fd, err := syscall.Openat(int(dir.Fd()), opsFileName, syscall.O_WRONLY|syscall.O_CREAT|syscall.O_EXCL|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0600)
+	if errors.Is(err, syscall.EEXIST) {
+		back, rerr2 := upgrade.ReadFileAtNoFollow(dir, opsFileName, 64<<10, uid, 0600)
+		var doc struct {
+			Seq uint64 `json:"seq"`
+		}
+		if rerr2 != nil || json.Unmarshal(back, &doc) != nil || doc.Seq == 0 {
+			return ErrFingerprint
+		}
+		return nil
+	}
+	if err != nil {
 		return err
+	}
+	f := os.NewFile(uintptr(fd), opsFileName)
+	_, werr := f.Write(raw)
+	serr := f.Sync()
+	cerr := f.Close()
+	if werr != nil || serr != nil || cerr != nil {
+		return ErrFingerprint
 	}
 	back, err := upgrade.ReadFileAtNoFollow(dir, opsFileName, 64<<10, uid, 0600)
 	if err != nil || string(back) != string(raw) {
@@ -524,3 +714,50 @@ func ensureFirstInstallOpsHighWater(dataDir string, uid uint32) error {
 	}
 	return upgrade.FsyncDir(dir)
 }
+
+// mkdirChainNoFollow walks/creates directory components via mkdirat on pinned
+// dirfds and applies permissions with fchmod on the opened FD (never os.Chmod
+// by path, which would follow symlinks).
+func mkdirChainNoFollow(path string, perm uint32) error {
+	absClean := filepath.Clean(path)
+	if absClean == "/" || absClean == "." {
+		return ErrUnsafePath
+	}
+	parts := strings.Split(strings.TrimPrefix(absClean, "/"), "/")
+	curFD, err := syscall.Open("/", syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return err
+	}
+	defer syscall.Close(curFD)
+	for i, part := range parts {
+		if part == "" {
+			continue
+		}
+		created := false
+		next, oerr := syscall.Openat(curFD, part, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+		if errors.Is(oerr, syscall.ENOENT) {
+			if merr := syscall.Mkdirat(curFD, part, perm); merr != nil && !errors.Is(merr, syscall.EEXIST) {
+				return merr
+			}
+			created = true
+			next, oerr = syscall.Openat(curFD, part, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+		}
+		if oerr != nil {
+			return oerr
+		}
+		var st syscall.Stat_t
+		if syscall.Fstat(next, &st) != nil || st.Mode&syscall.S_IFMT != syscall.S_IFDIR {
+			syscall.Close(next)
+			return ErrUnsafePath
+		}
+		if (created || i == len(parts)-1) && syscall.Fchmod(next, perm) != nil {
+			syscall.Close(next)
+			return ErrUnsafePath
+		}
+		syscall.Close(curFD)
+		curFD = next
+	}
+	return nil
+}
+
+var ErrUnsafePath = errors.New("unsafe non-directory or symlink path component")

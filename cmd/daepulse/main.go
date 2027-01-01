@@ -104,10 +104,12 @@ func runPanel(cfgPath, addr, dataDir string, distFS fs.FS, deps runDeps) error {
 		}
 		log.Printf("startup barrier active (read-only): phase=%q reason=%s", probe.Phase, reason)
 		rh := server.NewRestrictedHandler(distFS, probe.ExpectedWeb, reason)
-		if probe.ExpectedVer != "" {
-			rh.Version = probe.ExpectedVer
+		// Health must report this binary's real compiled Version (server.Version),
+		// never a placeholder or vault ExpectedVer override.
+		rh.Version = server.Version
+		if probe.Restricted {
+			rh.ExpectedExeSHA = probe.ExpectedPanel
 		}
-		rh.ExpectedExeSHA = probe.ExpectedPanel
 		return serveWithClose(deps, cfg.ListenAddr(), rh, func() {})
 	}
 

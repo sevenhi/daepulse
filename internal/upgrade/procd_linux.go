@@ -96,17 +96,28 @@ type ubusServiceEntry struct {
 // parseServiceInstances decodes ubus service list JSON strictly and returns
 // the instance map for the exact requested service name (never other services).
 func parseServiceInstances(out []byte, serviceName string) (map[string]ubusInstance, error) {
+	trimmed := bytes.TrimSpace(out)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil, errors.New("ubus service list returned null/empty (unknown state, not stopped)")
+	}
 	var table map[string]json.RawMessage
 	dec := json.NewDecoder(bytes.NewReader(out))
 	if err := dec.Decode(&table); err != nil {
 		return nil, fmt.Errorf("ubus service list JSON decode: %w", err)
 	}
+	if table == nil {
+		return nil, errors.New("ubus service list top-level null")
+	}
 	if err := dec.Decode(new(any)); err != io.EOF {
 		return nil, errors.New("ubus service list trailing data")
 	}
 	raw, ok := table[serviceName]
-	if !ok || raw == nil {
+	if !ok {
+		// ubus omitted the service from its list: service absent -> 0 instances.
 		return map[string]ubusInstance{}, nil
+	}
+	if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) || raw == nil {
+		return nil, errors.New("ubus service entry is null (unknown state, refusing stopped assumption)")
 	}
 	var entry ubusServiceEntry
 	if err := json.Unmarshal(raw, &entry); err != nil {
@@ -209,7 +220,7 @@ func (p *ProcdService) DeleteInstance(ctx context.Context, instance string, atte
 
 // WorkerInstanceScript is the inline POSIX sh self-cleaning worker body run by
 // procd via `sh -c` with positional args (NO separate wrapper script file on
-// disk — mt6000-v1 whitelist X has exactly 4 deliverables).
+// disk — signed whitelist X has exactly 4 deliverables).
 // Positional args: $1=upgrader binary, $2=instance name, $3=ubus service name.
 // It runs the upgrader with EXACTLY one arg `--mode=run` (parseMode contract),
 // syncs terminal state, and on exit 0 deletes ONLY this instance via ubus

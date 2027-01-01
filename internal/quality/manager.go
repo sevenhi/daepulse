@@ -241,7 +241,11 @@ func (m *Manager) Stop() {
 
 // DrainWriters blocks new run submissions, closes stopCh, cancels any in-flight
 // run/callback context, and waits for m.wg (loops, executeRun and callbacks).
-func (m *Manager) DrainWriters(ctx context.Context) {
+// Returns ctx.Err() if the caller's timeout/cancellation fires before exit.
+func (m *Manager) DrainWriters(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	m.mu.Lock()
 	if !m.stopping {
 		m.stopping = true
@@ -259,7 +263,9 @@ func (m *Manager) DrainWriters(ctx context.Context) {
 	go func() { m.wg.Wait(); close(done) }()
 	select {
 	case <-done:
+		return nil
 	case <-ctx.Done():
+		return ctx.Err()
 	}
 }
 

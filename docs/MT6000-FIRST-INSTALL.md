@@ -27,7 +27,7 @@
    - 内联脚本运行 `"$1" --mode=run`（单参数，对齐 `parseMode`）后执行 `sync` 终态刷盘；仅 rc=0 时调用 `ubus call service delete '{"name":"<service>","instance":"<唯一实例名>"}'`（**同时携带 `name` 与 `instance`**，绝不服务级通删；重试 3 次每次间隔 1s，3 次失败退出 70）；非零退出码原样返回交给 procd `respawn`；因此旧实例退出绝不会误删并发的新实例。
 2. `cmd/daepulse-first-install/main.go`（交叉编译产物 `daepulse-first-install-linux-arm64`）与 `ops/mt6000-first-install`：
    - 独立静态 `linux/arm64` Go 二进制（无 `daepulse_vm_harness` tag，`CGO_ENABLED=0`），复用 `internal/upgrade` 的 `dirfd`/`O_NOFOLLOW`/fsync/`renameat` 共享原语；回滚不调用也不依赖设备上的 `daepulse-upgrader`。
-   - `ops/mt6000-first-install` 在 `exec` 之前**强制先用独立于物料目录的受信验证器**（默认系统路径 `/usr/bin/openssl` 验 detached 签名，拒绝 `$HERE` 目录内的验证器）验证物料清单签名，并核对**精确 4 件**白名单 SHA-256 摘要，拒绝任何包含 `daepulse-upgrader-wrapper` 的清单；全部通过后才 `exec` 已核验摘要的静态辅助件；**严禁任何 SSH shell `cp`/`mv` 覆写受保护文件**。
+   - `ops/mt6000-first-install` 在 `exec` 之前**强制先用固定系统路径 `/usr/bin/openssl`（`pkeyutl -verify -pubin -rawin` 对原始字节验 64B 原始 Ed25519 `.sig`，绝不使用不兼容纯 Ed25519 的 `dgst -sha256`，拒绝 `$HERE` 内验证器且拒绝任何组件含软链的路径）**验证 `/etc/daepulse/keys/release-pubkey.pem` 对应签名，并核对**精确 4 件**白名单 SHA-256 摘要，拒绝任何包含 `daepulse-upgrader-wrapper` 的清单或经软链/非普通文件替换的物料；忽略一切 `DAEPULSE_*` 环境变量替代件且无本地未签回退二进制，全部通过后才 `exec` 唯一固定路径的已核验辅助件（`--verify-only <pubkey>` 仅做离线核验不 exec）；**严禁任何 SSH shell `cp`/`mv` 覆写受保护文件**。
    - `daepulse-first-install` 只接受**固定目标白名单** `/usr/bin/daepulse`、`/usr/libexec/daepulse-upgrader`（权限精确 `0755`，与 `deploy/openwrt/daepulse.init` 及 OpenWrt ELF 约定一致，不含秘密）与 `/etc/init.d/daepulse-upgrader`（`0755`），明确拒绝 `daepulse-upgrader-wrapper` 与任意目标路径；替换后**重新 open 文件描述符**复核 SHA-256/精确权限/属主，且私有状态恢复后复核 `0600`。安装前备份旧二进制与完整私有状态（**含 `quality/watch.json`**），E 回滚恢复这些私有状态（0600）但**硬排除 `/etc/daepulse/upgrade/operations.json`**（单调 `seq` 严禁随回滚倒退）；仅首装（文件不存在时）显式初始化初始高水位（`seq=1`），正常运行绝不自动补空文件。
 
 ## 4. D1 / D3 / E 私有状态清单与受保护项清单
@@ -72,7 +72,7 @@
 - 但面板后台存在条件性任务（定时质量评测完成后的 `MaybeAutoPublish`、GeoData 1h 自动更新、订阅刷新、`SIGUSR1` 手动评测以及 SSE 流连接）。因此首装/切换停机前：
   1. 先阻断新业务写：匿名请求**始终先返回 401 再返回 503**（绝不向未认证请求泄露排空状态）；认证写请求在排空时返回 503；
   2. 通过 `Server.DrainWriters(ctx)` 统一排空 quality 评测与 `onRunCompleted` 回调 goroutine、subscriptions、studio/geodata（含 WaitGroup 等待）、telemetry（含立即执行 goroutine）、`SIGUSR1`/`RequestManualEvaluation` 审计写、全部在途写请求以及**两路 SSE**（`/api/stream` 与 `/api/logs/stream`）；
-  3. 启动阶段严格只读屏障位于 `cmd/daepulse/main.go` 的 `config.Load` 之后、`state.Open` **之前**：先以 `O_RDONLY|O_NOFOLLOW` 打开既有 `upgrade.lock` 获取非阻塞 `LOCK_SH`（不 `O_CREAT`、不取排他锁），**锁内**校验 witness/校验和/`failed`/`pending-` 后才读盘判相；非 `open` 相位或屏障异常时**绝不调用 `state.Open`**、不启动 `server.New` 后台 goroutine、不注册 `SIGUSR1`。受限服务仅对经核验的本机 **loopback 来源 IP**（并核验真实 `/proc/self/exe` 身份）提供**含 `version` 的 `GET`/`HEAD /api/health`** 与按签名 `web_assets` 指纹及严格 MIME 提供的静态资源（含根页 `/`）；`failed_manual_required`、封印标记、witness 损坏等硬闭锁一律拒绝受限放行，业务路由返回 `423 Locked`、非回环返回 `403`。
+  3. 启动阶段严格只读屏障位于 `cmd/daepulse/main.go` 的 `config.Load` 之后、`state.Open` **之前**：先以 `O_RDONLY|O_NOFOLLOW` 打开既有 `upgrade.lock` 获取非阻塞 `LOCK_SH`（不 `O_CREAT`、不取排他锁），**仅在持有锁时**读盘校验 witness/校验和/`failed`/`pending-`；独占锁冲突时绝不无锁读盘，直接闭锁（`Restricted=false`、无期望身份）。非 `open` 相位或屏障异常时**绝不调用 `state.Open`**、不启动 `server.New` 后台 goroutine、不注册 `SIGUSR1`。受限服务仅对经核验的本机 **loopback 来源 IP**（并核验真实 `/proc/self/exe` 与签名 `panel` 的 SHA/Ed25519/web_assets 匹配）提供**含真实 `version.Version`（即编译版本 `0.3.1`）的 `GET`/`HEAD /api/health`** 与按签名 `web_assets` 指纹及严格 MIME 提供的静态资源（含根页 `/`）；`failed_manual_required`、封印标记、witness 损坏、独占锁冲突或期望身份为空等硬闭锁一律拒绝放行健康与未签静态（健康 `503`、未签静态 `423`），业务/未知路由返回 `401`（与 `protocol_linux.go route()` 及 `healthy()` 自检契约一致）、非回环返回 `403`。
 
 ## 6. 静态辅助件 D1 / D3 / E 命令示例（仅占位符，无内网 IP）
 
@@ -88,24 +88,29 @@ CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -o daepulse-first-insta
 # D1 前：只读检查当前面板二进制与目标（inspect/verify 绝不写盘）
 ./ops/mt6000-first-install --mode=inspect --target=/usr/bin/daepulse
 
-# D1/D3 安装（必须显式给出与目标完全一致的确认参数 + 预期 sha256）：
-# 原子完成：旧文件备份到目标目录下 .daepulse-first-install-backup/target-<sha256>（0700，双 fsync）
-# -> 同目录 O_CREAT|O_EXCL|O_NOFOLLOW 0600 临时文件写入 -> fsync -> chmod 0755 -> fsync
-# -> renameat 原子替换 -> 父目录 fsync。
+# D1/D3 安装（必须显式给出与目标完全一致的确认参数 + 预期 sha256 + 批次 install_id）：
+# 备份按 <target-dir>/backups/<install_id>/ 隔离代次（0700，双 fsync，state-manifest.json 记录每个私有状态文件指纹），
+# 私有状态涵盖 state.json、audit.jsonl、subscriptions/*、quality/{policy,scores,exit.key,watch}.json、
+# quality/runs/*、studio/{state,rules}.json、studio/previous.dae、studio/route-*、telemetry/*（绝不包含 operations.json）；
+# 所有权限修改均在已打开 FD 上 fchmod（绝不先 os.Chmod 跟随软链）；
+# operations.json 高水位首装仅在不存在时于 operations.lock flock 内 O_EXCL 创建（绝不重置并发已写入的更高 seq）。
 ./ops/mt6000-first-install \
   --mode=install \
   --target=/usr/bin/daepulse \
   --src=<PKG_DIR>/payload/daepulse \
+  --install-id=<INSTALL_ID> \
   --expected-sha256=<NEW_BIN_SHA256_HEX> \
   --confirm-target=/usr/bin/daepulse
 
 # D3 核验（只读）：
 ./ops/mt6000-first-install --mode=verify --target=/usr/bin/daepulse --expected-sha256=<NEW_BIN_SHA256_HEX>
 
-# E 回退（只读本地备份目录并直接 renameat 还原，绝不调用 /usr/libexec/daepulse-upgrader）：
+# E 回退（只读同一 install_id 代次备份目录并直接 renameat 还原，绝不调用 /usr/libexec/daepulse-upgrader，
+# 回滚前后校验目标/私有状态指纹与 operations.json 不变，任何指纹意外变化均非零硬拒）：
 ./ops/mt6000-first-install \
   --mode=rollback \
   --target=/usr/bin/daepulse \
+  --install-id=<INSTALL_ID> \
   --expected-sha256=<OLD_BIN_SHA256_HEX> \
   --confirm-target=/usr/bin/daepulse
 ```
