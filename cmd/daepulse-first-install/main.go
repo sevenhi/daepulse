@@ -47,6 +47,9 @@ const (
 	defaultDataDir        = "/etc/daepulse"
 	opsRelativeDir        = "upgrade"
 	opsFileName           = "operations.json"
+	// targetAbsentMark explicitly records "original target did not exist" in
+	// original.json so fresh-add targets can be re-entered and removed on rollback.
+	targetAbsentMark = "__absent__"
 )
 
 // fixedTargetPerms maps ONLY approved target paths to their exact mode.
@@ -250,7 +253,10 @@ func runFull(mode, target, src, backupDir, expectedSHA, confirm, rootPrefix, dat
 		if confirm != target {
 			return 64, ErrDryRunOnly
 		}
-		if len(expectedSHA) != 64 || shaHex([]byte{}) == "" {
+		if mode == modeRollback && expectedSHA == targetAbsentMark {
+			// Explicit absent-original rollback selector; cross-checked against
+			// generation original.json before any filesystem mutation.
+		} else if len(expectedSHA) != 64 {
 			return 64, errors.New("--expected-sha256 (64 lowercase hex chars) is required for writes")
 		}
 		if expectedSHA != strings.ToLower(expectedSHA) {
@@ -338,25 +344,17 @@ func runFull(mode, target, src, backupDir, expectedSHA, confirm, rootPrefix, dat
 			if !ok {
 				return 1, fmt.Errorf("%w: generation manifest missing __target__", ErrFingerprint)
 			}
-			bak, _, err := upgrade.ReadFileAtNoFollowAnyUID(bdir, "target-"+backupSHA, 64<<20)
-			if err != nil || shaHex(bak) != backupSHA {
-				return 1, fmt.Errorf("%w: existing original binary backup missing/tampered; refusing overwrite", ErrFingerprint)
-			}
-			// Verify backed-up state files themselves are intact vs state-manifest.json.
+			// Verify archived state + cross-manifest consistency BEFORE trusting reuse.
 			if err := verifyBackupArchiveIntegrity(bdir); err != nil {
 				return 1, err
 			}
-			smRaw, smErr := upgrade.ReadFileAtNoFollow(bdir, "state-manifest.json", 16<<20, uint32(os.Geteuid()), permState)
-			if smErr != nil {
-				return 1, fmt.Errorf("%w: read state-manifest.json on reuse: %v", ErrFingerprint, smErr)
+			if err := crossCheckOriginalManifest(bdir, origManifest); err != nil {
+				return 1, err
 			}
-			sm := map[string]string{}
-			if json.Unmarshal(smRaw, &sm) != nil {
-				return 1, ErrFingerprint
-			}
-			for k, v := range sm {
-				if origManifest[k] != v {
-					return 1, fmt.Errorf("%w: original.json and state-manifest.json disagree for %s", ErrFingerprint, k)
+			if backupSHA != targetAbsentMark {
+				bak, _, err := upgrade.ReadFileAtNoFollowAnyUID(bdir, "target-"+backupSHA, 64<<20)
+				if err != nil || shaHex(bak) != backupSHA {
+					return 1, fmt.Errorf("%w: existing original binary backup missing/tampered; refusing overwrite", ErrFingerprint)
 				}
 			}
 			fmt.Printf("backup_reused=true original_sha256=%s\n", backupSHA)
@@ -370,7 +368,10 @@ func runFull(mode, target, src, backupDir, expectedSHA, confirm, rootPrefix, dat
 				}
 				originalSnap["__target__"] = oldSum
 				fmt.Printf("backup_sha256=%s\n", oldSum)
-			} else if !errors.Is(oldErr, syscall.ENOENT) {
+			} else if errors.Is(oldErr, syscall.ENOENT) {
+				originalSnap["__target__"] = targetAbsentMark
+				fmt.Println("original_target=absent")
+			} else {
 				return 1, fmt.Errorf("cannot back up existing target: %w", oldErr)
 			}
 			stateManifest, err := backupPrivateState(bdir, effectiveData)
@@ -420,22 +421,47 @@ func runFull(mode, target, src, backupDir, expectedSHA, confirm, rootPrefix, dat
 
 	// modeRollback: restore from THIS install_id generation backup ONLY, WITHOUT
 	// ever calling daepulse-upgrader and NEVER touching operations.json.
-	backupBytes, _, err := upgrade.ReadFileAtNoFollowAnyUID(bdir, "target-"+expectedSHA, 64<<20)
-	if err != nil {
-		return 1, fmt.Errorf("read verified backup for install_id %s: %w", installID, err)
+	// PHASE 1 (strictly read-only): validate ALL manifests, archived state shas and
+	// original binary archive integrity BEFORE touching any live file.
+	origManifest, origOK, omErr := readOriginalManifest(bdir)
+	if omErr != nil || !origOK {
+		return 1, fmt.Errorf("%w: read original.json before rollback: %v", ErrFingerprint, omErr)
 	}
-	if shaHex(backupBytes) != expectedSHA {
-		return 1, fmt.Errorf("%w: backup content sha256 mismatch", ErrFingerprint)
-	}
-	base := filepath.Base(effectiveTarget)
-	if err := upgrade.AtomicInstallAt(pdir, base, backupBytes, wantPerm); err != nil {
-		return 1, fmt.Errorf("atomic restore: %w", err)
-	}
-	if got, _, _, err := reopenVerify(effectiveTarget, wantPerm); err != nil || shaHex(got) != expectedSHA {
-		return 1, fmt.Errorf("%w: reopen verify after rollback failed", ErrFingerprint)
+	if err := crossCheckOriginalManifest(bdir, origManifest); err != nil {
+		return 1, err
 	}
 	if err := verifyBackupArchiveIntegrity(bdir); err != nil {
 		return 1, err
+	}
+	origTarget, ok := origManifest["__target__"]
+	if !ok {
+		return 1, fmt.Errorf("%w: missing __target__ in original manifest", ErrFingerprint)
+	}
+	base := filepath.Base(effectiveTarget)
+	if origTarget == targetAbsentMark {
+		// Original target never existed before this generation: rollback removes
+		// the installed target rather than restoring bytes.
+		if expectedSHA != targetAbsentMark {
+			return 1, fmt.Errorf("%w: generation recorded absent original target; expected-sha256 must be %s", ErrFingerprint, targetAbsentMark)
+		}
+		if err := removeTargetNoFollow(pdir, base, effectiveTarget); err != nil {
+			return 1, err
+		}
+	} else {
+		if expectedSHA != origTarget {
+			return 1, fmt.Errorf("%w: expected sha %s != generation original %s", ErrFingerprint, expectedSHA, origTarget)
+		}
+		backupBytes, _, err := upgrade.ReadFileAtNoFollowAnyUID(bdir, "target-"+origTarget, 64<<20)
+		if err != nil || shaHex(backupBytes) != origTarget {
+			return 1, fmt.Errorf("%w: backup content sha256 mismatch/missing", ErrFingerprint)
+		}
+		// PHASE 2: all archive verification passed -> restore binary then state.
+		if err := upgrade.AtomicInstallAt(pdir, base, backupBytes, wantPerm); err != nil {
+			return 1, fmt.Errorf("atomic restore: %w", err)
+		}
+		if got, _, _, err := reopenVerify(effectiveTarget, wantPerm); err != nil || shaHex(got) != expectedSHA {
+			return 1, fmt.Errorf("%w: reopen verify after rollback failed", ErrFingerprint)
+		}
 	}
 	if err := restorePrivateState(bdir, effectiveData); err != nil {
 		return 1, fmt.Errorf("restore private state: %w", err)
@@ -452,7 +478,7 @@ func runFull(mode, target, src, backupDir, expectedSHA, confirm, rootPrefix, dat
 	if afterOpsExists != opsBeforeExists || afterOps != beforeOps {
 		return 1, fmt.Errorf("%w: operations.json changed during rollback", ErrOpsExcluded)
 	}
-	fmt.Printf("rolled_back=%s install_id=%s mode=%04o sha256=%s operations_preserved=true (upgrader binary not used)\n", target, installID, wantPerm, expectedSHA)
+	fmt.Printf("rolled_back=%s install_id=%s mode=%04o sha256=%s operations_preserved=true (upgrader binary not used)\n", target, installID, wantPerm, origTarget)
 	return 0, nil
 }
 
@@ -527,6 +553,69 @@ func readOriginalManifest(bdir *os.File) (map[string]string, bool, error) {
 	return m, true, nil
 }
 
+// crossCheckOriginalManifest cross-checks original.json against state-manifest.json
+// and ensures __target__ is either a valid sha or the explicit absent marker.
+func crossCheckOriginalManifest(bdir *os.File, orig map[string]string) error {
+	smRaw, err := upgrade.ReadFileAtNoFollow(bdir, "state-manifest.json", 16<<20, uint32(os.Geteuid()), permState)
+	if err != nil {
+		return fmt.Errorf("%w: read state-manifest.json: %v", ErrFingerprint, err)
+	}
+	sm := map[string]string{}
+	if json.Unmarshal(smRaw, &sm) != nil {
+		return ErrFingerprint
+	}
+	targetSHA, hasTarget := orig["__target__"]
+	if !hasTarget || (targetSHA != targetAbsentMark && (len(targetSHA) != 64 || strings.ToLower(targetSHA) != targetSHA)) {
+		return fmt.Errorf("%w: invalid __target__ value in original.json", ErrFingerprint)
+	}
+	for k, v := range sm {
+		if orig[k] != v {
+			return fmt.Errorf("%w: original.json and state-manifest.json disagree for %s", ErrFingerprint, k)
+		}
+	}
+	for k := range orig {
+		if k == "__target__" {
+			continue
+		}
+		if _, ok := sm[k]; !ok {
+			return fmt.Errorf("%w: state-manifest.json missing key %s recorded in original.json", ErrFingerprint, k)
+		}
+	}
+	return nil
+}
+
+// removeTargetNoFollow unlinks an originally-absent target safely via pinned
+// dirfd after verifying the current node is a regular non-symlink file.
+func removeTargetNoFollow(pdir *os.File, base, fullPath string) error {
+	fd, err := syscall.Openat(int(pdir.Fd()), base, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		if errors.Is(err, syscall.ENOENT) {
+			// Already removed (idempotent rollback re-entry): still fsync dir.
+			return upgrade.FsyncDir(pdir)
+		}
+		return err
+	}
+	f := os.NewFile(uintptr(fd), base)
+	var st syscall.Stat_t
+	statErr := syscall.Fstat(fd, &st)
+	_ = f.Close()
+	if statErr != nil || st.Mode&syscall.S_IFMT != syscall.S_IFREG || st.Nlink != 1 {
+		return fmt.Errorf("%w: target to remove is not a safe regular file", ErrUnsafeTarget)
+	}
+	if err := syscall.Unlinkat(int(pdir.Fd()), base); err != nil && !errors.Is(err, syscall.ENOENT) {
+		return err
+	}
+	if err := upgrade.FsyncDir(pdir); err != nil {
+		return err
+	}
+	if _, err := os.Lstat(fullPath); !errors.Is(err, syscall.ENOENT) {
+		return fmt.Errorf("target still present after unlink: %s", fullPath)
+	}
+	return nil
+}
+
+var ErrUnsafeTarget = errors.New("unsafe target node")
+
 // verifyBackupArchiveIntegrity verifies that every file recorded in
 // state-manifest.json still exists inside the backup archive with exact sha256.
 func verifyBackupArchiveIntegrity(bdir *os.File) error {
@@ -549,7 +638,52 @@ func verifyBackupArchiveIntegrity(bdir *os.File) error {
 			return fmt.Errorf("%w: archived state backup %s tampered", ErrFingerprint, rel)
 		}
 	}
+	// Also verify no UNRECORDED files sit inside the backup state/ archive.
+	actual, err := collectArchiveStateFiles(stateRoot, "")
+	if err != nil {
+		return err
+	}
+	if len(actual) != len(manifest) {
+		return fmt.Errorf("%w: archived state file count %d != manifest count %d", ErrFingerprint, len(actual), len(manifest))
+	}
+	for _, rel := range actual {
+		if _, ok := manifest[rel]; !ok {
+			return fmt.Errorf("%w: unrecorded file %s in state archive", ErrFingerprint, rel)
+		}
+	}
 	return nil
+}
+
+func collectArchiveStateFiles(dir *os.File, prefix string) ([]string, error) {
+	ents, err := dir.ReadDir(-1)
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	for _, ent := range ents {
+		rel := ent.Name()
+		if prefix != "" {
+			rel = filepath.Join(prefix, rel)
+		}
+		if ent.Type()&os.ModeSymlink != 0 {
+			return nil, fmt.Errorf("%w: symlink in state archive", ErrFingerprint)
+		}
+		if ent.IsDir() {
+			sub, err := upgrade.OpenDirAt(dir, ent.Name())
+			if err != nil {
+				return nil, err
+			}
+			children, serr := collectArchiveStateFiles(sub, rel)
+			_ = sub.Close()
+			if serr != nil {
+				return nil, serr
+			}
+			out = append(out, children...)
+		} else {
+			out = append(out, rel)
+		}
+	}
+	return out, nil
 }
 
 // backupPrivateState saves existing private state files into bdir/state/...
@@ -578,6 +712,13 @@ func backupPrivateState(bdir *os.File, dataDir string) (map[string]string, error
 		manifest[rel] = shaHex(b)
 	}
 	raw, _ := json.Marshal(manifest)
+	// Always materialize bdir/state (0700) even when zero private state files
+	// were present, so archive verification/reuse/rollback see a consistent dir.
+	stateDir, derr := upgrade.MkdirAtDir(bdir, "state", permDir)
+	if derr != nil {
+		return nil, derr
+	}
+	_ = stateDir.Close()
 	if err := upgrade.AtomicInstallAt(bdir, "state-manifest.json", raw, permState); err != nil {
 		return nil, err
 	}
@@ -593,7 +734,7 @@ func verifyBackedUpStateFingerprints(bdir *os.File, dataDir string) error {
 		return fmt.Errorf("read original backup manifest failed: %v", err)
 	}
 	for rel, sum := range want {
-		if rel == "__target__" {
+		if rel == "__target__" || strings.HasPrefix(rel, "__") {
 			continue
 		}
 		b, _, _, err := readFileChecked(filepath.Join(dataDir, rel))

@@ -53,6 +53,7 @@ type Server struct {
 	drainDone     chan struct{}
 	drainErr      error
 	drainTimeout  time.Duration
+	drainTestHook func(ctx context.Context) // test-only hook run inside supervised drain worker
 	sseCancel     context.CancelFunc
 	sseLoopCtx    context.Context
 	sseWg         sync.WaitGroup
@@ -196,10 +197,14 @@ func (s *Server) DrainWriters(ctx context.Context) error {
 	done := s.drainDone
 	s.writersMu.Unlock()
 
-	<-done
-	// drainErr is written before close(done); channel close happens-before the
-	// receive from done, so all concurrent callers observe the exact same error.
-	return s.drainErr
+	// Respect caller ctx cancellation/deadline as well as shared drain completion.
+	// drainErr is written before close(done), so the done branch observes it safely.
+	select {
+	case <-done:
+		return s.drainErr
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func (s *Server) runDrain(done chan struct{}) {
@@ -212,24 +217,32 @@ func (s *Server) runDrain(done chan struct{}) {
 	dctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
-	var firstErr error
-	keep := func(err error) {
-		if err != nil && firstErr == nil {
-			firstErr = err
+	// Run quality drain and ALL synchronous manager Stop() calls in a separate
+	// supervised goroutine. If any Stop() blocks forever, runDrain still returns
+	// after dctx timeout with close(done). Channels are buffered (cap 1) so late
+	// completion never blocks on send; the stuck worker goroutine may remain
+	// resident in the background, which is acceptable and documented here.
+	workDone := make(chan error, 1)
+	go func() {
+		var qErr error
+		if s.quality != nil {
+			qErr = s.quality.DrainWriters(dctx)
 		}
-	}
-	if s.quality != nil {
-		keep(s.quality.DrainWriters(dctx))
-	}
-	if s.subs != nil {
-		s.subs.Stop()
-	}
-	if s.studio != nil {
-		s.studio.Stop()
-	}
-	if s.telemetry != nil {
-		s.telemetry.Stop()
-	}
+		if s.subs != nil {
+			s.subs.Stop()
+		}
+		if s.studio != nil {
+			s.studio.Stop()
+		}
+		if s.telemetry != nil {
+			s.telemetry.Stop()
+		}
+		if s.drainTestHook != nil {
+			s.drainTestHook(dctx)
+		}
+		workDone <- qErr
+	}()
+
 	wgDone := make(chan struct{})
 	go func() {
 		s.manualWg.Wait()
@@ -237,10 +250,27 @@ func (s *Server) runDrain(done chan struct{}) {
 		s.sseWg.Wait()
 		close(wgDone)
 	}()
-	select {
-	case <-wgDone:
-	case <-dctx.Done():
-		keep(dctx.Err())
+
+	var firstErr error
+	keep := func(err error) {
+		if err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	remaining := 2
+	for remaining > 0 {
+		select {
+		case qErr := <-workDone:
+			keep(qErr)
+			workDone = nil
+			remaining--
+		case <-wgDone:
+			wgDone = nil
+			remaining--
+		case <-dctx.Done():
+			keep(dctx.Err())
+			remaining = 0
+		}
 	}
 	s.drainErr = firstErr
 }

@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -8,6 +9,8 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sort"
+	"strings"
 	"sync"
 	"testing"
 	"testing/fstest"
@@ -181,38 +184,54 @@ func TestOpsStoreCrossHandleMonotonicAndStrictJSON(t *testing.T) {
 	if err := a.Save(OpsDocument{Seq: 4, Phases: map[string]string{"a": "x"}}); !errors.Is(err, ErrOpsRollback) {
 		t.Fatalf("A stale Save(4) after B seq=6 must ErrOpsRollback, got %v", err)
 	}
-	// Concurrent callers writing strictly increasing fresh seqs: EVERY Save must
-	// succeed; collect and assert ALL returned errors (never ignore Save errors).
+	// Real dual-handle concurrent writers WITHOUT any external serialization mutex:
+	// two independent handles a and b concurrently allocate monotonic next seq
+	// inside flock via SaveNext; every single write must succeed (0 unexpected
+	// errors) and final seq must equal the exact count of successful writes.
 	var wg sync.WaitGroup
-	var seqMu sync.Mutex
-	nextSeq := uint64(7)
+	var mu sync.Mutex
+	seqs := make([]uint64, 0, 64)
 	errs := make([]error, 0, 64)
-	for i := 0; i < 4; i++ {
+	handles := []*ProductionOpsStore{a, b}
+	startGate := make(chan struct{})
+	for i := 0; i < 16; i++ {
+		h := handles[i%2]
 		wg.Add(1)
-		go func() {
+		go func(st *ProductionOpsStore, worker int) {
 			defer wg.Done()
-			for k := 0; k < 8; k++ {
-				seqMu.Lock()
-				s := nextSeq
-				nextSeq++
-				serr := a.Save(OpsDocument{Seq: s, Phases: map[string]string{"w": "ok"}})
+			<-startGate
+			for k := 0; k < 4; k++ {
+				n, serr := st.SaveNext(map[string]string{"w": "ok"})
+				mu.Lock()
 				if serr != nil {
 					errs = append(errs, serr)
+				} else {
+					seqs = append(seqs, n)
 				}
-				seqMu.Unlock()
+				mu.Unlock()
 			}
-		}()
+		}(h, i)
 	}
+	close(startGate)
 	wg.Wait()
 	if len(errs) != 0 {
-		t.Fatalf("concurrent fresh-seq Saves returned %d errors, first: %v", len(errs), errs[0])
+		t.Fatalf("dual-handle concurrent SaveNext returned %d errors, first: %v", len(errs), errs[0])
+	}
+	if len(seqs) != 64 {
+		t.Fatalf("expected 64 successful writes, got %d", len(seqs))
+	}
+	sort.Slice(seqs, func(i, j int) bool { return seqs[i] < seqs[j] })
+	for i, n := range seqs {
+		if want := uint64(7 + i); n != want {
+			t.Fatalf("allocated seq[%d]=%d, want contiguous %d (no gap/no duplicate)", i, n, want)
+		}
 	}
 	finalDoc, err := a.Load()
-	if err != nil || finalDoc.Seq != 38 {
+	if err != nil || finalDoc.Seq != 70 {
 		t.Fatalf("concurrent saves lost high-water: %+v %v", finalDoc, err)
 	}
 
-	// Low-seq disk rollback: external actor writes seq=2 while handle lastSeq=38.
+	// Low-seq disk rollback: external actor writes seq=2 while handle lastSeq=70.
 	// Both Load() and Save() must reject it without updating in-memory high-water.
 	p := filepath.Join(dirPath, productionOpsFileName)
 	lowDisk := []byte(`{"seq":2,"phases":{"w":"rollback"}}`)
@@ -220,17 +239,37 @@ func TestOpsStoreCrossHandleMonotonicAndStrictJSON(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := a.Load(); !errors.Is(err, ErrOpsRollback) {
-		t.Fatalf("Load() must reject lowered on-disk seq=2 below lastSeq=38 with ErrOpsRollback, got %v", err)
+		t.Fatalf("Load() must reject lowered on-disk seq=2 below lastSeq=70 with ErrOpsRollback, got %v", err)
 	}
-	if err := a.Save(OpsDocument{Seq: 50, Phases: map[string]string{"w": "ok"}}); !errors.Is(err, ErrOpsRollback) {
-		t.Fatalf("Save() must reject anomalous cur.Seq=2 < lastSeq=38, got %v", err)
+	if err := a.Save(OpsDocument{Seq: 80, Phases: map[string]string{"w": "ok"}}); !errors.Is(err, ErrOpsRollback) {
+		t.Fatalf("Save() must reject anomalous cur.Seq=2 < lastSeq=70, got %v", err)
 	}
 	// Restore a sane higher disk doc so remaining tests run cleanly.
-	if err := os.WriteFile(p, []byte(`{"seq":39,"phases":{}}`), 0600); err != nil {
+	if err := os.WriteFile(p, []byte(`{"seq":71,"phases":{}}`), 0600); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := a.Load(); err != nil {
 		t.Fatal(err)
+	}
+
+	// Save self-brick guard: invalid doc (empty phase key, case-folded phase key
+	// collision with reserved names irrelevant in map, oversized >64KiB payload)
+	// must be rejected BEFORE writing and leave on-disk bytes untouched.
+	beforeBad, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, badDoc := range []OpsDocument{
+		{Seq: 90, Phases: map[string]string{"": "empty-key"}},
+		{Seq: 90, Phases: map[string]string{"BigKey": strings.Repeat("x", 66<<10)}},
+		{Seq: 90, Phases: map[string]string{"": ""}},
+	} {
+		if err := a.Save(badDoc); !errors.Is(err, ErrOpsCorrupt) {
+			t.Fatalf("Save must reject self-brick doc %+v with ErrOpsCorrupt, got %v", badDoc.Phases, err)
+		}
+		if afterBad, _ := os.ReadFile(p); !bytes.Equal(afterBad, beforeBad) {
+			t.Fatal("rejected self-brick Save modified on-disk operations.json")
+		}
 	}
 
 	// Strict JSON: missing seq or duplicate/case-aliased/nested phases keys must fail closed.
@@ -586,5 +625,124 @@ func TestDrainWritersTimeoutReturnsErrorToAllCallers(t *testing.T) {
 	// Repeated caller after completion must still see the same timeout error.
 	if err := srv.DrainWriters(context.Background()); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("subsequent DrainWriters must return recorded drain error, got %v", err)
+	}
+}
+
+func TestDrainWritersCallerContextCancelReturnsImmediately(t *testing.T) {
+	srv := newBarrierTestServer(t, t.TempDir())
+	srv.drainTimeout = 5 * time.Second
+
+	release := make(chan struct{})
+	var relOnce sync.Once
+	rel := func() { relOnce.Do(func() { close(release) }) }
+	srv.inflightWg.Add(1)
+	go func() {
+		<-release
+		srv.inflightWg.Done()
+	}()
+	defer rel()
+
+	// Start background drain via a background caller.
+	bgErr := make(chan error, 1)
+	go func() { bgErr <- srv.DrainWriters(context.Background()) }()
+
+	// Caller with cancellable context must get context.Canceled promptly while drain still runs.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	t0 := time.Now()
+	err := srv.DrainWriters(ctx)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled on cancelled caller ctx, got %v", err)
+	}
+	if time.Since(t0) > 500*time.Millisecond {
+		t.Fatalf("DrainWriters took too long to honor cancelled ctx: %v", time.Since(t0))
+	}
+
+	// Concurrent caller with live ctx still blocks until drain completes.
+	c2Err := make(chan error, 1)
+	go func() { c2Err <- srv.DrainWriters(context.Background()) }()
+	select {
+	case err := <-c2Err:
+		t.Fatalf("second caller returned before drain finished: %v", err)
+	case <-time.After(80 * time.Millisecond):
+	}
+	rel()
+	if err := <-bgErr; err != nil {
+		t.Fatalf("background drain should finish cleanly after release, got %v", err)
+	}
+	if err := <-c2Err; err != nil {
+		t.Fatalf("second caller clean drain err=%v", err)
+	}
+}
+
+func TestDrainWritersBlockingStopDoesNotHangCallers(t *testing.T) {
+	srv := newBarrierTestServer(t, t.TempDir())
+	srv.drainTimeout = 80 * time.Millisecond
+	never := make(chan struct{})
+	defer close(never) // unblock leaked test goroutine after test ends
+	srv.drainTestHook = func(ctx context.Context) {
+		<-never // simulate an unbounded blocking Stop() that ignores ctx
+	}
+
+	const callers = 6
+	errCh := make(chan error, callers)
+	for i := 0; i < callers; i++ {
+		go func() { errCh <- srv.DrainWriters(context.Background()) }()
+	}
+	for i := 0; i < callers; i++ {
+		select {
+		case err := <-errCh:
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("caller %d expected DeadlineExceeded from blocking Stop(), got %v", i, err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("DrainWriters deadlocked on permanently blocking Stop()")
+		}
+	}
+}
+
+func TestSelfExeDigestLimitRejectsSparseOver64MiB(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "big-sparse")
+	f, err := os.Create(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Sparse 64MiB + 1 file (fast on tmpfs/ext4 via Truncate; n=64MiB+1 zero bytes).
+	if err := f.Truncate(maxExeDigestBytes + 1); err != nil {
+		f.Close()
+		t.Fatal(err)
+	}
+	if _, ok := exeDigestFromReader(f, maxExeDigestBytes+1); ok {
+		f.Close()
+		t.Fatal("exeDigestFromReader must reject reported size > 64MiB")
+	}
+	// Re-open and test streaming read with unknown/0 size hint to exercise LimitReader cap.
+	f2, err := os.Open(p)
+	if err != nil {
+		f.Close()
+		t.Fatal(err)
+	}
+	if _, ok := exeDigestFromReader(f2, 0); ok {
+		f2.Close()
+		f.Close()
+		t.Fatal("exeDigestFromReader must reject streamed bytes > 64MiB")
+	}
+	_ = f2.Close()
+	// Exactly 64MiB must pass and equal sha256 of 64MiB zeros.
+	if err := f.Truncate(maxExeDigestBytes); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	f3, err := os.Open(p)
+	if err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	gotSHA, ok := exeDigestFromReader(f3, maxExeDigestBytes)
+	_ = f3.Close()
+	_ = f.Close()
+	if !ok || len(gotSHA) != 64 {
+		t.Fatalf("exact 64MiB file should hash successfully, got %q ok=%v", gotSHA, ok)
 	}
 }

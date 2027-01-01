@@ -575,3 +575,168 @@ func TestFirstInstallFDStabilityOverManyFilesAndLoops(t *testing.T) {
 		t.Fatalf("FD leak detected: baseline=%d after=%d (delta=%d)", base, after, after-base)
 	}
 }
+
+func TestFreshAddTargetReentryEmptyStateAndSafeRollback(t *testing.T) {
+	root := t.TempDir()
+	_ = os.Chmod(root, 0700)
+	libDir := filepath.Join(root, "usr", "libexec")
+	if err := os.MkdirAll(libDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	targetAbs := filepath.Join(libDir, "daepulse-upgrader")
+	dataDir := "/etc/daepulse"
+	effData := filepath.Join(root, dataDir)
+	if err := os.MkdirAll(effData, 0700); err != nil {
+		t.Fatal(err)
+	}
+	payload := []byte("NEW_UPGRADER_PAYLOAD_1")
+	src := filepath.Join(root, "payload")
+	if err := os.WriteFile(src, payload, 0755); err != nil {
+		t.Fatal(err)
+	}
+	sum := shaHex(payload)
+	const instID = "fresh-upg-1"
+
+	runI := func() (int, error) {
+		return runFull(modeInstall, targetUpgrader, src, "", sum, targetUpgrader, root, dataDir, instID)
+	}
+	// Initial target absent -> install creates original.json with __absent__.
+	if code, err := runI(); err != nil || code != 0 {
+		t.Fatalf("fresh install failed: %d %v", code, err)
+	}
+	bdirPath := filepath.Join(libDir, backupsRootName, instID)
+	om := mustRead(t, filepath.Join(bdirPath, "original.json"))
+	if !strings.Contains(string(om), `"__target__":"`+targetAbsentMark+`"`) {
+		t.Fatalf("original.json must record absent original marker, got %s", om)
+	}
+	// Idempotent install retry while target now exists with 0.4.0 bytes.
+	if code, err := runI(); err != nil || code != 0 {
+		t.Fatalf("reentry install on absent-original generation must succeed: %d %v", code, err)
+	}
+	if got := mustRead(t, targetAbs); string(got) != string(payload) {
+		t.Fatalf("target content changed unexpectedly: %q", got)
+	}
+	// Rollback removes target and preserves empty state.
+	code, err := runFull(modeRollback, targetUpgrader, "", "", targetAbsentMark, targetUpgrader, root, dataDir, instID)
+	if err != nil || code != 0 {
+		t.Fatalf("rollback of absent original failed: %d %v", code, err)
+	}
+	if _, err := os.Lstat(targetAbs); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("target must be removed after absent-original rollback, lstat err=%v", err)
+	}
+	// Re-entry rollback is idempotent (target already absent).
+	if code, err := runFull(modeRollback, targetUpgrader, "", "", targetAbsentMark, targetUpgrader, root, dataDir, instID); err != nil || code != 0 {
+		t.Fatalf("second rollback of absent original must be idempotent: %d %v", code, err)
+	}
+
+	// Empty private state: non-empty target present with empty data dir -> install/reentry/rollback works.
+	origBin := []byte("EXISTING_BIN_FOR_EMPTY_STATE")
+	if err := os.WriteFile(targetAbs, origBin, 0755); err != nil {
+		t.Fatal(err)
+	}
+	origSHA := shaHex(origBin)
+	const instID2 = "empty-state-gen"
+	runI2 := func() (int, error) {
+		return runFull(modeInstall, targetUpgrader, src, "", sum, targetUpgrader, root, dataDir, instID2)
+	}
+	if code, err := runI2(); err != nil || code != 0 {
+		t.Fatalf("install with empty private state failed: %d %v", code, err)
+	}
+	if code, err := runI2(); err != nil || code != 0 {
+		t.Fatalf("reentry with empty private state failed: %d %v", code, err)
+	}
+	if code, err := runFull(modeRollback, targetUpgrader, "", "", origSHA, targetUpgrader, root, dataDir, instID2); err != nil || code != 0 {
+		t.Fatalf("rollback with empty private state failed: %d %v", code, err)
+	}
+	if got := mustRead(t, targetAbs); string(got) != string(origBin) {
+		t.Fatal("empty-state rollback did not restore original binary")
+	}
+}
+
+func TestCorruptArchiveRollbackZeroLiveMutation(t *testing.T) {
+	root := t.TempDir()
+	_ = os.Chmod(root, 0700)
+	usrBin := filepath.Join(root, "usr", "bin")
+	if err := os.MkdirAll(usrBin, 0755); err != nil {
+		t.Fatal(err)
+	}
+	orig := []byte("ORIGINAL_PANEL_0_3_1")
+	if err := os.WriteFile(filepath.Join(usrBin, "daepulse"), orig, 0755); err != nil {
+		t.Fatal(err)
+	}
+	payload := []byte("NEW_PANEL_0_4_0")
+	src := filepath.Join(root, "newbin")
+	if err := os.WriteFile(src, payload, 0755); err != nil {
+		t.Fatal(err)
+	}
+	dataDir := "/etc/daepulse"
+	effData := filepath.Join(root, dataDir)
+	routingRel := filepath.Join("studio", "routing-77aa.json")
+	routingBody := []byte(`{"r":"orig"}`)
+	writeStateFile(t, effData, routingRel, routingBody)
+
+	sum := shaHex(payload)
+	oldSHA := shaHex(orig)
+	const instID = "badarch-gen"
+	if code, err := runFull(modeInstall, "/usr/bin/daepulse", src, "", sum, "/usr/bin/daepulse", root, dataDir, instID); err != nil || code != 0 {
+		t.Fatalf("install failed: %d %v", code, err)
+	}
+	// Mutate live target to a distinct third version and live state to a known value,
+	// then snapshot sha/mode/mtime of every live file to prove ZERO change on failed rollback.
+	liveTarget := filepath.Join(usrBin, "daepulse")
+	liveBin := []byte("LIVE_0_4_0_MUST_NOT_CHANGE")
+	if err := os.WriteFile(liveTarget, liveBin, 0755); err != nil {
+		t.Fatal(err)
+	}
+	type snap struct {
+		sha  string
+		mode os.FileMode
+		mod  int64
+	}
+	snapOf := func(p string) snap {
+		b := mustRead(t, p)
+		st, err := os.Stat(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return snap{shaHex(b), st.Mode(), st.ModTime().UnixNano()}
+	}
+	liveState := filepath.Join(effData, routingRel)
+	beforeT := snapOf(liveTarget)
+	beforeS := snapOf(liveState)
+
+	bdirPath := filepath.Join(usrBin, backupsRootName, instID)
+	archState := filepath.Join(bdirPath, "state", "studio", "routing-77aa.json")
+	origArch := mustRead(t, archState)
+	// Case 1: tampered archived state file -> rollback fails before any write.
+	if err := os.WriteFile(archState, []byte("CORRUPT_ARCH_STATE"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if code, err := runFull(modeRollback, "/usr/bin/daepulse", "", "", oldSHA, "/usr/bin/daepulse", root, dataDir, instID); err == nil || code == 0 {
+		t.Fatalf("corrupt archived state must fail rollback, got %d %v", code, err)
+	}
+	if got := snapOf(liveTarget); got != beforeT {
+		t.Fatalf("live target mutated on failed rollback: before=%+v after=%+v", beforeT, got)
+	}
+	if got := snapOf(liveState); got != beforeS {
+		t.Fatalf("live state mutated on failed rollback: before=%+v after=%+v", beforeS, got)
+	}
+
+	// Case 2: tampered backup binary -> rollback fails before any write.
+	_ = os.WriteFile(archState, origArch, 0600)
+	bakBin := filepath.Join(bdirPath, "target-"+oldSHA)
+	savedBak := mustRead(t, bakBin)
+	if err := os.WriteFile(bakBin, []byte("CORRUPT_ORIG_BIN"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if code, err := runFull(modeRollback, "/usr/bin/daepulse", "", "", oldSHA, "/usr/bin/daepulse", root, dataDir, instID); err == nil || code == 0 {
+		t.Fatalf("corrupt backup binary must fail rollback, got %d %v", code, err)
+	}
+	if got := snapOf(liveTarget); got != beforeT {
+		t.Fatalf("live target mutated on corrupt-binary rollback: before=%+v after=%+v", beforeT, got)
+	}
+	if got := snapOf(liveState); got != beforeS {
+		t.Fatalf("live state mutated on corrupt-binary rollback: before=%+v after=%+v", beforeS, got)
+	}
+	_ = os.WriteFile(bakBin, savedBak, 0600)
+}

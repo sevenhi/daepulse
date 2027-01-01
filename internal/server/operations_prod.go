@@ -178,6 +178,43 @@ func (s *ProductionOpsStore) Load() (OpsDocument, error) {
 	return *doc, nil
 }
 
+// SaveNext atomically allocates and persists the next monotonic sequence number
+// under the cross-process LOCK_EX lock. Inside the lock it reloads the latest
+// on-disk seq and computes next = max(disk.Seq, handle.lastSeq)+1, so two handles
+// racing concurrently never clobber each other, skip, or reuse a seq.
+func (s *ProductionOpsStore) SaveNext(phases map[string]string) (uint64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if phases == nil {
+		phases = map[string]string{}
+	}
+	lf, err := s.lockOpsFile(syscall.LOCK_EX)
+	if err != nil {
+		return 0, err
+	}
+	defer unlockOpsFile(lf)
+	cur, err := s.loadLocked()
+	if err != nil {
+		return 0, err
+	}
+	if cur.Seq < s.lastSeq {
+		return 0, ErrOpsRollback
+	}
+	next := cur.Seq + 1
+	raw, err := marshalStrictOpsDoc(OpsDocument{Seq: next, Phases: phases})
+	if err != nil {
+		return 0, err
+	}
+	if err := upgrade.AtomicInstallAt(s.dir, productionOpsFileName, raw, 0600); err != nil {
+		return 0, err
+	}
+	if err := upgrade.FsyncDir(s.dir); err != nil {
+		return 0, err
+	}
+	s.lastSeq = next
+	return next, nil
+}
+
 // Save writes doc atomically via dirfd temp O_CREAT|O_EXCL 0600 + fsync +
 // renameat + dir fsync while holding an EXCLUSIVE lock on operations.lock.
 // Inside that lock it reloads the latest on-disk sequence and refuses regression
@@ -188,6 +225,10 @@ func (s *ProductionOpsStore) Save(doc OpsDocument) error {
 	defer s.mu.Unlock()
 	if doc.Phases == nil {
 		doc.Phases = map[string]string{}
+	}
+	raw, err := marshalStrictOpsDoc(doc)
+	if err != nil {
+		return err
 	}
 	lf, err := s.lockOpsFile(syscall.LOCK_EX)
 	if err != nil {
@@ -212,10 +253,6 @@ func (s *ProductionOpsStore) Save(doc OpsDocument) error {
 	if doc.Seq == floor {
 		return ErrOpsSeqStale
 	}
-	raw, err := json.Marshal(doc)
-	if err != nil {
-		return err
-	}
 	if err := upgrade.AtomicInstallAt(s.dir, productionOpsFileName, raw, 0600); err != nil {
 		return err
 	}
@@ -224,6 +261,31 @@ func (s *ProductionOpsStore) Save(doc OpsDocument) error {
 	}
 	s.lastSeq = doc.Seq
 	return nil
+}
+
+// marshalStrictOpsDoc marshals doc and validates it with the exact same strict
+// parser used by Load() (size <= 64KiB, exact {seq, phases}, nested phases keys
+// non-empty with no duplicate/case-folded keys, non-null values) BEFORE any
+// bytes touch disk.
+func marshalStrictOpsDoc(doc OpsDocument) ([]byte, error) {
+	raw, err := json.Marshal(doc)
+	if err != nil {
+		return nil, ErrOpsCorrupt
+	}
+	if len(raw) == 0 || len(raw) > 64<<10 {
+		return nil, ErrOpsCorrupt
+	}
+	fields, ok := strictOpsObject(raw)
+	if !ok {
+		return nil, ErrOpsCorrupt
+	}
+	if _, hasSeq := fields["seq"]; !hasSeq || doc.Phases == nil {
+		return nil, ErrOpsCorrupt
+	}
+	if _, ok := strictPhasesObject(fields["phases"]); !ok {
+		return nil, ErrOpsCorrupt
+	}
+	return raw, nil
 }
 
 func (s *ProductionOpsStore) loadLocked() (*OpsDocument, error) {

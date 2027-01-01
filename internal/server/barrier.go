@@ -78,6 +78,8 @@ func NewRestrictedHandler(assets fs.FS, expected map[string]string, reason strin
 	return h
 }
 
+const maxExeDigestBytes int64 = 64 << 20
+
 func selfExeDigest() (string, bool) {
 	// Open /proc/self/exe (kernel-resolved real executable inode, not argv[0]).
 	f, err := os.Open("/proc/self/exe")
@@ -89,9 +91,18 @@ func selfExeDigest() (string, bool) {
 	if err != nil || !fi.Mode().IsRegular() {
 		return "", false
 	}
+	return exeDigestFromReader(f, fi.Size())
+}
+
+// exeDigestFromReader streams at most maxBytes (64MiB) into SHA-256 and refuses
+// empty or oversized inputs (consistent with binaryLimit in upgrade probes).
+func exeDigestFromReader(f io.Reader, reportedSize int64) (string, bool) {
+	if reportedSize > maxExeDigestBytes {
+		return "", false
+	}
 	h := sha256.New()
-	n, err := io.Copy(h, f)
-	if err != nil || n == 0 {
+	n, err := io.Copy(h, io.LimitReader(f, maxExeDigestBytes+1))
+	if err != nil || n == 0 || n > maxExeDigestBytes || (reportedSize > 0 && n != reportedSize) {
 		return "", false
 	}
 	return hex.EncodeToString(h.Sum(nil)), true
