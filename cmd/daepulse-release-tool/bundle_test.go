@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"crypto/ed25519"
+	"debug/elf"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -42,6 +44,7 @@ type toolFixture13 struct {
 	sigA     []byte
 	rawF     []byte
 	sigF     []byte
+	receipt  []byte
 	files    files // exact 13
 	build8   files // exact 8
 	return5  files // exact 5
@@ -108,30 +111,35 @@ func toolFixtureWithKeys(t *testing.T, prodPub ed25519.PublicKey, prodPriv ed255
 	if err != nil {
 		t.Fatal(err)
 	}
-	payloads := map[string][]byte{
-		"daepulse-upgrader-linux-arm64":      []byte("upgrader"),
-		"daepulse-upgrader.init":             []byte("init"),
-		"daepulse-first-install-linux-arm64": []byte("first-install"),
-		"mt6000-first-install":               []byte("script"),
-	}
-	_, rawF, err := upgrade.BuildAndCheckFirstInstallManifest(m, rawM, rawA, hash(prodPub), payloads)
-	if err != nil {
-		t.Fatal(err)
-	}
-	sigF, err := upgrade.SignFirstInstallRaw(prodPriv, rawF)
-	if err != nil {
-		t.Fatal(err)
-	}
 	sums := fmt.Sprintf("%s  daepulse-linux-amd64\n%s  daepulse-linux-arm64\n%s  release-manifest.json\n", hash(amd64), hash(arm64), hash(rawM))
 	build8 := files{
 		"daepulse-linux-amd64":               amd64,
 		"daepulse-linux-arm64":               arm64,
 		"release-manifest.json":              rawM,
 		"SHA256SUMS":                         []byte(sums),
-		"daepulse-upgrader-linux-arm64":      payloads["daepulse-upgrader-linux-arm64"],
-		"daepulse-upgrader.init":             payloads["daepulse-upgrader.init"],
-		"daepulse-first-install-linux-arm64": payloads["daepulse-first-install-linux-arm64"],
-		"mt6000-first-install":               payloads["mt6000-first-install"],
+		"daepulse-upgrader-linux-arm64":      []byte("upgrader"),
+		"daepulse-upgrader.init":             []byte("init"),
+		"daepulse-first-install-linux-arm64": []byte("first-install"),
+		"mt6000-first-install":               []byte("script"),
+	}
+	receipt, err := upgrade.BuildReleaseReceipt(build8, tag, commit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payloads := map[string][]byte{
+		"daepulse-linux-arm64":               arm64,
+		"daepulse-upgrader-linux-arm64":      build8["daepulse-upgrader-linux-arm64"],
+		"daepulse-upgrader.init":             build8["daepulse-upgrader.init"],
+		"daepulse-first-install-linux-arm64": build8["daepulse-first-install-linux-arm64"],
+		"mt6000-first-install":               build8["mt6000-first-install"],
+	}
+	_, rawF, err := upgrade.BuildAndCheckFirstInstallManifest(m, rawM, rawA, hash(prodPub), hash(receipt), payloads)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sigF, err := upgrade.SignFirstInstallRaw(prodPriv, rawF)
+	if err != nil {
+		t.Fatal(err)
 	}
 	return5 := files{
 		"release-manifest.json.sig":       sigM,
@@ -150,7 +158,7 @@ func toolFixtureWithKeys(t *testing.T, prodPub ed25519.PublicKey, prodPriv ed255
 	return &toolFixture13{
 		prodPub: prodPub, prodPriv: prodPriv, recPub: recPub, recPriv: recPriv,
 		tag: tag, version: version, commit: commit, m: m,
-		rawM: rawM, sigM: sigM, rawA: rawA, sigA: sigA, rawF: rawF, sigF: sigF,
+		rawM: rawM, sigM: sigM, rawA: rawA, sigA: sigA, rawF: rawF, sigF: sigF, receipt: receipt,
 		files: all, build8: build8, return5: return5,
 	}
 }
@@ -309,6 +317,8 @@ func TestPrepareRecoveryAuthAndFirstInstallManifest(t *testing.T) {
 	write(rPubPath, fx.recPub)
 	pPubPath := filepath.Join(t.TempDir(), "ppub")
 	write(pPubPath, fx.prodPub)
+	receiptPath := filepath.Join(t.TempDir(), "receipt.json")
+	write(receiptPath, fx.receipt)
 	retDir := filepath.Join(t.TempDir(), "ret")
 	prepareRecoveryAuth(dir8, fx.tag, fx.commit, rPubPath, retDir, noopValidate)
 	gotA := file(filepath.Join(retDir, "recovery-auth.json"), 64<<10)
@@ -337,39 +347,63 @@ func TestPrepareRecoveryAuthAndFirstInstallManifest(t *testing.T) {
 		prepareRecoveryAuth(badDir, fx.tag, fx.commit, rPubPath, filepath.Join(t.TempDir(), "x2"), noopValidate)
 	})
 
-	// Prepare F from A (and optionally A.sig already present).
-	prepareFirstInstallManifest(dir8, fx.tag, fx.commit, retDir, pPubPath, noopValidate)
+	// Prepare F from A and the deterministic receipt.json.
+	prepareFirstInstallManifest(dir8, fx.tag, fx.commit, retDir, pPubPath, receiptPath, noopValidate)
 	gotF := file(filepath.Join(retDir, "first-install-manifest.json"), 64<<10)
 	if !bytes.Equal(gotF, fx.rawF) {
 		t.Fatal("prepare-first-install-manifest produced non-canonical F")
 	}
-	// Expected failures on return dir contents.
+	badReceipt := filepath.Join(t.TempDir(), "badreceipt.json")
+	write(badReceipt, append(bytes.Clone(fx.receipt), ' '))
+	badReceiptRet := t.TempDir()
+	writeFiles(t, badReceiptRet, files{"recovery-auth.json": fx.rawA})
 	emptyRet := t.TempDir()
+	reject(t, "f-bad-receipt", "receipt mismatch", func() {
+		prepareFirstInstallManifest(dir8, fx.tag, fx.commit, badReceiptRet, pPubPath, badReceipt, noopValidate)
+	})
+	// Expected failures on return dir contents.
 	reject(t, "f-missing-a", "return dir missing file", func() {
-		prepareFirstInstallManifest(dir8, fx.tag, fx.commit, emptyRet, pPubPath, noopValidate)
+		prepareFirstInstallManifest(dir8, fx.tag, fx.commit, emptyRet, pPubPath, receiptPath, noopValidate)
 	})
 	badRet := filepath.Join(t.TempDir(), "bret")
 	writeFiles(t, badRet, files{"recovery-auth.json": fx.rawA})
 	writeFiles(t, badRet, files{"receipt.json": []byte("{}")})
 	reject(t, "f-receipt-unexpected", "return dir unexpected file", func() {
-		prepareFirstInstallManifest(dir8, fx.tag, fx.commit, badRet, pPubPath, noopValidate)
+		prepareFirstInstallManifest(dir8, fx.tag, fx.commit, badRet, pPubPath, receiptPath, noopValidate)
 	})
 }
 
 func TestSignRecoveryOfflineOnlySignsRawA(t *testing.T) {
 	fx := toolFixture(t)
-	retDir := filepath.Join(t.TempDir(), "ret")
-	writeFiles(t, retDir, files{"recovery-auth.json": fx.rawA})
+	dir8 := filepath.Join(t.TempDir(), "u8")
+	writeFiles(t, dir8, fx.build8)
+	makePUnsigned := func(aBytes, fBytes, mSig, fSig []byte) string {
+		d := filepath.Join(t.TempDir(), "ret")
+		writeFiles(t, d, files{
+			"recovery-auth.json":              aBytes,
+			"first-install-manifest.json":     fBytes,
+			"release-manifest.json.sig":       mSig,
+			"first-install-manifest.json.sig": fSig,
+		})
+		return d
+	}
 	rPubPath := filepath.Join(t.TempDir(), "rpub")
 	write(rPubPath, fx.recPub)
+	pPubPath := filepath.Join(t.TempDir(), "ppub")
+	write(pPubPath, fx.prodPub)
 	seedPath := filepath.Join(t.TempDir(), "seed")
 	seed := fx.recPriv.Seed()
 	defer clear(seed)
 	write(seedPath, seed)
-	signRecoveryOffline(retDir, seedPath, rPubPath)
+
+	retDir := makePUnsigned(fx.rawA, fx.rawF, fx.sigM, fx.sigF)
+	signRecoveryOffline(dir8, retDir, fx.tag, fx.commit, seedPath, rPubPath, pPubPath)
 	gotA := file(filepath.Join(retDir, "recovery-auth.json"), 64<<10)
 	if !bytes.Equal(gotA, fx.rawA) {
 		t.Fatal("R side rewrote raw A bytes")
+	}
+	if len(loadReturn13(retDir)) != 5 {
+		t.Fatal("R side did not produce exact 5-file return dir")
 	}
 	gotSig := file(filepath.Join(retDir, "recovery-auth.json.sig"), 64)
 	wantSig, err := upgrade.SignRecoveryRaw(fx.recPriv, fx.rawA)
@@ -379,36 +413,47 @@ func TestSignRecoveryOfflineOnlySignsRawA(t *testing.T) {
 	if !bytes.Equal(gotSig, wantSig) {
 		t.Fatal("R signature mismatch")
 	}
-	// Signing with whitespace-mutated raw A signs EXACT handed-off bytes (new signature).
-	altDir := filepath.Join(t.TempDir(), "alt")
-	altA := append(bytes.Clone(fx.rawA), ' ')
-	writeFiles(t, altDir, files{"recovery-auth.json": altA})
-	signRecoveryOffline(altDir, seedPath, rPubPath)
-	altSig := file(filepath.Join(altDir, "recovery-auth.json.sig"), 64)
-	if bytes.Equal(altSig, gotSig) || ed25519.Verify(fx.recPub, upgrade.RecoverySigningMessage(fx.rawA), altSig) {
-		t.Fatal("R did not sign exact handed-off raw bytes")
-	}
-	if !ed25519.Verify(fx.recPub, upgrade.RecoverySigningMessage(altA), altSig) {
-		t.Fatal("R signature does not cover handed-off raw bytes")
-	}
 	// Already-signed dir rejected (zero overwrite).
 	reject(t, "r-dup-sig", "return dir unexpected file", func() {
-		signRecoveryOffline(retDir, seedPath, rPubPath)
+		signRecoveryOffline(dir8, retDir, fx.tag, fx.commit, seedPath, rPubPath, pPubPath)
+	})
+	// P(M) invalid -> rejected before seed/signature.
+	badM := makePUnsigned(fx.rawA, fx.rawF, append([]byte{^fx.sigM[0]}, fx.sigM[1:]...), fx.sigF)
+	reject(t, "r-bad-pm", "invalid release signature", func() {
+		signRecoveryOffline(dir8, badM, fx.tag, fx.commit, seedPath, rPubPath, pPubPath)
+	})
+	if _, err := os.Lstat(filepath.Join(badM, "recovery-auth.json.sig")); !os.IsNotExist(err) {
+		t.Fatal("R wrote signature despite bad P(M)")
+	}
+	// P(F) invalid -> rejected before seed/signature.
+	badF := makePUnsigned(fx.rawA, fx.rawF, fx.sigM, append([]byte{^fx.sigF[0]}, fx.sigF[1:]...))
+	reject(t, "r-bad-pf", "invalid first-install signature", func() {
+		signRecoveryOffline(dir8, badF, fx.tag, fx.commit, seedPath, rPubPath, pPubPath)
+	})
+	// F.recovery_auth_sha256 != SHA-256(raw A) -> rejected.
+	changedA := append(bytes.Clone(fx.rawA), ' ')
+	badA := makePUnsigned(changedA, fx.rawF, fx.sigM, fx.sigF)
+	reject(t, "r-auth-hash", "recovery auth hash mismatch", func() {
+		signRecoveryOffline(dir8, badA, fx.tag, fx.commit, seedPath, rPubPath, pPubPath)
+	})
+	// P == R strictly rejected.
+	overlap := makePUnsigned(fx.rawA, fx.rawF, fx.sigM, fx.sigF)
+	reject(t, "r-overlap", "production signing and recovery anchors must be disjoint (P != R)", func() {
+		signRecoveryOffline(dir8, overlap, fx.tag, fx.commit, seedPath, rPubPath, rPubPath)
 	})
 	// Wrong R public key rejected before signing.
 	wrongPubPath := filepath.Join(t.TempDir(), "wrongpub")
 	_, wrongPriv, _ := ed25519.GenerateKey(nil)
 	defer clear(wrongPriv)
 	write(wrongPubPath, wrongPriv.Public().(ed25519.PublicKey))
-	unsig := filepath.Join(t.TempDir(), "unsig")
-	writeFiles(t, unsig, files{"recovery-auth.json": fx.rawA})
+	unsig := makePUnsigned(fx.rawA, fx.rawF, fx.sigM, fx.sigF)
 	reject(t, "r-wrong-pub", "independent key", func() {
-		signRecoveryOffline(unsig, seedPath, wrongPubPath)
+		signRecoveryOffline(dir8, unsig, fx.tag, fx.commit, seedPath, wrongPubPath, pPubPath)
 	})
 	// Bad seed permissions.
 	_ = os.Chmod(seedPath, 0644)
 	reject(t, "r-seed-perm", "seed must be 0600 and 32 bytes", func() {
-		signRecoveryOffline(unsig, seedPath, rPubPath)
+		signRecoveryOffline(dir8, unsig, fx.tag, fx.commit, seedPath, rPubPath, pPubPath)
 	})
 	_ = os.Chmod(seedPath, 0600)
 }
@@ -439,22 +484,28 @@ func (s *gh13State) dispatch(max int64, args ...string) []byte {
 	encode := func(v any) []byte { return must(json.Marshal(v)) }
 	if slices.Contains(args, "PATCH") {
 		s.patches++
-		check(s.patches == 1 && prev == fmt.Sprintf("%s/releases/%d", api, s.draft.ID) && path == prev && slices.Contains(args, "draft=false"), "PATCH order")
+		check(s.patches == 1 && path == fmt.Sprintf("%s/releases/%d", api, s.draft.ID) && (prev == path || prev == "--paginate") && slices.Contains(args, "draft=false"), "PATCH order")
 		check(s.mode != "ok" || len(s.downloads) == len(names13), "PATCH before all downloads")
 		check(s.mode != "ok" || len(s.draft.Assets) == len(names13), "PATCH before 13 assets")
 		s.draft.Draft = false
 		return nil
+	}
+	if path == "--paginate" {
+		switch args[len(args)-1] {
+		case api + "/releases?per_page=100":
+			if s.draft.ID == 0 {
+				return []byte("[[]]")
+			}
+			return encode([][]release{{s.draft}})
+		case fmt.Sprintf("%s/releases/42/assets?per_page=100", api):
+			return encode([][]assetInfo{s.draft.Assets})
+		}
 	}
 	switch {
 	case path == api+"/actions/artifacts/22":
 		return encode(map[string]any{"id": 22, "name": "release-11-1", "digest": "sha256:" + hash(s.rawZip), "workflow_run": map[string]any{"id": 11, "head_sha": s.commit}})
 	case path == api+"/actions/artifacts/22/zip":
 		return s.rawZip
-	case path == "--paginate":
-		if s.draft.ID == 0 {
-			return []byte("[[]]")
-		}
-		return encode([][]release{{s.draft}})
 	case path == api+"/releases":
 		check(s.draft.ID == 0 && slices.Contains(args, "draft=true") && slices.Contains(args, "tag_name="+s.tag) && slices.Contains(args, "target_commitish="+s.commit), "create")
 		s.draft = release{ID: 42, Tag: s.tag, Target: s.commit, Draft: true}
@@ -521,7 +572,7 @@ func TestPrepare13AndUploadReturn13Orchestration(t *testing.T) {
 	writeFiles(t, dir8, fx.build8)
 	rawZip := bundle(fx.build8, buildNames13, false)
 	for k, v := range map[string]string{
-		"GITHUB_RUN_ID": "11", "GITHUB_RUN_ATTEMPT": "1", "ARTIFACT_ID": "22",
+		"BUILD_RUN_ID": "11", "BUILD_RUN_ATTEMPT": "1", "ARTIFACT_ID": "22",
 		"BUNDLE_SHA256": hash(rawZip), "DRAFT_ID": "42",
 	} {
 		t.Setenv(k, v)
@@ -529,13 +580,21 @@ func TestPrepare13AndUploadReturn13Orchestration(t *testing.T) {
 	s := &gh13State{mode: "ok", fx: fx, tag: fx.tag, commit: fx.commit, rawZip: rawZip}
 	withGH13(t, s)
 	out := filepath.Join(t.TempDir(), "unsigned")
-	token := prepare13(out, fx.tag, fx.commit, noopValidate)
+	receiptOut := filepath.Join(t.TempDir(), "receipt.json")
+	token := prepare13(out, receiptOut, fx.tag, fx.commit, noopValidate)
 	if s.patches != 0 || !slices.Equal(s.posts, buildNames13) {
 		t.Fatalf("prepare13 posts=%v patches=%d", s.posts, s.patches)
 	}
 	if len(loadBuild13(out)) != 8 {
 		t.Fatal("prepare13 output dir must hold exact 8 files")
 	}
+	if len(s.downloads) != 8 {
+		t.Fatalf("prepare13 asset_id pullbacks = %d, want 8", len(s.downloads))
+	}
+	if gotReceipt := file(receiptOut, 1<<20); !bytes.Equal(gotReceipt, fx.receipt) {
+		t.Fatal("prepare13 receipt.json mismatch")
+	}
+	s.downloads = nil
 	m8 := inventoryBuild13(s.draft)
 	wantToken := prepareReceipt(fx.tag, fx.commit, 42, hash(fx.rawM), inventoryHash(m8))
 	if token != wantToken {
@@ -609,13 +668,14 @@ func TestFinalize13PositiveAndNegatives(t *testing.T) {
 	s0 := &gh13State{mode: "ok", fx: fx, tag: fx.tag, commit: fx.commit, rawZip: rawZip}
 	withGH13(t, s0)
 	for k, v := range map[string]string{
-		"GITHUB_RUN_ID": "11", "GITHUB_RUN_ATTEMPT": "1", "ARTIFACT_ID": "22",
+		"BUILD_RUN_ID": "11", "BUILD_RUN_ATTEMPT": "1", "ARTIFACT_ID": "22",
 		"BUNDLE_SHA256": hash(rawZip), "DRAFT_ID": "42",
 	} {
 		t.Setenv(k, v)
 	}
-	prepareToken := prepare13(filepath.Join(t.TempDir(), "unsigned"), fx.tag, fx.commit, noopValidate)
-	m8 := inventoryBuild13(s0.draft)
+	prepareReceiptOut := filepath.Join(t.TempDir(), "receipt.json")
+	prepareToken := prepare13(filepath.Join(t.TempDir(), "unsigned"), prepareReceiptOut, fx.tag, fx.commit, noopValidate)
+	s0.downloads = nil
 	retDir := filepath.Join(t.TempDir(), "return")
 	writeFiles(t, retDir, fx.return5)
 	t.Setenv("PREPARE_RECEIPT", prepareToken)
@@ -632,9 +692,11 @@ func TestFinalize13PositiveAndNegatives(t *testing.T) {
 	if returnToken != returnReceipt(fx.tag, fx.commit, 42, inventoryHash(retInv)) {
 		t.Fatal("return token mismatch")
 	}
-	receiptRaw := receiptBytes(fx.files, fx.tag, fx.commit)
+	receiptRaw := file(prepareReceiptOut, 1<<20)
+	if !bytes.Equal(receiptRaw, fx.receipt) || !bytes.Equal(receiptRaw, receiptBytes(fx.files, fx.tag, fx.commit)) {
+		t.Fatal("prepare receipt mismatch")
+	}
 	receiptSHA := hash(receiptRaw)
-	_ = m8
 
 	baseVerify := verify13Fixture(fx)
 	baseEnv := map[string]string{
@@ -713,12 +775,12 @@ func TestFinalize13PositiveAndNegatives(t *testing.T) {
 		runFinalize(t, "manifest-refill", "prepare receipt", nil, nil)
 	})
 	t.Run("asset-dup-id", func(t *testing.T) {
-		runFinalize(t, "asset-dup-id", "asset metadata", func(s *gh13State) {
+		runFinalize(t, "asset-dup-id", "asset pages duplicate", func(s *gh13State) {
 			s.draft.Assets[3].ID = s.draft.Assets[0].ID
 		}, nil)
 	})
 	t.Run("asset-dup-name", func(t *testing.T) {
-		runFinalize(t, "asset-dup-name", "asset metadata", func(s *gh13State) {
+		runFinalize(t, "asset-dup-name", "asset pages duplicate", func(s *gh13State) {
 			s.draft.Assets = append(s.draft.Assets, assetInfo{ID: 98, Name: "mt6000-first-install", Digest: "sha256:" + hash(nil), State: "uploaded", Size: 1})
 		}, nil)
 	})
@@ -752,8 +814,42 @@ func TestFinalize13PositiveAndNegatives(t *testing.T) {
 		}, nil)
 	})
 	t.Run("verify-fail", func(t *testing.T) {
-		runFinalize(t, "verify-fail", "verify failed", nil, func(files, string, string) { panic("verify failed") })
+		invoked := false
+		runFinalize(t, "verify-fail", "verify failed", nil, func(files, string, string) {
+			invoked = true
+			panic("verify failed")
+		})
+		if !invoked {
+			t.Fatal("verify fault injection was not triggered")
+		}
 	})
+	for _, tc := range []struct {
+		name string
+		file string
+		want string
+	}{
+		{"verify-fail-pm", "release-manifest.json.sig", "invalid release signature"},
+		{"verify-fail-pf", "first-install-manifest.json.sig", "invalid first-install signature"},
+		{"verify-fail-ra", "recovery-auth.json.sig", "invalid recovery authorization signature"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			name, want := tc.file, tc.want
+			invoked := false
+			runFinalize(t, tc.name, want, nil, func(f files, tag, commit string) {
+				invoked = true
+				mut := files{}
+				for k, v := range f {
+					mut[k] = bytes.Clone(v)
+				}
+				mut[name][0] ^= 1
+				_, err := upgrade.VerifyRelease13WithKeys([]ed25519.PublicKey{fx.prodPub}, []ed25519.PublicKey{fx.recPub}, mut, tag, commit)
+				done(err)
+			})
+			if !invoked {
+				t.Fatalf("%s verify fault injection was not triggered", tc.name)
+			}
+		})
+	}
 }
 
 func TestOfflineRelease13(t *testing.T) {
@@ -810,16 +906,26 @@ func TestOfflineRelease13(t *testing.T) {
 	write(pSeedPath, pSeed)
 	write(rSeedPath, rSeed)
 
+	receiptPath := filepath.Join(t.TempDir(), "receipt.json")
+	rawReceipt, err := upgrade.BuildReleaseReceipt(build, tag, commit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(receiptPath, rawReceipt)
 	retDir := filepath.Join(t.TempDir(), "return")
 	prepareRecoveryAuth(out8, tag, commit, rPubPath, retDir, validateBuild13)
-	prepareFirstInstallManifest(out8, tag, commit, retDir, pPubPath, validateBuild13)
-	signRecoveryOffline(retDir, rSeedPath, rPubPath)
+	prepareFirstInstallManifest(out8, tag, commit, retDir, pPubPath, receiptPath, validateBuild13)
+	// P signs M and F first; R verifies P(M), P(F) and F.recovery_auth_sha256
+	// before using the R seed to sign raw A.
 	signPOffline(out8, tag, commit, pSeedPath, pPubPath, retDir, rPubPath, validateBuild13)
+	if len(filepathWalkNames(t, retDir)) != 4 {
+		t.Fatal("P-side output must have exactly A, F, M.sig, F.sig")
+	}
+	signRecoveryOffline(out8, retDir, tag, commit, rSeedPath, rPubPath, pPubPath)
 	ret := loadReturn13(retDir)
 	if len(ret) != 5 {
 		t.Fatalf("expected 5 return files, got %d", len(ret))
 	}
-
 	f13 := files{}
 	for k, v := range build {
 		f13[k] = v
@@ -830,9 +936,64 @@ func TestOfflineRelease13(t *testing.T) {
 	if _, err := upgrade.VerifyRelease13WithKeys([]ed25519.PublicKey{prodPub}, []ed25519.PublicKey{recPub}, f13, tag, commit); err != nil {
 		t.Fatalf("explicit-key 13 verification failed: %v", err)
 	}
-	validate(f13, tag, commit)
-	validateScriptBlobs(f13, commit)
+	validateMaterial13(f13, tag, commit)
 	expectPanic(t, "invalid release signature", func() { verifyRelease13Production(f13, tag, commit) })
+	// Device material verifier data path accepts exact 13 + receipt and rejects
+	// missing/tampered receipt (explicit-key verify closure for test keys).
+	if err := verifyDeviceMaterialData(f13, rawReceipt, verify13Fixture(&toolFixture13{
+		prodPub: prodPub, recPub: recPub,
+	})); err != nil {
+		t.Fatalf("device material data check failed: %v", err)
+	}
+	if err := verifyDeviceMaterialData(f13, append(bytes.Clone(rawReceipt), ' '), verify13Fixture(&toolFixture13{prodPub: prodPub, recPub: recPub})); err == nil {
+		t.Fatal("device material accepted tampered receipt")
+	}
+
+	// Helper ELF static/provenance rejection tests on real built helpers.
+	for _, n := range []string{"daepulse-upgrader-linux-arm64", "daepulse-first-install-linux-arm64"} {
+		real := f13[n]
+		checkHelperELF(n, real, commit)
+		// Reject wrong machine (AMD64) in ELF header.
+		amd := bytes.Clone(real)
+		amd[18], amd[19] = 0x3e, 0x00
+		reject(t, "helper-machine-"+n, "helper ELF", func() { checkHelperELF(n, amd, commit) })
+		// Reject PT_INTERP program header injection.
+		withInterp := bytes.Clone(real)
+		ef := must(elf.NewFile(bytes.NewReader(real)))
+		phoff := int(binary.LittleEndian.Uint64(withInterp[0x20:0x28]))
+		phentsize := int(binary.LittleEndian.Uint16(withInterp[0x36:0x38]))
+		injected := false
+		for i, p := range ef.Progs {
+			if p.Type != elf.PT_LOAD {
+				off := phoff + i*phentsize
+				binary.LittleEndian.PutUint32(withInterp[off:off+4], uint32(elf.PT_INTERP))
+				injected = true
+				break
+			}
+		}
+		ef.Close()
+		check(injected, "no non-PT_LOAD program header to mutate")
+		reject(t, "helper-interp-"+n, "helper ELF", func() { checkHelperELF(n, withInterp, commit) })
+		// Reject vcs.modified != false. Go binaries may carry more than one
+		// toolchain metadata copy; mutate every occurrence so buildinfo sees it.
+		mod := bytes.Clone(real)
+		needle := []byte("vcs.modified=false")
+		mutated := 0
+		for pos := 0; ; {
+			idx := bytes.Index(mod[pos:], needle)
+			if idx < 0 {
+				break
+			}
+			at := pos + idx
+			mod[at+len("vcs.modified=")] = 't'
+			mutated++
+			pos = at + len(needle)
+		}
+		check(mutated > 0, "vcs.modified marker missing")
+		reject(t, "helper-modified-"+n, "helper provenance", func() { checkHelperELF(n, mod, commit) })
+		// Reject wrong vcs.revision.
+		reject(t, "helper-revision-"+n, "helper provenance", func() { checkHelperELF(n, real, strings.Repeat("f", 40)) })
+	}
 
 	dir13 := filepath.Join(t.TempDir(), "all13")
 	writeFiles(t, dir13, f13)
@@ -849,10 +1010,9 @@ func TestOfflineRelease13(t *testing.T) {
 	reject(t, "verify13-legacy5-downgrade", "file count", func() { load13(legacyDir) })
 	reject(t, "legacy-verify-13-files", "file count", func() { load(dir13, true) })
 
-	receiptPath := filepath.Join(t.TempDir(), "receipt.json")
-	generateInternalReceipt(dir13, tag, commit, receiptPath)
-	rawReceipt := file(receiptPath, 1<<20)
-	if !bytes.Equal(rawReceipt, receiptBytes(f13, tag, commit)) || !verifyInternalReceipt(rawReceipt, f13, tag, commit) {
+	receiptOut := filepath.Join(t.TempDir(), "receipt2.json")
+	generateInternalReceipt(dir13, tag, commit, receiptOut)
+	if fileReceipt := file(receiptOut, 1<<20); !bytes.Equal(fileReceipt, rawReceipt) || !verifyInternalReceipt(fileReceipt, f13, tag, commit) {
 		t.Fatal("real 13 internal receipt mismatch")
 	}
 
@@ -868,15 +1028,23 @@ func TestOfflineRelease13(t *testing.T) {
 	}
 }
 
+func filepathWalkNames(t *testing.T, dir string) []string {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := make([]string, 0, len(entries))
+	for _, e := range entries {
+		out = append(out, e.Name())
+	}
+	return out
+}
+
 func TestSignPOfflineNegativeBeforeSourceChecks(t *testing.T) {
 	fx := toolFixture(t)
 	u8 := filepath.Join(t.TempDir(), "u8")
 	writeFiles(t, u8, fx.build8)
-	retDir := filepath.Join(t.TempDir(), "ret")
-	writeFiles(t, retDir, files{
-		"recovery-auth.json":     fx.rawA,
-		"recovery-auth.json.sig": fx.sigA,
-	})
 	pPubPath := filepath.Join(t.TempDir(), "ppub")
 	write(pPubPath, fx.prodPub)
 	rPubPath := filepath.Join(t.TempDir(), "rpub")
@@ -886,25 +1054,36 @@ func TestSignPOfflineNegativeBeforeSourceChecks(t *testing.T) {
 	defer clear(seed)
 	write(seedPath, seed)
 	// Missing F in return dir fails before any source/git check.
+	onlyA := filepath.Join(t.TempDir(), "onlyA")
+	writeFiles(t, onlyA, files{"recovery-auth.json": fx.rawA})
 	reject(t, "signp-missing-f", "return dir missing file", func() {
-		signPOffline(u8, fx.tag, fx.commit, seedPath, pPubPath, retDir, rPubPath, noopValidate)
+		signPOffline(u8, fx.tag, fx.commit, seedPath, pPubPath, onlyA, rPubPath, noopValidate)
 	})
-	// Present but invalid A.sig fails R verification before any source check.
-	writeFiles(t, retDir, files{"first-install-manifest.json": fx.rawF})
-	badSig := bytes.Clone(fx.sigA)
-	badSig[0] ^= 1
-	done(os.WriteFile(filepath.Join(retDir, "recovery-auth.json.sig"), badSig, 0600))
-	reject(t, "signp-bad-asig", "invalid recovery authorization signature", func() {
-		signPOffline(u8, fx.tag, fx.commit, seedPath, pPubPath, retDir, rPubPath, noopValidate)
+	// Bad A raw bytes fail A consistency before seed/source checks.
+	badADir := filepath.Join(t.TempDir(), "badA")
+	writeFiles(t, badADir, files{
+		"recovery-auth.json":          bytes.Replace(fx.rawA, []byte(`"product":"daepulse"`), []byte(`"product":"other"`), 1),
+		"first-install-manifest.json": fx.rawF,
 	})
-	// R and P public keys swapped/overlap caught by VerifyRecoveryCredentialWithKeys.
-	done(os.WriteFile(filepath.Join(retDir, "recovery-auth.json.sig"), fx.sigA, 0600))
+	reject(t, "signp-bad-a", "invalid recovery authorization credential", func() {
+		signPOffline(u8, fx.tag, fx.commit, seedPath, pPubPath, badADir, rPubPath, noopValidate)
+	})
+	// P == R rejected before any source check.
+	okDir := filepath.Join(t.TempDir(), "ret")
+	writeFiles(t, okDir, files{
+		"recovery-auth.json":          fx.rawA,
+		"first-install-manifest.json": fx.rawF,
+	})
 	reject(t, "signp-overlap", "production signing and recovery anchors must be disjoint (P != R)", func() {
-		signPOffline(u8, fx.tag, fx.commit, seedPath, rPubPath, retDir, rPubPath, noopValidate)
+		signPOffline(u8, fx.tag, fx.commit, seedPath, rPubPath, okDir, rPubPath, noopValidate)
 	})
-	// F signed/unsigned mismatch after valid A.sig: invalid F bytes rejected by Parse.
-	done(os.WriteFile(filepath.Join(retDir, "first-install-manifest.json"), fx.rawF[:len(fx.rawF)-1], 0600))
+	// Bad F bytes rejected before source check.
+	badFDir := filepath.Join(t.TempDir(), "badF")
+	writeFiles(t, badFDir, files{
+		"recovery-auth.json":          fx.rawA,
+		"first-install-manifest.json": fx.rawF[:len(fx.rawF)-1],
+	})
 	reject(t, "signp-bad-f", "invalid first-install manifest", func() {
-		signPOffline(u8, fx.tag, fx.commit, seedPath, pPubPath, retDir, rPubPath, noopValidate)
+		signPOffline(u8, fx.tag, fx.commit, seedPath, pPubPath, badFDir, rPubPath, noopValidate)
 	})
 }

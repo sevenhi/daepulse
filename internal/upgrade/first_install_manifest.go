@@ -17,30 +17,40 @@ import (
 // Signatures cover ASCII FirstInstallDomain (ending in one LF 0x0a) concatenated
 // with the exact, unmodified raw JSON bytes of F. Never re-encode JSON before
 // verifying or signing.
-const FirstInstallDomain = "mt6000-material-v1\n"
+const FirstInstallDomain = "daepulse-first-install-v1\n"
 
 const (
-	FirstInstallManifestName      = "first-install-manifest.json"
-	FirstInstallSignatureName     = "first-install-manifest.json.sig"
-	RecoveryAuthName              = "recovery-auth.json"
-	RecoveryAuthSignatureName     = "recovery-auth.json.sig"
-	ReleaseManifestName           = "release-manifest.json"
-	ReleaseManifestSignatureName  = "release-manifest.json.sig"
-	ReleaseSHA256SUMSName         = "SHA256SUMS"
-	FirstInstallSchema            = 1
-	FirstInstallPurpose           = "first-install"
-	FirstInstallProduct           = "daepulse"
-	FirstInstallOS                = "linux"
-	FirstInstallArch              = "arm64"
-	FirstInstallPanelName         = "daepulse-linux-arm64"
-	firstInstallMaxBytes          = recoveryMaxBytes
-	firstInstallMaxStringBytes    = 512
-	firstInstallFirstInstallPath  = "/etc/daepulse/first-install/<install_id>/daepulse-first-install"
-	firstInstallScriptTargetPath  = "ops/mt6000-first-install"
-	firstInstallUpgraderTarget    = "/usr/libexec/daepulse-upgrader"
-	firstInstallInitTarget        = "/etc/init.d/daepulse-upgrader"
-	firstInstallRequiredFields    = "schema purpose key_id product os arch version commit release_manifest_sha256 recovery_auth_sha256 files"
-	firstInstallFileRequiredField = "name sha256 size target_path mode"
+	FirstInstallManifestName       = "first-install-manifest.json"
+	FirstInstallSignatureName      = "first-install-manifest.json.sig"
+	FirstInstallReceiptName        = "receipt.json"
+	RecoveryAuthName               = "recovery-auth.json"
+	RecoveryAuthSignatureName      = "recovery-auth.json.sig"
+	ReleaseManifestName            = "release-manifest.json"
+	ReleaseManifestSignatureName   = "release-manifest.json.sig"
+	ReleaseSHA256SUMSName          = "SHA256SUMS"
+	FirstInstallSchema             = 1
+	FirstInstallPurpose            = "first-install"
+	FirstInstallProduct            = "daepulse"
+	FirstInstallOS                 = "linux"
+	FirstInstallArch               = "arm64"
+	FirstInstallPanelName          = "daepulse-linux-arm64"
+	FirstInstallPanelTargetPath    = "/usr/bin/daepulse"
+	FirstInstallPanelMode          = "0755"
+	FirstInstallScopeDeviceSystem  = "device_system"
+	FirstInstallScopeDeviceBatch   = "device_batch"
+	FirstInstallScopeOperatorBatch = "operator_batch"
+	ReleaseReceiptSchema           = 1
+	ReleaseReceiptKind             = "mt6000-material-receipt"
+	firstInstallMaxBytes           = recoveryMaxBytes
+	firstInstallMaxStringBytes     = 512
+	firstInstallFirstInstallPath   = "/etc/daepulse/first-install/<install_id>/daepulse-first-install"
+	firstInstallScriptTargetPath   = "ops/mt6000-first-install"
+	firstInstallUpgraderTarget     = "/usr/libexec/daepulse-upgrader"
+	firstInstallInitTarget         = "/etc/init.d/daepulse-upgrader"
+	firstInstallRequiredFields     = "schema purpose key_id product os arch version commit release_manifest_sha256 recovery_auth_sha256 receipt_sha256 files"
+	firstInstallFileRequiredField  = "name sha256 size target_path mode scope"
+	releaseReceiptRequiredFields   = "schema kind tag commit assets"
+	releaseReceiptAssetFields      = "name sha256 size"
 )
 
 var (
@@ -48,20 +58,34 @@ var (
 	ErrFirstInstallSignature = errors.New("invalid first-install signature")
 )
 
-// FirstInstallFileSpec fixes the exact X whitelist mapping (name -> target path,
-// mode) in the order recorded in F.files. No prefix wildcards are allowed.
+// FirstInstallFileSpec fixes the exact F.files mapping (name -> target path,
+// mode, scope) in exact filename-sorted order. No prefix wildcards are allowed.
 type FirstInstallFileSpec struct {
 	Name       string
 	TargetPath string
 	Mode       string
+	Scope      string
 }
 
+// firstInstallSpecs is sorted by exact filename bytes:
+// daepulse-first-install-linux-arm64 < daepulse-linux-arm64
+// < daepulse-upgrader-linux-arm64 < daepulse-upgrader.init
+// < mt6000-first-install.
 var firstInstallSpecs = []FirstInstallFileSpec{
-	{Name: "daepulse-upgrader-linux-arm64", TargetPath: firstInstallUpgraderTarget, Mode: "0755"},
-	{Name: "daepulse-upgrader.init", TargetPath: firstInstallInitTarget, Mode: "0755"},
-	{Name: "daepulse-first-install-linux-arm64", TargetPath: firstInstallFirstInstallPath, Mode: "0700"},
-	{Name: "mt6000-first-install", TargetPath: firstInstallScriptTargetPath, Mode: "0700"},
+	{Name: "daepulse-first-install-linux-arm64", TargetPath: firstInstallFirstInstallPath, Mode: "0700", Scope: FirstInstallScopeDeviceBatch},
+	{Name: "daepulse-linux-arm64", TargetPath: FirstInstallPanelTargetPath, Mode: FirstInstallPanelMode, Scope: FirstInstallScopeDeviceSystem},
+	{Name: "daepulse-upgrader-linux-arm64", TargetPath: firstInstallUpgraderTarget, Mode: "0755", Scope: FirstInstallScopeDeviceSystem},
+	{Name: "daepulse-upgrader.init", TargetPath: firstInstallInitTarget, Mode: "0755", Scope: FirstInstallScopeDeviceSystem},
+	{Name: "mt6000-first-install", TargetPath: firstInstallScriptTargetPath, Mode: "0700", Scope: FirstInstallScopeOperatorBatch},
 }
+
+var firstInstallFileNames = func() []string {
+	out := make([]string, 0, len(firstInstallSpecs))
+	for _, s := range firstInstallSpecs {
+		out = append(out, s.Name)
+	}
+	return out
+}()
 
 var (
 	legacyBuildNames  = []string{"daepulse-linux-amd64", "daepulse-linux-arm64", ReleaseManifestName, ReleaseSHA256SUMSName}
@@ -86,8 +110,12 @@ func LegacyBuildAssetNames() []string { return slices.Clone(legacyBuildNames) }
 // FirstInstallAssetNames returns the exact 4 X asset names.
 func FirstInstallAssetNames() []string { return slices.Clone(firstInstallNames) }
 
-// FirstInstallFileSpecs returns the exact 4 X target path/mode specifications.
+// FirstInstallFileSpecs returns the exact 5 F.files target path/mode/scope
+// specifications in exact filename-sorted order.
 func FirstInstallFileSpecs() []FirstInstallFileSpec { return slices.Clone(firstInstallSpecs) }
+
+// FirstInstallFileNames returns the exact 5 F.files names in required sorted order.
+func FirstInstallFileNames() []string { return slices.Clone(firstInstallFileNames) }
 
 // BuildArtifactAssetNames returns the exact 8 build artifact names (B + X).
 func BuildArtifactAssetNames() []string {
@@ -104,13 +132,14 @@ func FinalReleaseAssetNames() []string {
 	return append(out, offlineReturnNames...)
 }
 
-// FirstInstallFile is one X entry recorded in F.files.
+// FirstInstallFile is one sorted entry recorded in F.files (exact 6 fields).
 type FirstInstallFile struct {
 	Name       string `json:"name"`
 	SHA256     string `json:"sha256"`
 	Size       int64  `json:"size"`
 	TargetPath string `json:"target_path"`
 	Mode       string `json:"mode"`
+	Scope      string `json:"scope"`
 }
 
 // FirstInstallManifest is the strict schema of first-install-manifest.json (F).
@@ -126,6 +155,7 @@ type FirstInstallManifest struct {
 	Commit                string             `json:"commit"`
 	ReleaseManifestSHA256 string             `json:"release_manifest_sha256"`
 	RecoveryAuthSHA256    string             `json:"recovery_auth_sha256"`
+	ReceiptSHA256         string             `json:"receipt_sha256"`
 	Files                 []FirstInstallFile `json:"files"`
 }
 
@@ -324,7 +354,7 @@ func ParseFirstInstallManifest(raw []byte) (FirstInstallManifest, error) {
 		if json.Unmarshal(ef["size"], &size) != nil {
 			return f, ErrFirstInstallInvalid
 		}
-		for _, k := range []string{"name", "sha256", "target_path", "mode"} {
+		for _, k := range []string{"name", "sha256", "target_path", "mode", "scope"} {
 			var s string
 			if json.Unmarshal(ef[k], &s) != nil {
 				return f, ErrFirstInstallInvalid
@@ -352,7 +382,8 @@ func validateFirstInstallFields(f FirstInstallManifest) error {
 		f.Version == "" || len(f.Version) > 64 || !safeName.MatchString(f.Version) ||
 		!hex40.MatchString(f.Commit) ||
 		!hex64.MatchString(f.ReleaseManifestSHA256) ||
-		!hex64.MatchString(f.RecoveryAuthSHA256) {
+		!hex64.MatchString(f.RecoveryAuthSHA256) ||
+		!hex64.MatchString(f.ReceiptSHA256) {
 		return ErrFirstInstallInvalid
 	}
 	if len(f.Files) != len(firstInstallSpecs) {
@@ -360,12 +391,16 @@ func validateFirstInstallFields(f FirstInstallManifest) error {
 	}
 	for i, spec := range firstInstallSpecs {
 		x := f.Files[i]
-		if x.Name != spec.Name || x.TargetPath != spec.TargetPath || x.Mode != spec.Mode ||
-			!hex64.MatchString(x.SHA256) || x.Size <= 0 || x.Size > binaryLimit {
+		if x.Name != spec.Name || x.TargetPath != spec.TargetPath || x.Mode != spec.Mode || x.Scope != spec.Scope ||
+			!validFirstInstallScope(x.Scope) || !hex64.MatchString(x.SHA256) || x.Size <= 0 || x.Size > binaryLimit {
 			return ErrFirstInstallInvalid
 		}
 	}
 	return nil
+}
+
+func validFirstInstallScope(s string) bool {
+	return s == FirstInstallScopeDeviceSystem || s == FirstInstallScopeDeviceBatch || s == FirstInstallScopeOperatorBatch
 }
 
 // VerifyFirstInstallManifestWithKeys verifies F's external raw 64-byte
@@ -425,8 +460,9 @@ func VerifyRecoveryCredentialWithKeys(prod, rec []ed25519.PublicKey, raw, sig []
 }
 
 // BuildFirstInstallManifestRaw builds deterministic canonical raw_bytes(F) from
-// metadata and the exact four X payloads. JSON is marshaled exactly once here.
-func BuildFirstInstallManifestRaw(keyID, version, commit, releaseManifestSHA256, recoveryAuthSHA256 string, payloads map[string][]byte) ([]byte, error) {
+// metadata and the exact five F payloads (panel arm64 + X). JSON is marshaled
+// exactly once here.
+func BuildFirstInstallManifestRaw(keyID, version, commit, releaseManifestSHA256, recoveryAuthSHA256, receiptSHA256 string, payloads map[string][]byte) ([]byte, error) {
 	if len(payloads) != len(firstInstallSpecs) {
 		return nil, ErrFirstInstallInvalid
 	}
@@ -442,6 +478,7 @@ func BuildFirstInstallManifestRaw(keyID, version, commit, releaseManifestSHA256,
 			Size:       int64(len(b)),
 			TargetPath: spec.TargetPath,
 			Mode:       spec.Mode,
+			Scope:      spec.Scope,
 		})
 	}
 	f := FirstInstallManifest{
@@ -455,6 +492,7 @@ func BuildFirstInstallManifestRaw(keyID, version, commit, releaseManifestSHA256,
 		Commit:                commit,
 		ReleaseManifestSHA256: releaseManifestSHA256,
 		RecoveryAuthSHA256:    recoveryAuthSHA256,
+		ReceiptSHA256:         receiptSHA256,
 		Files:                 files,
 	}
 	if err := validateFirstInstallFields(f); err != nil {
@@ -468,6 +506,180 @@ func BuildFirstInstallManifestRaw(keyID, version, commit, releaseManifestSHA256,
 		return nil, err
 	}
 	return raw, nil
+}
+
+// ReleaseReceiptAsset is one deterministic receipt entry for an 8-file build
+// artifact. The receipt never contains or hashes itself.
+type ReleaseReceiptAsset struct {
+	Name   string `json:"name"`
+	SHA256 string `json:"sha256"`
+	Size   int64  `json:"size"`
+}
+
+// ReleaseReceipt is the strict deterministic receipt.json schema.
+type ReleaseReceipt struct {
+	Schema int                   `json:"schema"`
+	Kind   string                `json:"kind"`
+	Tag    string                `json:"tag"`
+	Commit string                `json:"commit"`
+	Assets []ReleaseReceiptAsset `json:"assets"`
+}
+
+// BuildReleaseReceipt builds byte-deterministic receipt.json over the exact 8
+// build artifact files (B + X) in canonical BuildArtifactAssetNames order.
+// receipt.json is internal: it is never in the Draft or the 13-asset set and
+// never hashes itself.
+func BuildReleaseReceipt(build map[string][]byte, tag, commit string) ([]byte, error) {
+	if len(build) != len(legacyBuildNames)+len(firstInstallNames) || len(tag) > 64 || !safeName.MatchString(tag) || !hex40.MatchString(commit) {
+		return nil, ErrFirstInstallInvalid
+	}
+	r := ReleaseReceipt{Schema: ReleaseReceiptSchema, Kind: ReleaseReceiptKind, Tag: tag, Commit: commit}
+	for _, name := range BuildArtifactAssetNames() {
+		b, ok := build[name]
+		if !ok || len(b) == 0 || len(b) > binaryLimit {
+			return nil, ErrFirstInstallInvalid
+		}
+		r.Assets = append(r.Assets, ReleaseReceiptAsset{Name: name, SHA256: digest(b), Size: int64(len(b))})
+	}
+	raw, err := json.Marshal(r)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := ParseReleaseReceipt(raw, tag, commit); err != nil {
+		return nil, err
+	}
+	return raw, nil
+}
+
+// ParseReleaseReceipt strictly validates raw receipt.json bytes and returns
+// the typed receipt. Signatures/verifiers always compare unmodified raw bytes.
+func ParseReleaseReceipt(raw []byte, tag, commit string) (ReleaseReceipt, error) {
+	var r ReleaseReceipt
+	if !utf8.Valid(raw) || len(raw) == 0 || len(raw) > firstInstallMaxBytes {
+		return r, ErrFirstInstallInvalid
+	}
+	fields, err := exactObject(raw, releaseReceiptRequiredFields)
+	if err != nil {
+		return r, ErrFirstInstallInvalid
+	}
+	// Token precheck with exact/re-folded key rejection and strict scalar values.
+	tok := json.NewDecoder(bytes.NewReader(raw))
+	tok.UseNumber()
+	t, err := tok.Token()
+	if err != nil || t != json.Delim('{') {
+		return r, ErrFirstInstallInvalid
+	}
+	allowedTop := map[string]bool{}
+	for _, k := range strings.Fields(releaseReceiptRequiredFields) {
+		allowedTop[k] = true
+	}
+	allowedAsset := map[string]bool{}
+	for _, k := range strings.Fields(releaseReceiptAssetFields) {
+		allowedAsset[k] = true
+	}
+	seenExact := map[string]bool{}
+	seenFold := map[string]bool{}
+	count := 0
+	for tok.More() {
+		kt, err := tok.Token()
+		if err != nil {
+			return r, ErrFirstInstallInvalid
+		}
+		k, ok := kt.(string)
+		if !ok || k == "" || !allowedTop[k] || seenExact[k] || seenFold[strings.ToLower(k)] {
+			return r, ErrFirstInstallInvalid
+		}
+		seenExact[k] = true
+		seenFold[strings.ToLower(k)] = true
+		if k == "assets" {
+			at, err := tok.Token()
+			if err != nil || at != json.Delim('[') {
+				return r, ErrFirstInstallInvalid
+			}
+			n := 0
+			for tok.More() {
+				ot, err := tok.Token()
+				if err != nil || ot != json.Delim('{') {
+					return r, ErrFirstInstallInvalid
+				}
+				ae := map[string]bool{}
+				af := map[string]bool{}
+				ac := 0
+				for tok.More() {
+					akt, err := tok.Token()
+					if err != nil {
+						return r, ErrFirstInstallInvalid
+					}
+					ak, ok := akt.(string)
+					if !ok || ak == "" || !allowedAsset[ak] || ae[ak] || af[strings.ToLower(ak)] {
+						return r, ErrFirstInstallInvalid
+					}
+					ae[ak] = true
+					af[strings.ToLower(ak)] = true
+					if err := walkFirstInstallScalar(tok); err != nil {
+						return r, ErrFirstInstallInvalid
+					}
+					ac++
+				}
+				end, err := tok.Token()
+				if err != nil || end != json.Delim('}') || ac != len(allowedAsset) {
+					return r, ErrFirstInstallInvalid
+				}
+				n++
+			}
+			end, err := tok.Token()
+			if err != nil || end != json.Delim(']') || n != len(legacyBuildNames)+len(firstInstallNames) {
+				return r, ErrFirstInstallInvalid
+			}
+		} else if err := walkFirstInstallScalar(tok); err != nil {
+			return r, ErrFirstInstallInvalid
+		}
+		count++
+	}
+	end, err := tok.Token()
+	if err != nil || end != json.Delim('}') || count != len(allowedTop) {
+		return r, ErrFirstInstallInvalid
+	}
+	if _, err := tok.Token(); !errors.Is(err, io.EOF) {
+		return r, ErrFirstInstallInvalid
+	}
+	if json.Unmarshal(fields["assets"], &r.Assets) != nil || len(r.Assets) != len(legacyBuildNames)+len(firstInstallNames) {
+		return r, ErrFirstInstallInvalid
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&r); err != nil {
+		return ReleaseReceipt{}, ErrFirstInstallInvalid
+	}
+	if err := dec.Decode(new(any)); !errors.Is(err, io.EOF) {
+		return ReleaseReceipt{}, ErrFirstInstallInvalid
+	}
+	if r.Schema != ReleaseReceiptSchema || r.Kind != ReleaseReceiptKind || r.Tag != tag || r.Commit != commit || len(r.Assets) != len(BuildArtifactAssetNames()) {
+		return ReleaseReceipt{}, ErrFirstInstallInvalid
+	}
+	for i, name := range BuildArtifactAssetNames() {
+		x := r.Assets[i]
+		if x.Name != name || !hex64.MatchString(x.SHA256) || x.Size <= 0 || x.Size > binaryLimit {
+			return ReleaseReceipt{}, ErrFirstInstallInvalid
+		}
+	}
+	return r, nil
+}
+
+// VerifyReleaseReceipt requires raw receipt bytes to equal the canonical
+// deterministic receipt over the exact 8 build files for tag/commit.
+func VerifyReleaseReceipt(raw []byte, build map[string][]byte, tag, commit string) error {
+	expected, err := BuildReleaseReceipt(build, tag, commit)
+	if err != nil {
+		return err
+	}
+	if _, err := ParseReleaseReceipt(raw, tag, commit); err != nil {
+		return err
+	}
+	if !bytes.Equal(raw, expected) {
+		return ErrFirstInstallInvalid
+	}
+	return nil
 }
 
 // BuildRecoveryAuthRaw builds deterministic canonical raw_bytes(A) reusing the
@@ -534,11 +746,13 @@ func CheckRecoveryAuthConsistency(m Manifest, rawM, rawA []byte) (RecoveryCreden
 	return a, nil
 }
 
-func checkFirstInstallConsistency(m Manifest, rawM, rawA []byte, f FirstInstallManifest, payloads map[string][]byte) error {
+func checkFirstInstallConsistency(m Manifest, rawM, rawA []byte, f FirstInstallManifest, receiptSHA256 string, payloads map[string][]byte) error {
 	if _, err := CheckRecoveryAuthConsistency(m, rawM, rawA); err != nil {
 		return err
 	}
-	if f.ReleaseManifestSHA256 != digest(rawM) || f.RecoveryAuthSHA256 != digest(rawA) ||
+	if !hex64.MatchString(receiptSHA256) ||
+		f.ReleaseManifestSHA256 != digest(rawM) || f.RecoveryAuthSHA256 != digest(rawA) ||
+		f.ReceiptSHA256 != receiptSHA256 ||
 		f.Version != m.Version || f.Commit != m.Commit || f.KeyID != m.KeyID {
 		return ErrFirstInstallInvalid
 	}
@@ -550,42 +764,44 @@ func checkFirstInstallConsistency(m Manifest, rawM, rawA []byte, f FirstInstallM
 		b, ok := payloads[spec.Name]
 		if !ok || len(b) == 0 || len(b) > binaryLimit ||
 			x.Name != spec.Name || x.TargetPath != spec.TargetPath || x.Mode != spec.Mode ||
+			x.Scope != spec.Scope || !validFirstInstallScope(x.Scope) ||
 			x.Size != int64(len(b)) || x.SHA256 != digest(b) {
 			return ErrFirstInstallInvalid
 		}
 	}
-	// Payload map must be exactly the four X names (no unknown extras).
+	// Payload map must be exactly the five F file names (no unknown extras).
 	for name := range payloads {
-		if !slices.Contains(firstInstallNames, name) {
+		if !slices.Contains(firstInstallFileNames, name) {
 			return ErrFirstInstallInvalid
 		}
 	}
 	return nil
 }
 
-// CheckFirstInstallConsistency parses F and verifies it against M, A and X payloads.
-func CheckFirstInstallConsistency(m Manifest, rawM, rawA, rawF []byte, payloads map[string][]byte) (FirstInstallManifest, error) {
+// CheckFirstInstallConsistency parses F and verifies it against M, A, the
+// deterministic receipt hash and the exact five F payloads.
+func CheckFirstInstallConsistency(m Manifest, rawM, rawA, rawF []byte, receiptSHA256 string, payloads map[string][]byte) (FirstInstallManifest, error) {
 	f, err := ParseFirstInstallManifest(rawF)
 	if err != nil {
 		return FirstInstallManifest{}, err
 	}
-	if err := checkFirstInstallConsistency(m, rawM, rawA, f, payloads); err != nil {
+	if err := checkFirstInstallConsistency(m, rawM, rawA, f, receiptSHA256, payloads); err != nil {
 		return FirstInstallManifest{}, err
 	}
 	return f, nil
 }
 
-// BuildAndCheckFirstInstallManifest builds canonical F from M, A and X payloads
-// and re-validates full cross-consistency before returning it.
-func BuildAndCheckFirstInstallManifest(m Manifest, rawM, rawA []byte, keyID string, payloads map[string][]byte) (FirstInstallManifest, []byte, error) {
+// BuildAndCheckFirstInstallManifest builds canonical F from M, A, receipt hash
+// and the five F payloads and re-validates full cross-consistency.
+func BuildAndCheckFirstInstallManifest(m Manifest, rawM, rawA []byte, keyID, receiptSHA256 string, payloads map[string][]byte) (FirstInstallManifest, []byte, error) {
 	if _, err := CheckRecoveryAuthConsistency(m, rawM, rawA); err != nil {
 		return FirstInstallManifest{}, nil, err
 	}
-	rawF, err := BuildFirstInstallManifestRaw(keyID, m.Version, m.Commit, digest(rawM), digest(rawA), payloads)
+	rawF, err := BuildFirstInstallManifestRaw(keyID, m.Version, m.Commit, digest(rawM), digest(rawA), receiptSHA256, payloads)
 	if err != nil {
 		return FirstInstallManifest{}, nil, err
 	}
-	f, err := CheckFirstInstallConsistency(m, rawM, rawA, rawF, payloads)
+	f, err := CheckFirstInstallConsistency(m, rawM, rawA, rawF, receiptSHA256, payloads)
 	if err != nil {
 		return FirstInstallManifest{}, nil, err
 	}
@@ -615,9 +831,38 @@ func legacyChecksums13(amd64, arm64, rawM []byte) []byte {
 	return []byte(s.String())
 }
 
+// VerifyReleaseManifestWithKeys verifies the legacy raw release-manifest
+// signature (no domain prefix) with explicit P keys and validates the manifest.
+func VerifyReleaseManifestWithKeys(prod []ed25519.PublicKey, rawM, sigM []byte, tag string) (Manifest, error) {
+	if len(prod) == 0 {
+		return Manifest{}, ErrDisabled
+	}
+	m, _, err := verify(prod, rawM, sigM, tag, "0.0.0", "amd64")
+	if err != nil {
+		return Manifest{}, err
+	}
+	if _, err := ParseRelease(rawM, tag); err != nil {
+		return Manifest{}, err
+	}
+	if len(m.Assets) != 2 {
+		return Manifest{}, ErrFirstInstallInvalid
+	}
+	return m, nil
+}
+
+func build8From(files map[string][]byte) map[string][]byte {
+	out := map[string][]byte{}
+	for _, name := range BuildArtifactAssetNames() {
+		if b := files[name]; b != nil {
+			out[name] = b
+		}
+	}
+	return out
+}
+
 // VerifyRelease13WithKeys verifies the exact 13-asset mt6000-material release
 // set with explicit P/R keys (tests) and checks M/F/A/signature/hash/size/path/
-// mode/SHA256SUMS cross-consistency. No legacy 4/5 fallback is allowed.
+// mode/scope/receipt/SHA256SUMS cross-consistency. No legacy 4/5 fallback is allowed.
 func VerifyRelease13WithKeys(prod, rec []ed25519.PublicKey, files map[string][]byte, tag, commit string) (VerifiedRelease13, error) {
 	var out VerifiedRelease13
 	if err := checkAnchorDisjoint(prod, rec); err != nil {
@@ -641,18 +886,12 @@ func VerifyRelease13WithKeys(prod, rec []ed25519.PublicKey, files map[string][]b
 		}
 	}
 	rawM := files[ReleaseManifestName]
-	m, _, err := verify(prod, rawM, files[ReleaseManifestSignatureName], tag, "0.0.0", "amd64")
+	m, err := VerifyReleaseManifestWithKeys(prod, rawM, files[ReleaseManifestSignatureName], tag)
 	if err != nil {
 		return out, err
 	}
 	if m.Commit != commit {
 		return out, errors.New("manifest commit mismatch")
-	}
-	if _, err := ParseRelease(rawM, tag); err != nil {
-		return out, err
-	}
-	if len(m.Assets) != 2 {
-		return out, ErrFirstInstallInvalid
 	}
 	rawA := files[RecoveryAuthName]
 	a, err := verifyRecoveryWithKeys(prod, rec, rawA, files[RecoveryAuthSignatureName])
@@ -664,10 +903,15 @@ func VerifyRelease13WithKeys(prod, rec []ed25519.PublicKey, files map[string][]b
 	if err != nil {
 		return out, err
 	}
+	receipt, err := BuildReleaseReceipt(build8From(files), tag, commit)
+	if err != nil {
+		return out, err
+	}
+	receiptSHA := digest(receipt)
 	if err := checkRecoveryAgainstManifest(m, rawM, a); err != nil {
 		return out, err
 	}
-	if err := checkFirstInstallConsistency(m, rawM, rawA, f, xPayloads(files)); err != nil {
+	if err := checkFirstInstallConsistency(m, rawM, rawA, f, receiptSHA, fPayloads(files)); err != nil {
 		return out, err
 	}
 	// Actual panel bytes must match manifest assets (both architectures).
@@ -689,9 +933,9 @@ func VerifyRelease13(files map[string][]byte, tag, commit string) (VerifiedRelea
 	return VerifyRelease13WithKeys(productionKeys(), productionRecoveryKeys(), files, tag, commit)
 }
 
-func xPayloads(files map[string][]byte) map[string][]byte {
+func fPayloads(files map[string][]byte) map[string][]byte {
 	out := map[string][]byte{}
-	for _, name := range firstInstallNames {
+	for _, name := range firstInstallFileNames {
 		if b := files[name]; b != nil {
 			out[name] = b
 		}

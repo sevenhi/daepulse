@@ -213,6 +213,8 @@ func allowed(signed bool) map[string]int64 {
 }
 func load(dir string, signed bool) files { return loadWith(dir, allowed(signed)) }
 func loadWith(dir string, a map[string]int64) files {
+	st := must(os.Lstat(dir))
+	check(st.IsDir(), "release directory")
 	entries := must(os.ReadDir(dir))
 	check(len(entries) == len(a), "file count")
 	f := files{}
@@ -308,23 +310,16 @@ func main() {
 			os.Exit(1)
 		}
 	}()
-	a := os.Args[1:]
+	dispatch(os.Args[1:])
+}
+
+func dispatch(a []string) {
 	check(len(a) >= 1, "command")
-	legacy := func() (string, string, string) {
-		check(len(a) >= 4, "command dir tag commit [arguments]")
-		return a[1], a[2], a[3]
-	}
 	switch a[0] {
 	case "prepare", "finalize":
-		dir, tag, commit := legacy()
-		env := os.Getenv
-		event(a[0], env("GITHUB_EVENT_NAME"), env("GITHUB_REF"), env("GITHUB_REPOSITORY"), tag, env("GITHUB_RUN_ATTEMPT"))
-		guard(tag, commit)
-		if a[0] == "prepare" {
-			prepare(dir, tag, commit)
-		} else {
-			finalize(tag, commit, verify)
-		}
+		// Legacy 4/5-file Draft write and PATCH entry points are closed.
+		// Only read-only historical verification and offline helpers stay.
+		panic("legacy release write disabled")
 	case "assert-and-manifest":
 		check(len(a) >= 5, "unexpected arguments")
 		generate(a[1], a[2], a[3], a[4])
@@ -350,19 +345,22 @@ func main() {
 		check(prepareReceipt(a[2], a[3], r.ID, hash(f[manifest]), inventoryHash(m)) == a[6], "prepare receipt")
 		fmt.Println("prepare receipt confirmed")
 	case "sign-offline":
-		check(len(a) >= 6, "unexpected arguments")
+		check(len(a) == 6, "unexpected arguments")
 		write(filepath.Join(a[1], signature), sign(load(a[1], false), a[2], a[3], a[4], file(a[5], 32)))
 	case "verify-release":
 		check(len(a) == 4, "unexpected arguments")
 		verify(load(a[1], true), a[2], a[3])
 	case "prepare-13":
-		check(len(a) == 4, "unexpected arguments")
+		check(len(a) == 5, "unexpected arguments")
 		env := os.Getenv
 		event("prepare", env("GITHUB_EVENT_NAME"), env("GITHUB_REF"), env("GITHUB_REPOSITORY"), a[2], env("GITHUB_RUN_ATTEMPT"))
 		guard(a[2], a[3])
-		prepare13(a[1], a[2], a[3], validateBuild13)
+		prepare13(a[1], a[4], a[2], a[3], validateBuild13)
 	case "finalize-13":
 		check(len(a) == 4, "unexpected arguments")
+		env := os.Getenv
+		event("finalize", env("GITHUB_EVENT_NAME"), env("GITHUB_REF"), env("GITHUB_REPOSITORY"), a[2], env("GITHUB_RUN_ATTEMPT"))
+		guard(a[2], a[3])
 		finalize13(a[2], a[3], verifyRelease13Production)
 	case "verify-artifact-bundle-13":
 		check(len(a) == 6, "unexpected arguments")
@@ -370,6 +368,9 @@ func main() {
 	case "verify-release-13":
 		check(len(a) == 4, "unexpected arguments")
 		verifyRelease13Production(load13(a[1]), a[2], a[3])
+	case "verify-device-material-13":
+		check(len(a) == 2, "unexpected arguments")
+		verifyDeviceMaterial13(a[1])
 	case "upload-return-13":
 		check(len(a) == 5, "unexpected arguments")
 		guard(a[2], a[3])
@@ -381,11 +382,11 @@ func main() {
 		check(len(a) == 6, "unexpected arguments")
 		prepareRecoveryAuth(a[1], a[2], a[3], a[4], a[5], validateBuild13)
 	case "prepare-first-install-manifest":
-		check(len(a) == 6, "unexpected arguments")
-		prepareFirstInstallManifest(a[1], a[2], a[3], a[4], a[5], validateBuild13)
+		check(len(a) == 7, "unexpected arguments")
+		prepareFirstInstallManifest(a[1], a[2], a[3], a[4], a[5], a[6], validateBuild13)
 	case "sign-recovery-offline":
-		check(len(a) == 4, "unexpected arguments")
-		signRecoveryOffline(a[1], a[2], a[3])
+		check(len(a) == 8, "unexpected arguments")
+		signRecoveryOffline(a[1], a[2], a[3], a[4], a[5], a[6], a[7])
 	case "sign-p-offline":
 		check(len(a) == 8, "unexpected arguments")
 		signPOffline(a[1], a[2], a[3], a[4], a[5], a[6], a[7], validateBuild13)

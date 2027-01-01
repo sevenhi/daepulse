@@ -238,18 +238,20 @@ func TestInstallIDGenerationIsolationAndFchmodNoSymlink(t *testing.T) {
 	_ = errors.Is
 }
 
-func TestOpsWrapperRealEd25519VerificationAndAntiBypass(t *testing.T) {
+func TestOpsWrapperUsesReviewedReleaseToolEntryAndAntiBypass(t *testing.T) {
 	repoRoot := filepath.Join("..", "..")
 	wrapperRaw, err := os.ReadFile(filepath.Join(repoRoot, "ops", "mt6000-first-install"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	s := string(wrapperRaw)
-	if strings.Contains(s, "dgst -sha256") || strings.Contains(s, "DAEPULSE_TRUSTED_VERIFIER:-") || strings.Contains(s, "DAEPULSE_FIRST_INSTALL_BIN:-") {
-		t.Fatal("wrapper must not use openssl dgst for Ed25519 or accept env verifier/bin overrides")
+	for _, banned := range []string{"openssl", "dgst -sha256", "pkeyutl", "DAEPULSE_TRUSTED_VERIFIER:-", "DAEPULSE_FIRST_INSTALL_BIN:-"} {
+		if strings.Contains(s, banned) {
+			t.Fatalf("wrapper must not contain legacy/override reference %q", banned)
+		}
 	}
-	if !strings.Contains(s, "pkeyutl -verify -pubin") || !strings.Contains(s, "-rawin") {
-		t.Fatal("wrapper must verify raw Ed25519 via openssl pkeyutl -verify -rawin")
+	if !strings.Contains(s, "/usr/bin/daepulse-release-tool") || !strings.Contains(s, "verify-device-material-13") {
+		t.Fatal("wrapper must call the independent reviewed release tool 13+receipt verification entry")
 	}
 
 	tmp := t.TempDir()
@@ -263,110 +265,65 @@ func TestOpsWrapperRealEd25519VerificationAndAntiBypass(t *testing.T) {
 	}
 	marker := filepath.Join(tmp, "exec_ran")
 	helperBody := []byte("#!/bin/sh\necho ran >> '" + marker + "'\n")
-	_ = os.WriteFile(filepath.Join(mat, "daepulse-upgrader-linux-arm64"), []byte("UPG"), 0755)
-	_ = os.WriteFile(filepath.Join(mat, "daepulse-upgrader.init"), []byte("INIT"), 0755)
-	_ = os.WriteFile(filepath.Join(mat, "daepulse-first-install-linux-arm64"), helperBody, 0755)
-
-	// Generate REAL Ed25519 keypair via openssl.
-	priv := filepath.Join(tmp, "ed25519.pem")
-	pub := filepath.Join(tmp, "ed25519-pub.pem")
-	for _, args := range [][]string{
-		{"genpkey", "-algorithm", "ed25519", "-out", priv},
-		{"pkey", "-in", priv, "-pubout", "-out", pub},
-	} {
-		if out, err := exec.Command("openssl", args...).CombinedOutput(); err != nil {
-			t.Fatalf("openssl %v: %v %s", args, err, out)
-		}
+	if err := os.WriteFile(filepath.Join(mat, "daepulse-first-install-linux-arm64"), helperBody, 0755); err != nil {
+		t.Fatal(err)
 	}
-
-	manifestPath := filepath.Join(mat, "mt6000-material.sha256")
-	sigPath := manifestPath + ".sig"
-	writeManifestAndSign := func() {
-		var lines []string
-		for _, n := range []string{"daepulse-upgrader-linux-arm64", "daepulse-upgrader.init", "daepulse-first-install-linux-arm64", "mt6000-first-install"} {
-			b, _ := os.ReadFile(filepath.Join(mat, n))
-			lines = append(lines, shaHex(b)+"  "+n)
-		}
-		mbody := []byte(strings.Join(lines, "\n") + "\n")
-		_ = os.WriteFile(manifestPath, mbody, 0644)
-		out, err := exec.Command("openssl", "pkeyutl", "-sign", "-inkey", priv, "-rawin", "-in", manifestPath).Output()
-		if err != nil {
-			t.Fatalf("sign manifest: %v", err)
-		}
-		_ = os.WriteFile(sigPath, out, 0644)
+	if err := os.WriteFile(filepath.Join(mat, "receipt.json"), []byte("{\"schema\":1}\n"), 0644); err != nil {
+		t.Fatal(err)
 	}
-	writeManifestAndSign()
-
-	runVerifyOnly := func(extraEnv ...string) error {
-		c := exec.Command(wCopy, "--verify-only", pub)
-		if extraEnv != nil {
-			c.Env = append(os.Environ(), extraEnv...)
-		}
-		out, err := c.CombinedOutput()
-		if err != nil {
-			t.Logf("verify-only output: %s", out)
-		}
-		return err
+	verifierDir := t.TempDir()
+	verifier := filepath.Join(verifierDir, "verifier")
+	logPath := filepath.Join(verifierDir, "calls")
+	verifierBody := []byte("#!/bin/sh\nprintf '%s|%s\\n' \"$1\" \"$2\" >> '" + logPath + "'\nexit ${VERDICT:-0}\n")
+	if err := os.WriteFile(verifier, verifierBody, 0755); err != nil {
+		t.Fatal(err)
 	}
-
-	// 1. Valid signature + exact 4 digests -> passes verify-only, executes nothing.
-	if err := runVerifyOnly(); err != nil {
-		t.Fatalf("valid material must verify: %v", err)
+	runVerifyOnly := func(env ...string) ([]byte, error) {
+		c := exec.Command(wCopy, "--verify-only", verifier)
+		c.Env = append(os.Environ(), env...)
+		return c.CombinedOutput()
+	}
+	out, err := runVerifyOnly("DAEPULSE_TRUSTED_VERIFIER=/bin/false", "DAEPULSE_FIRST_INSTALL_BIN=/bin/false", "DAEPULSE_MATERIAL_MANIFEST=/bin/false")
+	if err != nil {
+		t.Fatalf("valid wrapper --verify-only failed: %v %s", err, out)
+	}
+	if !strings.Contains(string(out), "verified-ok") {
+		t.Fatalf("missing verified-ok: %s", out)
 	}
 	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("verify-only must never exec helper")
 	}
-
-	// 2. Env override attempts (evil verifier / manifest / bin / pubkey) must be IGNORED.
-	evil := filepath.Join(tmp, "evil.sh")
-	_ = os.WriteFile(evil, []byte("#!/bin/sh\nexit 0\n"), 0755)
-	if err := runVerifyOnly("DAEPULSE_TRUSTED_VERIFIER="+evil, "DAEPULSE_MATERIAL_MANIFEST="+evil, "DAEPULSE_FIRST_INSTALL_BIN="+evil, "DAEPULSE_MATERIAL_PUBKEY="+evil); err != nil {
-		t.Fatalf("env overrides must not break verification (ignored): %v", err)
+	calls, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantCall := "verify-device-material-13|" + mat + "\n"
+	if string(calls) != wantCall {
+		t.Fatalf("verifier call = %q, want %q", calls, wantCall)
 	}
 
-	// 3. Tampered binary (even if verifier passes in old attack) -> digest mismatch rejects.
-	_ = os.WriteFile(filepath.Join(mat, "daepulse-upgrader-linux-arm64"), []byte("TAMPERED"), 0755)
-	if err := runVerifyOnly(); err == nil {
-		t.Fatal("tampered upgrader binary must fail sha256 check")
+	// Verifier failure must block exec and propagate failure.
+	_ = os.Remove(logPath)
+	out, err = runVerifyOnly("VERDICT=1")
+	if err == nil || !strings.Contains(string(out), "verification FAILED") {
+		t.Fatalf("verifier failure not propagated: err=%v out=%s", err, out)
 	}
-	// Restore and tamper signature instead.
-	_ = os.WriteFile(filepath.Join(mat, "daepulse-upgrader-linux-arm64"), []byte("UPG"), 0755)
-	badSig := append([]byte(nil), make([]byte, 64)...)
-	_ = os.WriteFile(sigPath, badSig, 0644)
-	if err := runVerifyOnly(); err == nil {
-		t.Fatal("invalid Ed25519 signature must fail pkeyutl verification")
+	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("failed verification must not exec helper")
 	}
-	writeManifestAndSign()
 
-	// 4. Symlink substitution of manifest or material file must be rejected even if signature valid.
-	realManifest := filepath.Join(tmp, "real-manifest")
-	_ = os.WriteFile(realManifest, mustRead(t, manifestPath), 0644)
-	_ = os.Remove(manifestPath)
-	_ = os.Symlink(realManifest, manifestPath)
-	if err := runVerifyOnly(); err == nil {
-		t.Fatal("symlinked manifest must be rejected by non-symlink/realpath check")
+	// Symlinked receipt is rejected before the verifier is invoked.
+	_ = os.Remove(logPath)
+	realReceipt := filepath.Join(tmp, "real-receipt")
+	_ = os.WriteFile(realReceipt, []byte("{\"schema\":1}\n"), 0644)
+	_ = os.Remove(filepath.Join(mat, "receipt.json"))
+	_ = os.Symlink(realReceipt, filepath.Join(mat, "receipt.json"))
+	if out, err = runVerifyOnly(); err == nil {
+		t.Fatalf("symlinked receipt must be rejected: %s", out)
 	}
-	_ = os.Remove(manifestPath)
-	writeManifestAndSign()
-
-	realUpg := filepath.Join(tmp, "real-upg")
-	_ = os.WriteFile(realUpg, []byte("UPG"), 0755)
-	_ = os.Remove(filepath.Join(mat, "daepulse-upgrader-linux-arm64"))
-	_ = os.Symlink(realUpg, filepath.Join(mat, "daepulse-upgrader-linux-arm64"))
-	if err := runVerifyOnly(); err == nil {
-		t.Fatal("symlinked material file must be rejected by non-symlink/realpath check")
+	if _, err := os.Stat(logPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("verifier must not run when receipt is a symlink")
 	}
-	_ = os.Remove(filepath.Join(mat, "daepulse-upgrader-linux-arm64"))
-	_ = os.WriteFile(filepath.Join(mat, "daepulse-upgrader-linux-arm64"), []byte("UPG"), 0755)
-
-	// 5. Symlinked verifier path itself: --verify-only with symlink pubkey rejected.
-	linkPub := filepath.Join(tmp, "link-pub.pem")
-	_ = os.Symlink(pub, linkPub)
-	c := exec.Command(wCopy, "--verify-only", linkPub)
-	if err := c.Run(); err == nil {
-		t.Fatal("symlinked pubkey path must be rejected")
-	}
-	_ = mustRead
 }
 
 func mustRead(t *testing.T, p string) []byte {

@@ -29,6 +29,7 @@ type release13Fixture struct {
 	sigA     []byte
 	rawF     []byte
 	sigF     []byte
+	receipt  []byte
 	files    map[string][]byte
 }
 
@@ -90,13 +91,28 @@ func buildRelease13Fixture(t *testing.T, prodPub ed25519.PublicKey, prodPriv ed2
 	if err != nil {
 		t.Fatal(err)
 	}
-	payloads := map[string][]byte{
+	build8 := map[string][]byte{
+		"daepulse-linux-amd64":               amd64,
+		"daepulse-linux-arm64":               arm64,
+		"release-manifest.json":              rawM,
+		"SHA256SUMS":                         legacyChecksums13(amd64, arm64, rawM),
 		"daepulse-upgrader-linux-arm64":      []byte("upgrader-" + salt),
 		"daepulse-upgrader.init":             []byte("init-" + salt),
 		"daepulse-first-install-linux-arm64": []byte("first-install-" + salt),
 		"mt6000-first-install":               []byte("script-" + salt),
 	}
-	f, rawF, err := BuildAndCheckFirstInstallManifest(m, rawM, rawA, digest(prodPub), payloads)
+	receipt, err := BuildReleaseReceipt(build8, tag, commit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payloads := map[string][]byte{
+		"daepulse-linux-arm64":               arm64,
+		"daepulse-upgrader-linux-arm64":      build8["daepulse-upgrader-linux-arm64"],
+		"daepulse-upgrader.init":             build8["daepulse-upgrader.init"],
+		"daepulse-first-install-linux-arm64": build8["daepulse-first-install-linux-arm64"],
+		"mt6000-first-install":               build8["mt6000-first-install"],
+	}
+	f, rawF, err := BuildAndCheckFirstInstallManifest(m, rawM, rawA, digest(prodPub), digest(receipt), payloads)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -105,14 +121,14 @@ func buildRelease13Fixture(t *testing.T, prodPub ed25519.PublicKey, prodPriv ed2
 		t.Fatal(err)
 	}
 	files := map[string][]byte{
-		"daepulse-linux-amd64":               amd64,
-		"daepulse-linux-arm64":               arm64,
-		"release-manifest.json":              rawM,
-		"SHA256SUMS":                         legacyChecksums13(amd64, arm64, rawM),
-		"daepulse-upgrader-linux-arm64":      payloads["daepulse-upgrader-linux-arm64"],
-		"daepulse-upgrader.init":             payloads["daepulse-upgrader.init"],
-		"daepulse-first-install-linux-arm64": payloads["daepulse-first-install-linux-arm64"],
-		"mt6000-first-install":               payloads["mt6000-first-install"],
+		"daepulse-linux-amd64":               build8["daepulse-linux-amd64"],
+		"daepulse-linux-arm64":               build8["daepulse-linux-arm64"],
+		"release-manifest.json":              build8["release-manifest.json"],
+		"SHA256SUMS":                         build8["SHA256SUMS"],
+		"daepulse-upgrader-linux-arm64":      build8["daepulse-upgrader-linux-arm64"],
+		"daepulse-upgrader.init":             build8["daepulse-upgrader.init"],
+		"daepulse-first-install-linux-arm64": build8["daepulse-first-install-linux-arm64"],
+		"mt6000-first-install":               build8["mt6000-first-install"],
 		"release-manifest.json.sig":          sigM,
 		"first-install-manifest.json":        rawF,
 		"first-install-manifest.json.sig":    sigF,
@@ -123,7 +139,7 @@ func buildRelease13Fixture(t *testing.T, prodPub ed25519.PublicKey, prodPriv ed2
 		prodPub: prodPub, prodPriv: prodPriv, recPub: recPub, recPriv: recPriv,
 		tag: tag, version: version, commit: commit,
 		m: m, a: mustParseA(t, rawA), f: f,
-		rawM: rawM, sigM: sigM, rawA: rawA, sigA: sigA, rawF: rawF, sigF: sigF, files: files,
+		rawM: rawM, sigM: sigM, rawA: rawA, sigA: sigA, rawF: rawF, sigF: sigF, receipt: receipt, files: files,
 	}
 }
 
@@ -190,7 +206,7 @@ func mustVerify13(t *testing.T, fx *release13Fixture) VerifiedRelease13 {
 }
 
 func TestFirstInstallSchemaConstantsAndPositive13(t *testing.T) {
-	if FirstInstallDomain != "mt6000-material-v1\n" {
+	if FirstInstallDomain != "daepulse-first-install-v1\n" {
 		t.Fatalf("canonical first-install domain drifted: %q", FirstInstallDomain)
 	}
 	if recoveryAuthDomain != "daepulse-recovery-auth-v1\n" {
@@ -208,31 +224,69 @@ func TestFirstInstallSchemaConstantsAndPositive13(t *testing.T) {
 		t.Fatalf("8/13 canonical sets drifted")
 	}
 	wantSpecs := []FirstInstallFileSpec{
-		{"daepulse-upgrader-linux-arm64", "/usr/libexec/daepulse-upgrader", "0755"},
-		{"daepulse-upgrader.init", "/etc/init.d/daepulse-upgrader", "0755"},
-		{"daepulse-first-install-linux-arm64", "/etc/daepulse/first-install/<install_id>/daepulse-first-install", "0700"},
-		{"mt6000-first-install", "ops/mt6000-first-install", "0700"},
+		{"daepulse-first-install-linux-arm64", "/etc/daepulse/first-install/<install_id>/daepulse-first-install", "0700", FirstInstallScopeDeviceBatch},
+		{"daepulse-linux-arm64", "/usr/bin/daepulse", "0755", FirstInstallScopeDeviceSystem},
+		{"daepulse-upgrader-linux-arm64", "/usr/libexec/daepulse-upgrader", "0755", FirstInstallScopeDeviceSystem},
+		{"daepulse-upgrader.init", "/etc/init.d/daepulse-upgrader", "0755", FirstInstallScopeDeviceSystem},
+		{"mt6000-first-install", "ops/mt6000-first-install", "0700", FirstInstallScopeOperatorBatch},
 	}
 	if !slices.Equal(FirstInstallFileSpecs(), wantSpecs) {
-		t.Fatalf("X specs drifted: %+v", FirstInstallFileSpecs())
+		t.Fatalf("F file specs drifted: %+v", FirstInstallFileSpecs())
+	}
+	if wantFileNames := []string{"daepulse-first-install-linux-arm64", "daepulse-linux-arm64", "daepulse-upgrader-linux-arm64", "daepulse-upgrader.init", "mt6000-first-install"}; !slices.Equal(FirstInstallFileNames(), wantFileNames) {
+		t.Fatalf("F file names drifted: %+v", FirstInstallFileNames())
+	}
+	if ReleaseReceiptKind != "mt6000-material-receipt" || FirstInstallReceiptName != "receipt.json" {
+		t.Fatalf("receipt constants drifted")
 	}
 
 	fx := newRelease13Fixture(t)
 	out := mustVerify13(t, fx)
 	if out.FirstInstall.Schema != 1 || out.FirstInstall.Purpose != "first-install" || out.FirstInstall.Product != "daepulse" ||
-		out.FirstInstall.OS != "linux" || out.FirstInstall.Arch != "arm64" || out.FirstInstall.KeyID != digest(fx.prodPub) {
+		out.FirstInstall.OS != "linux" || out.FirstInstall.Arch != "arm64" || out.FirstInstall.KeyID != digest(fx.prodPub) ||
+		out.FirstInstall.ReceiptSHA256 != digest(fx.receipt) {
 		t.Fatalf("unexpected F header: %+v", out.FirstInstall)
 	}
 	if out.Recovery.KeyID != digest(fx.recPub) || out.Recovery.Purpose != "recovery" || out.Recovery.PanelName != "daepulse-linux-arm64" {
 		t.Fatalf("unexpected A: %+v", out.Recovery)
 	}
-	if !strings.Contains(string(fx.rawF), `"schema":1,"purpose":"first-install"`) {
+	if !strings.Contains(string(fx.rawF), `"schema":1,"purpose":"first-install"`) ||
+		!strings.Contains(string(fx.rawF), `"receipt_sha256":"`+digest(fx.receipt)+`"`) {
 		t.Fatalf("canonical F field order/schema drifted: %s", fx.rawF)
+	}
+	if len(out.FirstInstall.Files) != 5 {
+		t.Fatalf("F files count %d", len(out.FirstInstall.Files))
+	}
+	for i, spec := range wantSpecs {
+		x := out.FirstInstall.Files[i]
+		if x.Name != spec.Name || x.TargetPath != spec.TargetPath || x.Mode != spec.Mode || x.Scope != spec.Scope {
+			t.Fatalf("F file[%d] = %+v, want %+v", i, x, spec)
+		}
+	}
+	// Receipt is deterministic and does not reference itself.
+	if !bytes.Equal(fx.receipt, mustReceipt(t, fx)) || strings.Contains(string(fx.receipt), `"receipt.json"`) {
+		t.Fatalf("receipt not deterministic/self-free: %s", fx.receipt)
+	}
+	if _, err := ParseReleaseReceipt(fx.receipt, fx.tag, fx.commit); err != nil {
+		t.Fatal(err)
 	}
 	// Parse helper must also accept exactly what builder produced.
 	if _, err := ParseFirstInstallManifest(fx.rawF); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func mustReceipt(t *testing.T, fx *release13Fixture) []byte {
+	t.Helper()
+	build := map[string][]byte{}
+	for _, n := range BuildArtifactAssetNames() {
+		build[n] = fx.files[n]
+	}
+	raw, err := BuildReleaseReceipt(build, fx.tag, fx.commit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
 }
 
 func TestFirstInstall13EachAssetMutationAndSetMembership(t *testing.T) {
@@ -284,22 +338,28 @@ func TestFirstInstallFStrictJSONAndFields(t *testing.T) {
 		t.Fatal("files field missing")
 	}
 	bad := map[string]string{
-		"dup-key":       replaceOnce(string(valid), `"schema":1`, `"schema":1,"schema":1`),
-		"case-alias":    replaceOnce(string(valid), `"schema":1`, `"Schema":1`),
-		"unknown-key":   replaceOnce(string(valid), `"schema":1`, `"schema":1,"extra":1`),
-		"trailing":      string(valid) + `{}`,
-		"null":          replaceOnce(string(valid), `"schema":1`, `"schema":null`),
-		"bool":          replaceOnce(string(valid), `"schema":1`, `"schema":true`),
-		"string-number": replaceOnce(string(valid), `"size":`+firstSize, `"size":"`+firstSize+`"`),
-		"float-size":    replaceOnce(string(valid), `"size":`+firstSize, `"size":`+firstSize+`.5`),
-		"zero-size":     replaceOnce(string(valid), `"size":`+firstSize, `"size":0`),
-		"negative-size": replaceOnce(string(valid), `"size":`+firstSize, `"size":-1`),
-		"huge-size":     replaceOnce(string(valid), `"size":`+firstSize, fmt.Sprintf(`"size":%d`, binaryLimit+1)),
-		"empty-files":   string(valid[:idxFiles]) + `"files":[]}`,
-		"file-extra":    replaceOnce(string(valid), `"name":"daepulse-upgrader-linux-arm64"`, `"name":"daepulse-upgrader-linux-arm64","x":1`),
-		"file-case":     replaceOnce(string(valid), `"target_path":`, `"Target_Path":`),
-		"file-null":     replaceOnce(string(valid), `"mode":"0755"`, `"mode":null`),
-		"file-order":    replaceOnce(string(valid), `"name":"daepulse-upgrader-linux-arm64"`, `"name":"daepulse-upgrader.init"`),
+		"dup-key":         replaceOnce(string(valid), `"schema":1`, `"schema":1,"schema":1`),
+		"case-alias":      replaceOnce(string(valid), `"schema":1`, `"Schema":1`),
+		"unknown-key":     replaceOnce(string(valid), `"schema":1`, `"schema":1,"extra":1`),
+		"trailing":        string(valid) + `{}`,
+		"null":            replaceOnce(string(valid), `"schema":1`, `"schema":null`),
+		"bool":            replaceOnce(string(valid), `"schema":1`, `"schema":true`),
+		"string-number":   replaceOnce(string(valid), `"size":`+firstSize, `"size":"`+firstSize+`"`),
+		"float-size":      replaceOnce(string(valid), `"size":`+firstSize, `"size":`+firstSize+`.5`),
+		"zero-size":       replaceOnce(string(valid), `"size":`+firstSize, `"size":0`),
+		"negative-size":   replaceOnce(string(valid), `"size":`+firstSize, `"size":-1`),
+		"huge-size":       replaceOnce(string(valid), `"size":`+firstSize, fmt.Sprintf(`"size":%d`, binaryLimit+1)),
+		"empty-files":     string(valid[:idxFiles]) + `"files":[]}`,
+		"file-extra":      replaceOnce(string(valid), `"name":"daepulse-first-install-linux-arm64"`, `"name":"daepulse-first-install-linux-arm64","x":1`),
+		"file-case":       replaceOnce(string(valid), `"target_path":`, `"Target_Path":`),
+		"file-null":       replaceOnce(string(valid), `"mode":"0755"`, `"mode":null`),
+		"file-no-scope":   replaceOnce(string(valid), `,"scope":"device_batch"`, ``),
+		"file-scope-null": replaceOnce(string(valid), `"scope":"device_batch"`, `"scope":null`),
+		"file-scope-bad":  replaceOnce(string(valid), `"scope":"device_batch"`, `"scope":"other"`),
+		"file-order":      replaceOnce(string(valid), `"name":"daepulse-first-install-linux-arm64"`, `"name":"daepulse-linux-arm64"`),
+		"no-receipt":      replaceOnce(string(valid), `"receipt_sha256":"`+digest(fx.receipt)+`",`, ``),
+		"receipt-null":    replaceOnce(string(valid), `"receipt_sha256":"`+digest(fx.receipt)+`"`, `"receipt_sha256":null`),
+		"receipt-upper":   replaceOnce(string(valid), `"receipt_sha256":"`+digest(fx.receipt)+`"`, `"Receipt_Sha256":"`+digest(fx.receipt)+`"`),
 	}
 	for name, raw := range bad {
 		if _, err := ParseFirstInstallManifest([]byte(raw)); err == nil {
@@ -327,9 +387,10 @@ func TestFirstInstallFStrictJSONAndFields(t *testing.T) {
 		"key-id":    func(f *FirstInstallManifest) { f.KeyID = digest(fx.recPub) },
 		"target":    func(f *FirstInstallManifest) { f.Files[0].TargetPath = "/tmp/evil" },
 		"mode":      func(f *FirstInstallManifest) { f.Files[0].Mode = "0777" },
+		"scope":     func(f *FirstInstallManifest) { f.Files[0].Scope = FirstInstallScopeDeviceSystem },
 		"file-name": func(f *FirstInstallManifest) { f.Files[0].Name = "daepulse-upgrader-wrapper" },
-		"drop-file": func(f *FirstInstallManifest) { f.Files = f.Files[:3] },
-		"dup-file":  func(f *FirstInstallManifest) { f.Files[3] = f.Files[2] },
+		"drop-file": func(f *FirstInstallManifest) { f.Files = f.Files[:4] },
+		"dup-file":  func(f *FirstInstallManifest) { f.Files[4] = f.Files[3] },
 	}
 	for name, mutate := range mutations {
 		f2 := fx.f
@@ -344,12 +405,13 @@ func TestFirstInstallFStrictJSONAndFields(t *testing.T) {
 	// Cross-document fields are valid standalone F fields but must be rejected
 	// by full 13-asset verification when they disagree with M/A.
 	crossMutations := map[string]func(*FirstInstallManifest){
-		"version":   func(f *FirstInstallManifest) { f.Version = "0.4.1" },
-		"commit":    func(f *FirstInstallManifest) { f.Commit = strings.Repeat("b", 40) },
-		"rel-hash":  func(f *FirstInstallManifest) { f.ReleaseManifestSHA256 = strings.Repeat("c", 64) },
-		"auth-hash": func(f *FirstInstallManifest) { f.RecoveryAuthSHA256 = strings.Repeat("d", 64) },
-		"file-sha":  func(f *FirstInstallManifest) { f.Files[0].SHA256 = strings.Repeat("e", 64) },
-		"file-size": func(f *FirstInstallManifest) { f.Files[0].Size++ },
+		"version":      func(f *FirstInstallManifest) { f.Version = "0.4.1" },
+		"commit":       func(f *FirstInstallManifest) { f.Commit = strings.Repeat("b", 40) },
+		"rel-hash":     func(f *FirstInstallManifest) { f.ReleaseManifestSHA256 = strings.Repeat("c", 64) },
+		"auth-hash":    func(f *FirstInstallManifest) { f.RecoveryAuthSHA256 = strings.Repeat("d", 64) },
+		"receipt-hash": func(f *FirstInstallManifest) { f.ReceiptSHA256 = strings.Repeat("9", 64) },
+		"file-sha":     func(f *FirstInstallManifest) { f.Files[0].SHA256 = strings.Repeat("e", 64) },
+		"file-size":    func(f *FirstInstallManifest) { f.Files[0].Size++ },
 	}
 	for name, mutate := range crossMutations {
 		f2 := fx.f
@@ -382,8 +444,11 @@ func TestFirstInstallDomainsKeyRolesAndLengths(t *testing.T) {
 	if err := checkF(fx.rawF, ed25519.Sign(fx.prodPriv, fx.rawF)); err == nil {
 		t.Fatal("F signed without domain accepted")
 	}
-	if err := checkF(fx.rawF, ed25519.Sign(fx.prodPriv, append([]byte("mt6000-material-v1"), fx.rawF...))); err == nil {
+	if err := checkF(fx.rawF, ed25519.Sign(fx.prodPriv, append([]byte("daepulse-first-install-v1"), fx.rawF...))); err == nil {
 		t.Fatal("F signed with domain missing trailing LF accepted")
+	}
+	if err := checkF(fx.rawF, ed25519.Sign(fx.prodPriv, append([]byte("mt6000-material-v1\n"), fx.rawF...))); err == nil {
+		t.Fatal("F signed with old mt6000-material-v1 domain accepted")
 	}
 	if err := checkF(fx.rawF, ed25519.Sign(fx.prodPriv, append([]byte(recoveryAuthDomain), fx.rawF...))); err == nil {
 		t.Fatal("F signed with recovery domain accepted")
@@ -492,10 +557,11 @@ func TestFirstInstallWhitespaceAndRecoveryAuthHashBinding(t *testing.T) {
 	if _, err := VerifyRelease13WithKeys(prod, rec, files, fx.tag, fx.commit); err == nil {
 		t.Fatal("whitespace-changed F accepted")
 	}
-	// F tampered target_path/mode, properly re-signed, fails 13 verification.
+	// F tampered target_path/mode/scope, properly re-signed, fails 13 verification.
 	for name, mut := range map[string]func(*FirstInstallManifest){
-		"target_path": func(f *FirstInstallManifest) { f.Files[2].TargetPath = "/etc/daepulse/first-install/<install_id>/evil" },
-		"mode":        func(f *FirstInstallManifest) { f.Files[2].Mode = "0777" },
+		"target_path": func(f *FirstInstallManifest) { f.Files[0].TargetPath = "/etc/daepulse/first-install/<install_id>/evil" },
+		"mode":        func(f *FirstInstallManifest) { f.Files[0].Mode = "0777" },
+		"scope":       func(f *FirstInstallManifest) { f.Files[0].Scope = FirstInstallScopeOperatorBatch },
 	} {
 		f2 := fx.f
 		f2.Files = slices.Clone(fx.f.Files)
@@ -508,6 +574,81 @@ func TestFirstInstallWhitespaceAndRecoveryAuthHashBinding(t *testing.T) {
 			t.Fatalf("F tampered %s accepted", name)
 		}
 	}
+}
+
+func TestReleaseReceiptDeterministicStrictAndBinding(t *testing.T) {
+	fx := newRelease13Fixture(t)
+	build := map[string][]byte{}
+	for _, n := range BuildArtifactAssetNames() {
+		build[n] = fx.files[n]
+	}
+	r1, err := BuildReleaseReceipt(build, fx.tag, fx.commit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r2, err := BuildReleaseReceipt(build, fx.tag, fx.commit)
+	if err != nil || !bytes.Equal(r1, r2) {
+		t.Fatal("receipt not byte-deterministic")
+	}
+	if !bytes.Equal(r1, fx.receipt) || VerifyReleaseReceipt(r1, build, fx.tag, fx.commit) != nil {
+		t.Fatal("fixture receipt not canonical")
+	}
+	if strings.Contains(string(r1), "receipt.json") || strings.Contains(string(r1), `"receipt"`) {
+		t.Fatalf("receipt references itself: %s", r1)
+	}
+	if _, err := ParseReleaseReceipt(r1, fx.tag, fx.commit); err != nil {
+		t.Fatal(err)
+	}
+	// Any build byte change changes the receipt and fails verification.
+	for _, n := range BuildArtifactAssetNames() {
+		mut := map[string][]byte{}
+		for k, v := range build {
+			mut[k] = bytes.Clone(v)
+		}
+		mut[n][0] ^= 1
+		raw, err := BuildReleaseReceipt(mut, fx.tag, fx.commit)
+		if err != nil || bytes.Equal(raw, r1) || VerifyReleaseReceipt(r1, mut, fx.tag, fx.commit) == nil {
+			t.Fatalf("changed build file %s accepted by receipt", n)
+		}
+	}
+	// Strict JSON rejections.
+	valid := string(r1)
+	bad := map[string]string{
+		"trailing":    valid + "{}",
+		"dup":         strings.Replace(valid, `"schema":1`, `"schema":1,"schema":1`, 1),
+		"case-alias":  strings.Replace(valid, `"schema":1`, `"Schema":1`, 1),
+		"unknown":     strings.Replace(valid, `"schema":1`, `"schema":1,"x":1`, 1),
+		"null":        strings.Replace(valid, `"schema":1`, `"schema":null`, 1),
+		"wrong-kind":  strings.Replace(valid, ReleaseReceiptKind, "other", 1),
+		"wrong-tag":   strings.Replace(valid, fx.tag, "v0.4.1", 1),
+		"asset-null":  strings.Replace(valid, `"size":`, `"size":null,"x":`, 1),
+		"asset-extra": strings.Replace(valid, `"size":`, `"x":1,"size":`, 1),
+		"asset-order": func() string {
+			r, _ := ParseReleaseReceipt(r1, fx.tag, fx.commit)
+			r.Assets[0], r.Assets[1] = r.Assets[1], r.Assets[0]
+			return string(mustJSON(t, r))
+		}(),
+	}
+	for name, raw := range bad {
+		if _, err := ParseReleaseReceipt([]byte(raw), fx.tag, fx.commit); err == nil {
+			t.Fatalf("bad receipt %s accepted", name)
+		}
+	}
+	if _, err := ParseReleaseReceipt(r1, "v0.4.1", fx.commit); err == nil {
+		t.Fatal("receipt accepted with wrong tag")
+	}
+	if _, err := ParseReleaseReceipt(r1, fx.tag, strings.Repeat("b", 40)); err == nil {
+		t.Fatal("receipt accepted with wrong commit")
+	}
+}
+
+func mustJSON(t *testing.T, v any) []byte {
+	t.Helper()
+	b, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
 }
 
 func TestFirstInstallCrossConsistencyAndMixing(t *testing.T) {

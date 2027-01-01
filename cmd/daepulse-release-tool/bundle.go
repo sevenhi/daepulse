@@ -128,12 +128,7 @@ func verifyArtifactBundle13(dir, tag, commit, bundlePath, bundleDigest string) {
 	}
 }
 
-// validateBuild13 validates the exact 8-file build artifact set (B + X).
-func validateBuild13(f files, tag, commit string) {
-	check(len(f) == len(buildNames13), "file count")
-	for _, n := range buildNames13 {
-		check(f[n] != nil, "unexpected file")
-	}
+func validateMaterial13(f files, tag, commit string) {
 	validate(f, tag, commit)
 	validateScriptBlobs(f, commit)
 	for _, n := range []string{"daepulse-upgrader-linux-arm64", "daepulse-first-install-linux-arm64"} {
@@ -141,21 +136,40 @@ func validateBuild13(f files, tag, commit string) {
 	}
 }
 
+// validateBuild13 validates the exact 8-file build artifact set (B + X).
+func validateBuild13(f files, tag, commit string) {
+	check(len(f) == len(buildNames13), "file count")
+	for _, n := range buildNames13 {
+		check(f[n] != nil, "unexpected file")
+	}
+	validateMaterial13(f, tag, commit)
+}
+
 // verifyRelease13Production runs full production trust-anchor verification of
-// the exact 13-file mt6000-material set plus legacy ELF/embedded checks and
-// script git-blob integrity.
+// the exact 13-file mt6000-material set plus legacy ELF/embedded checks, script
+// git-blob integrity and static helper ELF provenance checks.
 func verifyRelease13Production(f files, tag, commit string) {
 	_, err := upgrade.VerifyRelease13(f, tag, commit)
 	done(err)
-	validate(f, tag, commit)
-	validateScriptBlobs(f, commit)
+	validateMaterial13(f, tag, commit)
 }
 
-func xPayloadsFrom(f files) map[string][]byte {
-	out := map[string][]byte{}
-	for _, n := range xNames13 {
+func build8From(f files) files {
+	out := files{}
+	for _, n := range buildNames13 {
 		b := f[n]
-		check(b != nil, "missing X asset")
+		check(b != nil, "missing build asset")
+		out[n] = b
+	}
+	return out
+}
+
+// fPayloadsFrom returns the exact five F.files payloads (panel arm64 + X).
+func fPayloadsFrom(f files) map[string][]byte {
+	out := map[string][]byte{}
+	for _, n := range upgrade.FirstInstallFileNames() {
+		b := f[n]
+		check(b != nil, "missing F payload")
 		out[n] = b
 	}
 	return out
@@ -163,7 +177,7 @@ func xPayloadsFrom(f files) map[string][]byte {
 
 func fetchArtifact13(commit string) files {
 	env := os.Getenv
-	run, attempt, id, digest := env("GITHUB_RUN_ID"), env("GITHUB_RUN_ATTEMPT"), env("ARTIFACT_ID"), env("BUNDLE_SHA256")
+	run, attempt, id, digest := env("BUILD_RUN_ID"), env("BUILD_RUN_ATTEMPT"), env("ARTIFACT_ID"), env("BUNDLE_SHA256")
 	var a struct {
 		ID           int64
 		Name, Digest string
@@ -180,8 +194,14 @@ func fetchArtifact13(commit string) files {
 	return unpack13(gh(artifactLimit13, "api", api+path+"/zip"), digest)
 }
 
-// prepare13 uploads the exact 8 unsigned build files once into an empty Draft.
-func prepare13(dir, tag, commit string, validateBuild func(files, string, string)) string {
+// prepare13 uploads the exact 8 unsigned build files once into an empty Draft,
+// re-pulls all 8 by asset_id to recompute SHA-256/size, then writes the
+// deterministic internal receipt.json outside the 8-file release directory.
+func prepare13(dir, receiptOut, tag, commit string, validateBuild func(files, string, string)) string {
+	absDir := must(filepath.Abs(dir))
+	absReceipt := must(filepath.Abs(receiptOut))
+	check(filepath.Dir(absReceipt) != absDir, "receipt must be outside release set")
+	check(!slices.Contains(names13, filepath.Base(absReceipt)), "receipt name conflicts with release asset")
 	f := fetchArtifact13(commit)
 	validateBuild(f, tag, commit)
 	done(os.Mkdir(dir, 0700))
@@ -205,43 +225,38 @@ func prepare13(dir, tag, commit string, validateBuild func(files, string, string
 	}
 	m := inventoryBuild13(uploaded)
 	check(maps.Equal(m, inventoryBuild13(snapshot(tag, commit, r.ID))), "upload changed")
+	// Re-pull all 8 uploaded assets by numeric asset_id and recompute SHA-256/size.
+	pulled := files{}
+	for _, k := range buildNames13 {
+		x := m[k]
+		b := gh(x.Size, "api", fmt.Sprintf("%s/releases/assets/%d", api, x.ID), "-H", "Accept: application/octet-stream")
+		check(int64(len(b)) == x.Size && x.Digest == "sha256:"+hash(b) && bytes.Equal(b, f[k]), "download digest")
+		pulled[k] = b
+	}
+	receipt, err := upgrade.BuildReleaseReceipt(pulled, tag, commit)
+	done(err)
+	write(receiptOut, receipt)
 	token := prepareReceipt(tag, commit, r.ID, hash(f[manifest]), inventoryHash(m))
 	fmt.Printf("prepare-v1 %s %s %d %s %s %s %s\n", tag, commit, r.ID, hash(f[manifest]), inventoryHash(m), token, must(json.Marshal(m)))
+	fmt.Printf("receipt-v1 %s\n", hash(receipt))
 	return token
 }
 
-type receiptAsset struct {
-	Name   string `json:"name"`
-	SHA256 string `json:"sha256"`
-	Size   int64  `json:"size"`
-}
-
-type internalReceipt struct {
-	Schema int            `json:"schema"`
-	Kind   string         `json:"kind"`
-	Tag    string         `json:"tag"`
-	Commit string         `json:"commit"`
-	Assets []receiptAsset `json:"assets"`
-}
-
-// receiptBytes computes the canonical internal receipt over the exact 13
-// release files. The receipt itself is never an asset and never hashed into itself.
+// receiptBytes computes the canonical deterministic internal receipt over the
+// exact 8 build files. receipt.json is never an asset and never hashes itself.
 func receiptBytes(f files, tag, commit string) []byte {
-	check(tagRE.MatchString(tag) && shaRE.MatchString(commit), "receipt identity")
-	check(len(f) == len(names13), "receipt asset set")
-	for _, n := range names13 {
-		check(f[n] != nil, "receipt asset set")
-	}
-	r := internalReceipt{Schema: 1, Kind: "internal-receipt", Tag: tag, Commit: commit}
-	for _, n := range names13 {
-		b := f[n]
-		r.Assets = append(r.Assets, receiptAsset{Name: n, SHA256: hash(b), Size: int64(len(b))})
-	}
-	return must(json.Marshal(r))
+	build := build8From(f)
+	raw, err := upgrade.BuildReleaseReceipt(build, tag, commit)
+	done(err)
+	return raw
 }
 
 func verifyInternalReceipt(raw []byte, f files, tag, commit string) bool {
-	return bytes.Equal(raw, receiptBytes(f, tag, commit))
+	if !bytes.Equal(raw, receiptBytes(f, tag, commit)) {
+		return false
+	}
+	fdoc, err := upgrade.ParseFirstInstallManifest(f[upgrade.FirstInstallManifestName])
+	return err == nil && fdoc.ReceiptSHA256 == hash(raw)
 }
 
 func generateInternalReceipt(dir, tag, commit, out string) {
@@ -251,6 +266,9 @@ func generateInternalReceipt(dir, tag, commit, out string) {
 	check(filepath.Dir(absOut) != absDir, "receipt must be outside release set")
 	check(!slices.Contains(names13, filepath.Base(absOut)), "receipt name conflicts with release asset")
 	raw := receiptBytes(f, tag, commit)
+	fdoc, err := upgrade.ParseFirstInstallManifest(f[upgrade.FirstInstallManifestName])
+	done(err)
+	check(fdoc.ReceiptSHA256 == hash(raw), "internal receipt")
 	write(out, raw)
 	fmt.Println(hash(raw))
 }
@@ -373,8 +391,14 @@ func finalize13(tag, commit string, verifyAll func(files, string, string)) {
 		check(x.Digest == "sha256:"+hash(f[k]) && x.Size == int64(len(f[k])), "download digest")
 	}
 	check(hash(f[manifest]) == expectedManifest, "cold manifest")
-	check(hash(receiptBytes(f, tag, commit)) == receiptSHA, "internal receipt")
+	expectedReceipt, err := upgrade.BuildReleaseReceipt(build8From(f), tag, commit)
+	done(err)
+	expectedReceiptSHA := hash(expectedReceipt)
+	check(expectedReceiptSHA == receiptSHA, "internal receipt")
 	verifyAll(f, tag, commit)
+	fdoc, err := upgrade.ParseFirstInstallManifest(f[upgrade.FirstInstallManifestName])
+	done(err)
+	check(fdoc.ReceiptSHA256 == expectedReceiptSHA, "internal receipt")
 	check(maps.Equal(before, current()), "draft changed")
 	gh(1<<20, "api", fmt.Sprintf("%s/releases/%d", api, id), "-X", "PATCH", "-F", "draft=false")
 }
@@ -404,64 +428,107 @@ func prepareRecoveryAuth(unsignedDir, tag, commit, rPubPath, returnDir string, v
 	write(filepath.Join(returnDir, upgrade.RecoveryAuthName), rawA)
 }
 
-func prepareFirstInstallManifest(unsignedDir, tag, commit, returnDir, pPubPath string, validateBuild func(files, string, string)) {
+func prepareFirstInstallManifest(unsignedDir, tag, commit, returnDir, pPubPath, receiptPath string, validateBuild func(files, string, string)) {
 	u := loadBuild13(unsignedDir)
 	validateBuild(u, tag, commit)
 	checkReturnDir(returnDir, []string{upgrade.RecoveryAuthName, upgrade.RecoveryAuthSignatureName}, []string{upgrade.RecoveryAuthName})
 	rawA := file(filepath.Join(returnDir, upgrade.RecoveryAuthName), 64<<10)
+	rawReceipt := file(receiptPath, 64<<10)
+	check(upgrade.VerifyReleaseReceipt(rawReceipt, u, tag, commit) == nil, "receipt mismatch")
 	pPub := file(pPubPath, 32)
 	check(len(pPub) == 32, "release public key")
 	m := must(upgrade.ParseRelease(u[manifest], tag))
 	check(m.Commit == commit, "manifest commit")
-	_, rawF, err := upgrade.BuildAndCheckFirstInstallManifest(m, u[manifest], rawA, upgrade.RecoveryKeyID(pPub), xPayloadsFrom(u))
+	_, rawF, err := upgrade.BuildAndCheckFirstInstallManifest(m, u[manifest], rawA, upgrade.RecoveryKeyID(pPub), hash(rawReceipt), fPayloadsFrom(u))
 	done(err)
 	write(filepath.Join(returnDir, upgrade.FirstInstallManifestName), rawF)
 }
 
-func signRecoveryOffline(returnDir, seedPath, rPubPath string) {
-	checkReturnDir(returnDir, []string{upgrade.RecoveryAuthName, upgrade.FirstInstallManifestName}, []string{upgrade.RecoveryAuthName})
-	rawA := file(filepath.Join(returnDir, upgrade.RecoveryAuthName), 64<<10)
-	c, err := upgrade.ParseRecoveryCredential(rawA)
-	done(err)
-	pub := file(rPubPath, 32)
-	check(len(pub) == 32, "recovery public key")
-	check(upgrade.RecoveryKeyID(pub) == c.KeyID, "independent key")
-	seed := readSeed(seedPath)
-	defer clear(seed)
-	key := ed25519.NewKeyFromSeed(seed)
-	defer clear(key)
-	check(bytes.Equal(key.Public().(ed25519.PublicKey), pub), "independent key")
-	// R signs ONLY the already-existing raw A bytes; never re-marshal A.
-	sig, err := upgrade.SignRecoveryRaw(key, rawA)
-	done(err)
-	check(len(sig) == ed25519.SignatureSize, "signature")
-	check(ed25519.Verify(pub, upgrade.RecoverySigningMessage(rawA), sig), "self verification")
-	write(filepath.Join(returnDir, upgrade.RecoveryAuthSignatureName), sig)
-}
-
-func signPOffline(unsignedDir, tag, commit, seedPath, pPubPath, returnDir, rPubPath string, validateBuild func(files, string, string)) {
+// signRecoveryOffline runs on the isolated R machine. Before using the R seed
+// it verifies P(M), P(F), F.recovery_auth_sha256 == SHA-256(raw A), P != R and
+// full M/A/F/X/receipt consistency. R signs ONLY the already-existing raw A
+// bytes and never re-marshals A.
+func signRecoveryOffline(unsignedDir, returnDir, tag, commit, seedPath, rPubPath, pPubPath string) {
 	u := loadBuild13(unsignedDir)
-	validateBuild(u, tag, commit)
 	checkReturnDir(returnDir,
-		[]string{upgrade.RecoveryAuthName, upgrade.RecoveryAuthSignatureName, upgrade.FirstInstallManifestName},
-		[]string{upgrade.RecoveryAuthName, upgrade.RecoveryAuthSignatureName, upgrade.FirstInstallManifestName})
+		[]string{upgrade.RecoveryAuthName, upgrade.FirstInstallManifestName, upgrade.ReleaseManifestSignatureName, upgrade.FirstInstallSignatureName},
+		[]string{upgrade.RecoveryAuthName, upgrade.FirstInstallManifestName, upgrade.ReleaseManifestSignatureName, upgrade.FirstInstallSignatureName})
 	rawA := file(filepath.Join(returnDir, upgrade.RecoveryAuthName), 64<<10)
-	sigA := file(filepath.Join(returnDir, upgrade.RecoveryAuthSignatureName), 64)
 	rawF := file(filepath.Join(returnDir, upgrade.FirstInstallManifestName), 64<<10)
+	sigM := file(filepath.Join(returnDir, upgrade.ReleaseManifestSignatureName), 64)
+	sigF := file(filepath.Join(returnDir, upgrade.FirstInstallSignatureName), 64)
 	pPub := file(pPubPath, 32)
 	check(len(pPub) == 32, "release public key")
 	rPub := file(rPubPath, 32)
 	check(len(rPub) == 32, "recovery public key")
 	prod := []ed25519.PublicKey{pPub}
 	rec := []ed25519.PublicKey{rPub}
-	if _, err := upgrade.VerifyRecoveryCredentialWithKeys(prod, rec, rawA, sigA); err != nil {
+	if bytes.Equal(pPub, rPub) || upgrade.RecoveryKeyID(pPub) == upgrade.RecoveryKeyID(rPub) {
+		panic("production signing and recovery anchors must be disjoint (P != R)")
+	}
+	m, err := upgrade.VerifyReleaseManifestWithKeys(prod, u[manifest], sigM, tag)
+	done(err)
+	check(m.Commit == commit, "manifest commit")
+	f, err := upgrade.VerifyFirstInstallManifestWithKeys(prod, rec, rawF, sigF)
+	done(err)
+	if f.RecoveryAuthSHA256 != hash(rawA) {
+		panic("recovery auth hash mismatch")
+	}
+	receipt, err := upgrade.BuildReleaseReceipt(build8From(u), tag, commit)
+	done(err)
+	if _, err := upgrade.CheckFirstInstallConsistency(m, u[manifest], rawA, rawF, hash(receipt), fPayloadsFrom(u)); err != nil {
 		panic(err)
 	}
+	c, err := upgrade.ParseRecoveryCredential(rawA)
+	done(err)
+	check(upgrade.RecoveryKeyID(rPub) == c.KeyID, "independent key")
+	seed := readSeed(seedPath)
+	defer clear(seed)
+	key := ed25519.NewKeyFromSeed(seed)
+	defer clear(key)
+	check(bytes.Equal(key.Public().(ed25519.PublicKey), rPub), "independent key")
+	sig, err := upgrade.SignRecoveryRaw(key, rawA)
+	done(err)
+	check(len(sig) == ed25519.SignatureSize, "signature")
+	check(ed25519.Verify(rPub, upgrade.RecoverySigningMessage(rawA), sig), "self verification")
+	write(filepath.Join(returnDir, upgrade.RecoveryAuthSignatureName), sig)
+	if len(loadReturn13(returnDir)) != 5 {
+		panic("return dir")
+	}
+}
+
+// signPOffline runs on the isolated P machine. It verifies unsigned A/M/F/X
+// consistency and the deterministic receipt binding, rejects P == R, then signs
+// raw M (legacy no-domain format) and raw F (FirstInstallDomain) without
+// re-encoding either document.
+func signPOffline(unsignedDir, tag, commit, seedPath, pPubPath, returnDir, rPubPath string, validateBuild func(files, string, string)) {
+	u := loadBuild13(unsignedDir)
+	validateBuild(u, tag, commit)
+	checkReturnDir(returnDir,
+		[]string{upgrade.RecoveryAuthName, upgrade.FirstInstallManifestName},
+		[]string{upgrade.RecoveryAuthName, upgrade.FirstInstallManifestName})
+	rawA := file(filepath.Join(returnDir, upgrade.RecoveryAuthName), 64<<10)
+	rawF := file(filepath.Join(returnDir, upgrade.FirstInstallManifestName), 64<<10)
+	pPub := file(pPubPath, 32)
+	check(len(pPub) == 32, "release public key")
+	rPub := file(rPubPath, 32)
+	check(len(rPub) == 32, "recovery public key")
+	if bytes.Equal(pPub, rPub) || upgrade.RecoveryKeyID(pPub) == upgrade.RecoveryKeyID(rPub) {
+		panic("production signing and recovery anchors must be disjoint (P != R)")
+	}
+	prod := []ed25519.PublicKey{pPub}
+	rec := []ed25519.PublicKey{rPub}
+	cA, err := upgrade.ParseRecoveryCredential(rawA)
+	done(err)
+	check(cA.KeyID == upgrade.RecoveryKeyID(rPub), "recovery key id mismatch")
 	m := must(upgrade.ParseRelease(u[manifest], tag))
 	check(m.Commit == commit, "manifest commit")
-	f, err := upgrade.CheckFirstInstallConsistency(m, u[manifest], rawA, rawF, xPayloadsFrom(u))
+	check(m.KeyID == upgrade.RecoveryKeyID(pPub), "release key id mismatch")
+	receipt, err := upgrade.BuildReleaseReceipt(build8From(u), tag, commit)
 	done(err)
-	_ = f
+	if _, err := upgrade.CheckFirstInstallConsistency(m, u[manifest], rawA, rawF, hash(receipt), fPayloadsFrom(u)); err != nil {
+		panic(err)
+	}
 	seed := readSeed(seedPath)
 	defer clear(seed)
 	sigM := signWithSeed(u, tag, commit, seed, pPub)
@@ -470,21 +537,70 @@ func signPOffline(unsignedDir, tag, commit, seedPath, pPubPath, returnDir, rPubP
 	check(bytes.Equal(key.Public().(ed25519.PublicKey), pPub), "independent key")
 	sigF, err := upgrade.SignFirstInstallRaw(key, rawF)
 	done(err)
-	if _, err := upgrade.VerifyFirstInstallManifestWithKeys(prod, rec, rawF, sigF); err != nil {
+	if _, err := upgrade.VerifyReleaseManifestWithKeys(prod, u[manifest], sigM, tag); err != nil {
 		panic(err)
 	}
-	full := files{}
-	for k, b := range u {
-		full[k] = b
-	}
-	full[upgrade.ReleaseManifestSignatureName] = sigM
-	full[upgrade.FirstInstallSignatureName] = sigF
-	full[upgrade.RecoveryAuthName] = rawA
-	full[upgrade.RecoveryAuthSignatureName] = sigA
-	full[upgrade.FirstInstallManifestName] = rawF
-	if _, err := upgrade.VerifyRelease13WithKeys(prod, rec, full, tag, commit); err != nil {
+	if _, err := upgrade.VerifyFirstInstallManifestWithKeys(prod, rec, rawF, sigF); err != nil {
 		panic(err)
 	}
 	write(filepath.Join(returnDir, upgrade.ReleaseManifestSignatureName), sigM)
 	write(filepath.Join(returnDir, upgrade.FirstInstallSignatureName), sigF)
+}
+
+// verifyDeviceMaterialData validates an exact 13-asset file map plus the
+// deterministic receipt.json bytes against verifyAll. It returns a non-nil
+// error on any validation failure.
+func verifyDeviceMaterialData(f13 files, rawReceipt []byte, verifyAll func(files, string, string)) (err error) {
+	defer func() {
+		if e := recover(); e != nil {
+			err = fmt.Errorf("%v", e)
+		}
+	}()
+	check(len(f13) == len(names13), "material file count")
+	for _, n := range names13 {
+		check(f13[n] != nil, "material file count")
+	}
+	for n := range f13 {
+		check(slices.Contains(names13, n), "material unexpected file")
+	}
+	check(rawReceipt != nil, "material receipt missing")
+	var hint struct {
+		Tag    string `json:"tag"`
+		Commit string `json:"commit"`
+	}
+	done(json.Unmarshal(f13[manifest], &hint))
+	check(tagRE.MatchString(hint.Tag) && shaRE.MatchString(hint.Commit), "material identity")
+	verifyAll(f13, hint.Tag, hint.Commit)
+	expected, err := upgrade.BuildReleaseReceipt(build8From(f13), hint.Tag, hint.Commit)
+	done(err)
+	check(bytes.Equal(rawReceipt, expected), "receipt mismatch")
+	fdoc, err := upgrade.ParseFirstInstallManifest(f13[upgrade.FirstInstallManifestName])
+	done(err)
+	check(fdoc.ReceiptSHA256 == hash(rawReceipt), "receipt mismatch")
+	return nil
+}
+
+// verifyDeviceMaterial13 is the device bootstrap verification entry: the
+// directory must contain the exact 13 release assets plus receipt.json.
+func verifyDeviceMaterial13(dir string) {
+	st := must(os.Lstat(dir))
+	check(st.IsDir(), "material directory")
+	entries := must(os.ReadDir(dir))
+	check(len(entries) == len(names13)+1, "material file count")
+	f13 := files{}
+	var rawReceipt []byte
+	for _, e := range entries {
+		n := e.Name()
+		p := filepath.Join(dir, n)
+		if n == upgrade.FirstInstallReceiptName {
+			check(rawReceipt == nil, "material file count")
+			rawReceipt = file(p, 64<<10)
+			continue
+		}
+		max := allowed13()[n]
+		check(max > 0, "material unexpected file")
+		f13[n] = file(p, max)
+	}
+	done(verifyDeviceMaterialData(f13, rawReceipt, verifyRelease13Production))
+	fmt.Printf("verified-material-13 %s\n", hash(rawReceipt))
 }
