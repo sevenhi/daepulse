@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"strings"
@@ -15,6 +16,21 @@ import (
 
 var denied = errors.New("unsafe upgrade operation")
 var busy = errors.New("upgrade in progress")
+
+// ErrVaultLockBusy marks PURE vault lock contention (flock could not be
+// acquired). Lease expiry, cross-domain conflicts, precondition denials and
+// timeouts never carry ErrVaultLockBusy, so callers can distinguish pure lock
+// contention with errors.Is(err, ErrVaultLockBusy).
+var ErrVaultLockBusy = errors.New("vault lock busy")
+
+// vaultLockBusyError wraps ErrVaultLockBusy while keeping `errors.Is(err, busy)`
+// true for legacy in-process callers.
+type vaultLockBusyError struct{}
+
+func (vaultLockBusyError) Error() string        { return busy.Error() }
+func (vaultLockBusyError) Is(target error) bool { return target == ErrVaultLockBusy || target == busy }
+
+var vaultLockBusy = vaultLockBusyError{}
 
 func randomID() string { var b [16]byte; rand.Read(b[:]); return hex.EncodeToString(b[:]) }
 
@@ -94,7 +110,7 @@ func (v *vault) acquire(mode int) (*os.File, error) {
 	}
 	if syscall.Flock(int(f.Fd()), mode|syscall.LOCK_NB) != nil {
 		f.Close()
-		return nil, busy
+		return nil, vaultLockBusy
 	}
 	if e := lockSafetyCheck(f, v.dir); e != nil {
 		f.Close()
@@ -209,16 +225,12 @@ func leaseBootDomain(d deadlineRecord, ok bool, s record) string {
 func (v *vault) rebindDeadline(s *record, until time.Time) error {
 	bid := nowBootID()
 	if bid != "" {
-		// Inside a guarded lease/recovery operation the entry sample already
-		// proved clock health; never sample a second time. Outside an operation,
-		// sample once before creating any file. An explicit past Until (e.g.
-		// deadline-inversion test injection) is still a valid value to persist.
-		if !clockOpActive() {
-			if _, err := sampleMonoNow(); err != nil {
-				return err
-			}
-		} else if clockOpFaultLatched() {
-			return ErrMonoClockRead
+		// Stateless single clock sample before creating any file: on clock
+		// fault refuse with ErrMonoClockRead and zero disk writes. An explicit
+		// past Until (deadline-inversion test injection) is still valid to
+		// persist, but must be non-zero and sampled with a healthy clock.
+		if _, err := sampleMonoNow(); err != nil {
+			return err
 		}
 		if until.IsZero() {
 			return ErrMonoClockRead
@@ -241,13 +253,12 @@ func (v *vault) save(s record) error {
 	return v.saveWithClock(s, nil)
 }
 func (v *vault) saveWithClock(s record, now func() time.Time) error {
-	// Reject persistence BEFORE creating tmp state or pending marker files:
-	// if a clock fault already occurred during the current operation (latched),
-	// or a standalone persist pre-check fails, return an error with ZERO
-	// filesystem changes and WITHOUT re-sampling the clock in this process.
-	// Untagged builds nowBootID()=="" skip this guard entirely.
-	if s.Phase != idle {
-		if err := persistMustNotWrite(); err != nil {
+	// Stateless pre-write clock health check (no package-level latch/depth):
+	// on CLOCK_BOOTTIME read failure refuse BEFORE creating tmp state or
+	// pending marker files so zero filesystem changes occur. Untagged
+	// builds (nowBootID()=="") skip this guard entirely.
+	if s.Phase != idle && nowBootID() != "" {
+		if _, err := sampleMonoNow(); err != nil {
 			return err
 		}
 	}
@@ -329,18 +340,23 @@ func (v *vault) saveWithClock(s record, now func() time.Time) error {
 			return denied
 		}
 	} else if s.Phase != idle && s.Phase.open() {
-		if now == nil || v.sealed(s) || clockOpFaultLatched() {
+		if v.sealed(s) {
 			return denied
 		}
-		// Reuse the single now() sample (m.env.now() is pinned for the
-		// operation) instead of clockLeaseGuard which would issue a second
-		// CLOCK_BOOTTIME read via sampleMonoNow. Pure comparison only.
-		legacyNow := now()
-		if clockOpFaultLatched() {
+		// Stateless FRESH checkpoint sample (never reuse a frozen or outer
+		// clock value after blocking fsync work): on clock read failure return
+		// ErrMonoClockRead without unlinking pending or advancing state.
+		// Cross-boot/torn domains refuse publication here and are handled by
+		// recover() rebind under lock. Untagged path above is unchanged.
+		freshNow, err := sampleMonoNow()
+		if err != nil {
+			return fmt.Errorf("%w (saveWithClock publish check)", err)
+		}
+		lb := v.leaseBoot(s)
+		if crossBoot, _ := leaseCrossDomain(lb); crossBoot {
 			return denied
 		}
-		expired, crossDomain := compareLeaseAt(legacyNow, v.leaseBoot(s), s.BootUntil)
-		if expired || crossDomain {
+		if !freshNow.Before(s.BootUntil) {
 			return denied
 		}
 	}

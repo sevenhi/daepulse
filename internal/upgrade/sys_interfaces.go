@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"sync"
 	"syscall"
 	"time"
 )
@@ -39,164 +38,74 @@ var ErrMonoClockRead = errors.New("monotonic clock sample failed or invalid: ref
 // recovery either rebinds atomically under lock or refuses to advance.
 var ErrTornLeaseDomain = errors.New("persisted lease clock domain is torn or missing")
 
-// Operation-level sticky clock-fault latch. All lease/recovery writers run
-// serialized under v.lock() (flock is per open-file-description, and critical
-// sections do not overlap). Once any monotonic sample inside the active
-// operation fails (e.g. a second internal read fails after the entry sample
-// succeeded), persistMustNotWrite rejects every subsequent disk write for
-// that operation WITHOUT re-reading the clock. This guarantees a mid-flow
-// transient clock fault can never let m.fail/saveWithClock persist
-// failed_manual_required with an epoch-0 reading and a recovered clock.
-var (
-	clockFaultMu      sync.Mutex
-	clockFaultLatched bool
-	clockOpDepth      int
-)
-
-func latchClockFault() {
-	clockFaultMu.Lock()
-	clockFaultLatched = true
-	clockFaultMu.Unlock()
-}
-
-func clockOpActive() bool {
-	return clockOpActiveDepth() > 0
-}
-
-func clockOpActiveDepth() int {
-	clockFaultMu.Lock()
-	defer clockFaultMu.Unlock()
-	return clockOpDepth
-}
-
-// beginClockOp/endClockOp are reentrant: nested entry points (e.g. recover()
-// falling through to m.rollback()) share ONE outer clock operation, so the
-// fault latch is never cleared prematurely and CLOCK_BOOTTIME is not re-sampled.
-func beginClockOp() {
-	if nowBootID() == "" {
-		return
-	}
-	clockFaultMu.Lock()
-	if clockOpDepth == 0 {
-		clockFaultLatched = false
-	}
-	clockOpDepth++
-	clockFaultMu.Unlock()
-}
-
-func endClockOp() {
-	if nowBootID() == "" {
-		return
-	}
-	clockFaultMu.Lock()
-	if clockOpDepth > 0 {
-		clockOpDepth--
-	}
-	if clockOpDepth == 0 {
-		clockFaultLatched = false
-	}
-	clockFaultMu.Unlock()
-}
-
-func clockOpFaultLatched() bool {
-	clockFaultMu.Lock()
-	defer clockFaultMu.Unlock()
-	return clockFaultLatched
-}
-
-// persistMustNotWrite reports whether persistence is forbidden by a clock
-// fault (either latched during the current operation or found by a fresh
-// single sample when outside a guarded operation). When it returns an error,
-// callers MUST NOT create, rename, or unlink any persistent file.
-func persistMustNotWrite() error {
-	if nowBootID() == "" {
-		return nil
-	}
-	if clockOpActive() {
-		// Inside a single-sample operation: trust the entry sample unless a
-		// fault was latched mid-operation. Never sample the clock again here.
-		if clockOpFaultLatched() {
-			return ErrMonoClockRead
-		}
-		return nil
-	}
-	if clockOpFaultLatched() {
-		return ErrMonoClockRead
-	}
-	_, err := sampleMonoNow()
-	if err != nil {
-		latchClockFault()
-		return fmt.Errorf("%w (persistence blocked)", err)
-	}
-	return nil
-}
-
-// sampleMonoNow performs ONE monotonic clock read and rejects error or
-// non-positive epoch readings (CLOCK_BOOTTIME is > 0 on any booted kernel).
-func clearStandaloneLatch() {
-	clockFaultMu.Lock()
-	if clockOpDepth == 0 {
-		clockFaultLatched = false
-	}
-	clockFaultMu.Unlock()
-}
-
+// sampleMonoNow performs ONE stateless monotonic clock read and rejects error
+// or non-positive epoch readings (CLOCK_BOOTTIME is > 0 on any booted kernel).
+// It keeps ZERO package-level latch/depth state: a failed sample never poisons
+// any subsequent operation or goroutine.
 func sampleMonoNow() (time.Time, error) {
 	t, err := monoNowE()
 	if err != nil || t.IsZero() || t.UnixNano() <= 0 {
-		latchClockFault()
 		if err != nil {
 			return time.Time{}, fmt.Errorf("%w: %v", ErrMonoClockRead, err)
 		}
 		return time.Time{}, ErrMonoClockRead
 	}
-	clearStandaloneLatch()
 	return t, nil
 }
 
-// entryMonoSample acquires the single monotonic sample for a lease/recovery
-// entry point. For untagged builds (nowBootID() == "") it delegates once to
-// envNow() and reports nil error so legacy wall-clock behavior is preserved.
-func entryMonoSample(envNow func() time.Time) (sample time.Time, ok bool, err error) {
-	if nowBootID() == "" {
-		return envNow(), false, nil
+// leaseCrossDomain reports whether a persisted lease's BootID domain cannot be
+// directly compared against the current monotonic clock in tagged builds:
+// either the lease domain is torn (leaseBoot == "") or it belongs to a different
+// boot (leaseBoot != current boot_id). Untagged builds always return false.
+func leaseCrossDomain(leaseBoot string) (crossBoot, torn bool) {
+	cur := nowBootID()
+	if cur == "" {
+		return false, false
 	}
-	if clockOpActiveDepth() > 1 {
-		// Nested entry point (depth >= 2, because caller already called
-		// beginClockOp): reuse the outer pinned m.env.now() sample with zero
-		// additional CLOCK_BOOTTIME reads.
-		if clockOpFaultLatched() {
-			return time.Time{}, true, ErrMonoClockRead
-		}
-		return envNow(), true, nil
+	if leaseBoot == "" {
+		return true, true
+	}
+	if cur != leaseBoot {
+		return true, false
+	}
+	return false, false
+}
+
+// checkLeaseExpired performs ONE fresh, stateless clock sample at a lease
+// deadline checkpoint and compares it against the lease deadline.
+//
+//   - Untagged (nowBootID() == ""): calls envNow() ONCE and returns
+//     (!sample.Before(until), nil) — identical to legacy wall-clock behavior
+//     with live sampling at every checkpoint and nil error.
+//   - Tagged (nowBootID() != ""): calls sampleMonoNow() ONCE. On any read error
+//     or non-positive reading it returns (false, ErrMonoClockRead-wrapped err);
+//     the caller MUST return err immediately and MUST NOT m.fail or persist.
+//     On success, when leaseBoot matches the current boot_id it compares the
+//     freshly sampled CLOCK_BOOTTIME against leaseUntil; when the lease domain
+//     is cross-boot or torn (leaseBoot == "" or != current boot_id) it returns
+//     (false, nil) so callers never mis-kill a lease on a cross-domain value and
+//     instead route to cross-domain refusal or recover() rebind logic (see
+//     leaseCrossDomain).
+func checkLeaseExpired(envNow func() time.Time, leaseBoot string, until time.Time) (expired bool, err error) {
+	if nowBootID() == "" {
+		now := envNow()
+		return !now.Before(until), nil
 	}
 	sample, serr := sampleMonoNow()
 	if serr != nil {
-		return time.Time{}, true, serr
+		return false, fmt.Errorf("%w (checkpoint lease check)", serr)
 	}
-	return sample, true, nil
+	if crossBoot, _ := leaseCrossDomain(leaseBoot); crossBoot {
+		// Cross-boot or torn lease domain: never compare old monotonic values
+		// against this boot's CLOCK_BOOTTIME as a same-domain expiry.
+		return false, nil
+	}
+	return !sample.Before(until), nil
 }
 
-// compareLeaseAt compares an ALREADY SAMPLED monotonic time against a lease
-// WITHOUT reading the clock again. Returns expired and crossDomain. Torn or
-// cross-domain leases are reported with crossDomain=true (never expired).
-func compareLeaseAt(sample time.Time, leaseBootID string, leaseUntil time.Time) (expired, crossDomain bool) {
-	cur := nowBootID()
-	if cur == "" {
-		return !sample.Before(leaseUntil), false
-	}
-	if leaseBootID == "" {
-		return false, true
-	}
-	if cur != leaseBootID {
-		return false, true
-	}
-	return !sample.Before(leaseUntil), false
-}
-
-// clockLeaseGuard performs ONE monotonic sample plus same-sample domain
-// comparison (kept for simple callers). All lease/recovery writers prefer
-// entryMonoSample + compareLeaseAt so the whole operation uses one sample.
+// clockLeaseGuard performs ONE stateless monotonic sample plus same-sample
+// domain comparison. Returns crossDomain=true (and err=nil) for cross-boot
+// leases, or ErrTornLeaseDomain when leaseBootID is empty.
 func clockLeaseGuard(envNow func() time.Time, leaseBootID string, leaseUntil time.Time) (now time.Time, expired bool, crossDomain bool, err error) {
 	if nowBootID() == "" {
 		return envNow(), false, false, nil
@@ -205,11 +114,14 @@ func clockLeaseGuard(envNow func() time.Time, leaseBootID string, leaseUntil tim
 	if serr != nil {
 		return time.Time{}, false, false, serr
 	}
-	exp, cd := compareLeaseAt(sample, leaseBootID, leaseUntil)
-	if cd && leaseBootID == "" {
+	crossBoot, torn := leaseCrossDomain(leaseBootID)
+	if torn {
 		return sample, false, true, ErrTornLeaseDomain
 	}
-	return sample, exp, cd, nil
+	if crossBoot {
+		return sample, false, true, nil
+	}
+	return sample, !sample.Before(leaseUntil), false, nil
 }
 
 // clockBootID identifies the current kernel boot. Empty means untracked.
@@ -222,7 +134,7 @@ var nowBootID = func() string { return "" }
 // bootLeaseExpired is a pure comparison helper retained for callers that only
 // need a boolean answer (no state transition decision). It takes at most ONE
 // monotonic sample and on clock error or invalid zero sample returns true
-// (refuse). State-advancing/recovery paths MUST instead use clockLeaseGuard so
+// (refuse). State-advancing/recovery paths MUST instead use checkLeaseExpired so
 // clock faults abort with an error and zero state writes rather than expiring.
 // Untagged builds nowBootID()=="" preserve exact !now.Before(leaseUntil).
 func bootLeaseExpired(now time.Time, leaseBootID string, leaseUntil time.Time) bool {
@@ -250,30 +162,3 @@ var monoOffset = func() time.Duration { return 0 }
 
 // syncAfterDirChange fsyncs the parent directory after renameat/unlinkat.
 var syncAfterDirChange = func(dir *os.File) error { return dir.Sync() }
-
-// pinnedNowEnv wraps environment for the duration of a single-sample lease
-// or recovery operation so EVERY internal m.env.now() call (including inside
-// m.persist and saveWithClock in protocol_linux.go) reuses the one validated
-// monotonic sample without issuing another CLOCK_BOOTTIME read. advance()
-// increments the pinned value arithmetically before delegating to the real
-// environment sleep. Installed only when nowBootID() != "" (tag builds).
-type pinnedNowEnv struct {
-	environment
-	nowVal time.Time
-}
-
-func (p *pinnedNowEnv) now() time.Time { return p.nowVal }
-
-func (p *pinnedNowEnv) advance(d time.Duration) {
-	p.nowVal = p.nowVal.Add(d)
-	p.environment.advance(d)
-}
-
-func pinOperationNow(m *machine, sample time.Time) func() {
-	if nowBootID() == "" {
-		return func() {}
-	}
-	orig := m.env
-	m.env = &pinnedNowEnv{environment: orig, nowVal: sample}
-	return func() { m.env = orig }
-}

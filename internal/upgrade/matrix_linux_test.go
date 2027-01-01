@@ -393,7 +393,7 @@ func TestMatrix(t *testing.T) {
 			case "timeout":
 				a := arm(t, m, r)
 				f.advance(16 * time.Second)
-				if m.execute(a) != busy {
+				if !errors.Is(m.execute(a), busy) {
 					t.Fatal()
 				}
 				f.worker = executor{}
@@ -488,7 +488,7 @@ func TestMatrix(t *testing.T) {
 		go func() { result <- m.recover(a.Job, x) }()
 		<-entered
 		deadline := f.now().Add(65 * time.Second)
-		if m.startup(old, deadline) != busy || m.access("GET", old.SHA, "/", true, false) != 423 {
+		if !errors.Is(m.startup(old, deadline), busy) || m.access("GET", old.SHA, "/", true, false) != 423 {
 			t.Fatal("boot barrier")
 		}
 		close(release)

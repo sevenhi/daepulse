@@ -505,7 +505,7 @@ func (w *VMMachine) RecordPhase() string {
 }
 func (w *VMMachine) LockBusy() bool {
 	f, err := w.v.lock()
-	if err == busy {
+	if errors.Is(err, busy) {
 		return true
 	}
 	if err == nil {

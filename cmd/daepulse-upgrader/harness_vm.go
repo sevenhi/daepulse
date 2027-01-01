@@ -51,6 +51,13 @@ func harnessMain(args []string) error {
 
 	switch *mode {
 	case "worker", "worker-exec":
+		// Spawned by machine's env.Launch with --job and --nonce. Bind retry
+		// identity STRICTLY to CLI startup parameters (never to first-read disk
+		// state Job/Nonce); missing/empty parameters exit immediately non-zero.
+		if *job == "" || *nonce == "" {
+			return fmt.Errorf("missing required --job and --nonce CLI flags in worker mode (job=%q nonce=%q)", *job, *nonce)
+		}
+		capturedJob, capturedNonce := *job, *nonce
 		// Spawned by machine's env.Launch. Report real PID/ticks, then wait for
 		// phase armed owned by this process and execute the real state machine.
 		if *report != "" {
@@ -79,15 +86,13 @@ func harnessMain(args []string) error {
 				if s.Worker.Proc.PID != self.Proc.PID || s.Worker.Proc.Ticks != self.Proc.Ticks {
 					return nil
 				}
-				// Retry ONLY genuine lock contention (VMBusy) while the durable
-				// vault still matches the exact captured (job, nonce, armed)
-				// triple and has not passed BootUntil. Lease expiry, mismatched
-				// job/nonce, non-armed phase, or exhausting bounded retries all
-				// exit immediately with a non-nil error (process exit code 1).
-				capturedJob, capturedNonce := s.Job, s.Nonce
+				// Retry ONLY pure lock contention (ErrVaultLockBusy) while the
+				// durable vault still matches CLI-captured (job, nonce, armed)
+				// and clock is healthy/unexpired. Lease expiry, cross-domain
+				// busy, mismatched job/nonce or exhausted retries exit non-zero.
 				calls, err := executeWorkerWithBusyRetry(
 					capturedJob, capturedNonce,
-					func() time.Time { return upgrade.VMMonoNow() },
+					func() (time.Time, error) { return upgrade.VMMonoNowStrict() },
 					func() error {
 						return m.Execute(upgrade.VMAck{Job: capturedJob, Nonce: capturedNonce, Worker: s.Worker})
 					},

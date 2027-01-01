@@ -105,25 +105,24 @@ func (m *machine) observeParent(job string) error {
 		m.gate.release()
 		return nil
 	}
-	// Single monotonic sample governs all deadline comparisons in this call.
-	// Clock fault returns immediately before any m.fail / finishOld write.
-	beginClockOp()
-	defer endClockOp()
-	sample, _, err := entryMonoSample(m.env.now)
+	// Stateless per-checkpoint fresh clock sample: clock fault returns error
+	// immediately with zero writes; untagged path samples env.now() live.
+	lb := m.v.leaseBoot(s)
+	expBoot, err := checkLeaseExpired(m.env.now, lb, s.BootUntil)
 	if err != nil {
 		return err
 	}
-	defer pinOperationNow(m, sample)()
-	if !s.Phase.open() {
-		exp, _ := compareLeaseAt(sample, m.v.leaseBoot(s), s.BootUntil)
-		if exp {
-			return m.fail(&s)
-		}
+	if !s.Phase.open() && expBoot {
+		return m.fail(&s)
 	}
 	if s.Phase != armed || m.env.alive(s.Worker.Proc) {
 		return busy
 	}
-	if !sample.Before(s.Until) {
+	expUntil, err := checkLeaseExpired(m.env.now, lb, s.Until)
+	if err != nil {
+		return err
+	}
+	if expUntil {
 		return m.finishOld(&s, timeout)
 	}
 	return m.finishOld(&s, dead)
@@ -138,48 +137,74 @@ func (m *machine) execute(a ack) error {
 	if e != nil || s.Phase != armed || s.Attempts != 0 || s.Worker != a.Worker || s.Job != a.Job || s.Nonce != a.Nonce || !m.ackOK(s, a.Worker) || !m.env.upgrader(a.Worker) {
 		return denied
 	}
-	// Single monotonic sample: never call clockFaultGuard and then re-read
-	// m.env.now() to judge deadlines. err != nil returns with zero writes.
-	beginClockOp()
-	defer endClockOp()
-	sample, _, cerr := entryMonoSample(m.env.now)
+	// Stateless checkpoint 1: fresh clock sample for Until / StopAfter.
+	lb := m.v.leaseBoot(s)
+	expU, cerr := checkLeaseExpired(m.env.now, lb, s.Until)
 	if cerr != nil {
 		return cerr
 	}
-	defer pinOperationNow(m, sample)()
-	if !sample.Before(s.Until) {
+	if expU {
 		return busy
 	}
-	if wait := s.StopAfter.Sub(sample); wait > 0 {
-		m.env.advance(wait)
+	if now, nerr := sampleMonoNow(); nerr == nil || nowBootID() == "" {
+		if wait := s.StopAfter.Sub(now); wait > 0 {
+			m.env.advance(wait)
+		}
 	}
 	// Re-read both signed artifacts from pinned identities immediately before stop.
 	o := m.env.observe()
 	if o.Panel != s.Parent || o.Exe != s.Original || o.SHA != s.Old.SHA {
+		if _, ferr := checkLeaseExpired(m.env.now, lb, s.BootUntil); ferr != nil {
+			return ferr
+		}
 		return m.fail(&s)
 	}
 	backup, _, e := m.boundBackup(s)
 	if e != nil || backup.SHA != s.Old.SHA || !m.oldDisk(s) || !m.staged(s) {
+		if _, ferr := checkLeaseExpired(m.env.now, lb, s.BootUntil); ferr != nil {
+			return ferr
+		}
 		return m.finishOld(&s, recovered)
 	}
-	if clockOpFaultLatched() {
-		return ErrMonoClockRead
+	// Checkpoint 2: fresh sample immediately before stop decision.
+	crossBoot, _ := leaseCrossDomain(lb)
+	exp, expErr := checkLeaseExpired(m.env.now, lb, s.BootUntil)
+	if expErr != nil {
+		return expErr
 	}
-	lb := m.v.leaseBoot(s)
-	exp, cd := compareLeaseAt(sample, lb, s.BootUntil)
-	if m.v.sealed(s) || exp || cd {
+	if m.v.sealed(s) || exp || crossBoot {
 		// Only fail on a confirmed same-domain expiry, never on a mismatched
-		// (torn/cross-domain) leaseBoot snapshot. Untagged cd is always false.
-		if nowBootID() == "" || (lb != "" && lb == nowBootID() && !cd) {
+		// (torn/cross-domain) leaseBoot snapshot. Untagged crossBoot is false.
+		if nowBootID() == "" || (!crossBoot && lb != "") {
+			if _, ferr := checkLeaseExpired(m.env.now, lb, s.BootUntil); ferr != nil {
+				return ferr
+			}
 			return m.fail(&s)
 		}
-		return busy
+		return busy // cross-domain busy: NOT ErrVaultLockBusy
 	}
 	if !m.env.stop(s.Parent, 15*time.Second) || m.env.alive(s.Parent) || !m.env.quiet() {
+		if _, ferr := checkLeaseExpired(m.env.now, lb, s.BootUntil); ferr != nil {
+			return ferr
+		}
 		return m.finishOld(&s, refused)
 	}
 	if e = m.point("stopped"); e != nil {
 		return e
+	}
+	// Checkpoint 3 (post-stop, pre-persist switching): fresh clock sample so a
+	// mid-flow clock fault or newly crossed lease deadline is caught BEFORE
+	// committing switching. Untagged checkLeaseExpired has err == nil and m.persist
+	// still applies the exact original untagged expiry branch below.
+	expPost, postErr := checkLeaseExpired(m.env.now, lb, s.BootUntil)
+	if postErr != nil {
+		return postErr
+	}
+	if nowBootID() != "" && (m.v.sealed(s) || expPost) {
+		if expPost {
+			return m.fail(&s)
+		}
+		return busy
 	}
 	if e = m.persist(&s, switching); e != nil {
 		return e
@@ -187,13 +212,17 @@ func (m *machine) execute(a ack) error {
 	if _, _, err := m.boundBackup(s); err != nil || !m.env.quiet() || !m.oldDisk(s) || !m.staged(s) {
 		return m.rollback(&s)
 	}
-	if clockOpFaultLatched() {
-		return ErrMonoClockRead
+	// Checkpoint 4: fresh pre-replace lease check.
+	crossBoot, _ = leaseCrossDomain(lb)
+	exp, expErr = checkLeaseExpired(m.env.now, lb, s.BootUntil)
+	if expErr != nil {
+		return expErr
 	}
-	lb = m.v.leaseBoot(s)
-	exp, cd = compareLeaseAt(sample, lb, s.BootUntil)
-	if m.v.sealed(s) || exp || cd {
-		if nowBootID() == "" || (lb != "" && lb == nowBootID() && !cd) {
+	if m.v.sealed(s) || exp || crossBoot {
+		if nowBootID() == "" || (!crossBoot && lb != "") {
+			if _, ferr := checkLeaseExpired(m.env.now, lb, s.BootUntil); ferr != nil {
+				return ferr
+			}
 			return m.fail(&s)
 		}
 		return busy
@@ -214,6 +243,10 @@ func (m *machine) replace(name string) error {
 	return syncAfterDirChange(m.v.dir)
 }
 func (m *machine) verifyLive(s *record, old bool, end phase) error {
+	// Fresh stateless clock health guard before verifyLive's m.persist.
+	if _, err := checkLeaseExpired(m.env.now, m.v.leaseBoot(*s), s.BootUntil); err != nil {
+		return err
+	}
 	p, phase := s.Next, verifying
 	if !old && s.Action == "rollback" {
 		phase, end = restoring, rolled
@@ -240,53 +273,77 @@ func (m *machine) verifyLive(s *record, old bool, end phase) error {
 	return m.rollback(s)
 }
 func (m *machine) rollback(s *record) error {
-	beginClockOp()
-	defer endClockOp()
-	sample, _, cerr := entryMonoSample(m.env.now)
-	if cerr != nil {
+	// Stateless fresh checkpoint at entry (and on every nested call from
+	// recover): clock fault returns error immediately without writing rolling.
+	lb := m.v.leaseBoot(*s)
+	if _, cerr := checkLeaseExpired(m.env.now, lb, s.BootUntil); cerr != nil {
 		return cerr
 	}
-	defer pinOperationNow(m, sample)()
 	if e := m.persist(s, rolling); e != nil {
 		return e
 	}
 	p, data, e := m.boundBackup(*s)
 	if e != nil || p.SHA != s.Old.SHA || p.Version != s.Old.Version {
+		if _, ferr := checkLeaseExpired(m.env.now, lb, s.BootUntil); ferr != nil {
+			return ferr
+		}
 		return m.fail(s)
 	}
-	exp, _ := compareLeaseAt(sample, m.v.leaseBoot(*s), s.BootUntil)
-	if clockOpFaultLatched() {
-		return ErrMonoClockRead
+	exp, expErr := checkLeaseExpired(m.env.now, lb, s.BootUntil)
+	if expErr != nil {
+		return expErr
 	}
 	if m.v.sealed(*s) || exp || !m.ownedDisk(*s) {
+		if _, ferr := checkLeaseExpired(m.env.now, lb, s.BootUntil); ferr != nil {
+			return ferr
+		}
 		return m.fail(s)
 	}
 	if !m.env.quiet() {
 		o := m.env.observe()
 		if !s.Started.valid() || o.Panel != s.Started || o.Exe != s.Stage || o.SHA != s.Next.SHA || !m.env.stop(s.Started, 15*time.Second) || !m.env.quiet() {
+			if _, ferr := checkLeaseExpired(m.env.now, lb, s.BootUntil); ferr != nil {
+				return ferr
+			}
 			return m.fail(s)
 		}
 	}
 	if !m.env.quiet() {
+		if _, ferr := checkLeaseExpired(m.env.now, lb, s.BootUntil); ferr != nil {
+			return ferr
+		}
 		return m.fail(s)
 	}
 	_, _, e = m.v.read("panel", 0555)
 	if e != nil && !errors.Is(e, syscall.ENOENT) {
+		if _, ferr := checkLeaseExpired(m.env.now, lb, s.BootUntil); ferr != nil {
+			return ferr
+		}
 		return m.fail(s)
 	}
 	name := "restore-" + randomID()
 	id, e := m.v.create(name, data, 0555)
 	if e != nil {
+		if _, ferr := checkLeaseExpired(m.env.now, lb, s.BootUntil); ferr != nil {
+			return ferr
+		}
 		return m.fail(s)
 	}
 	s.Restore = id
 	if m.v.save(*s) != nil {
+		if _, ferr := checkLeaseExpired(m.env.now, lb, s.BootUntil); ferr != nil {
+			return ferr
+		}
 		return m.fail(s)
 	}
-	exp2, _ := compareLeaseAt(sample, m.v.leaseBoot(*s), s.BootUntil)
-	if _, _, err := m.boundBackup(*s); err != nil || m.point("restore-created:"+name) != nil || !m.env.quiet() || !m.ownedDisk(*s) || m.v.sealed(*s) || exp2 || clockOpFaultLatched() || !m.restoreOK(*s, name) || m.replace(name) != nil {
-		if clockOpFaultLatched() {
-			return ErrMonoClockRead
+	// Fresh post-create/post-fsync checkpoint before replacing panel.
+	exp2, exp2Err := checkLeaseExpired(m.env.now, m.v.leaseBoot(*s), s.BootUntil)
+	if exp2Err != nil {
+		return exp2Err
+	}
+	if _, _, err := m.boundBackup(*s); err != nil || m.point("restore-created:"+name) != nil || !m.env.quiet() || !m.ownedDisk(*s) || m.v.sealed(*s) || exp2 || !m.restoreOK(*s, name) || m.replace(name) != nil {
+		if _, ferr := checkLeaseExpired(m.env.now, m.v.leaseBoot(*s), s.BootUntil); ferr != nil {
+			return ferr
 		}
 		m.v.remove(name, id, 0555)
 		return m.fail(s)
@@ -311,7 +368,7 @@ func (m *machine) restoreOK(s record, name string) bool {
 // last process was killed without running a defer. No automatic unlock.
 func (m *machine) watch() error {
 	l, e := m.v.lock()
-	if e == busy {
+	if errors.Is(e, busy) {
 		s, err := m.v.load()
 		if err != nil {
 			d, e := m.v.deadline()
@@ -323,13 +380,10 @@ func (m *machine) watch() error {
 		if s.Phase.open() {
 			return busy
 		}
-		// Single-sample monotonic clock check BEFORE creating failed-<nonce>.
-		// Clock faults return an explicit error with zero filesystem writes;
-		// cross-domain or torn (lb == "") leases are NOT sealed here.
 		lb := m.v.leaseBoot(s)
-		now, _, gerr := entryMonoSample(m.env.now)
 		if nowBootID() == "" {
-			// Untagged legacy behavior preserved exactly.
+			// Untagged legacy behavior preserved exactly (live env.now()).
+			now := m.env.now()
 			if !s.Phase.open() && !now.Before(s.BootUntil) {
 				if _, werr := m.v.create("failed-"+s.Nonce, []byte(manual), 0600); werr != nil && !m.v.sealed(s) {
 					return busy
@@ -338,16 +392,19 @@ func (m *machine) watch() error {
 			}
 			return busy
 		}
+		// Tagged: stateless fresh sample BEFORE creating failed-<nonce>.
+		expired, gerr := checkLeaseExpired(m.env.now, lb, s.BootUntil)
 		if gerr != nil {
 			return gerr
 		}
-		expired, crossDomain := compareLeaseAt(now, lb, s.BootUntil)
-		if !s.Phase.open() && !crossDomain && expired {
+		crossBoot, torn := leaseCrossDomain(lb)
+		if !s.Phase.open() && !crossBoot && expired {
 			if _, werr := m.v.create("failed-"+s.Nonce, []byte(manual), 0600); werr != nil && !m.v.sealed(s) {
 				return busy
 			}
 			return denied
 		}
+		_ = torn
 		return busy
 	}
 	if e != nil {
@@ -364,36 +421,32 @@ func (m *machine) watch() error {
 	if s.Phase == manual {
 		return denied
 	}
-	// One sample BEFORE any m.fail (including Attempts>=3 expiry): clock read
-	// failure must return error without writing failed_manual_required.
-	beginClockOp()
-	defer endClockOp()
+	// Stateless fresh clock check BEFORE any m.fail (including Attempts>=3):
+	// clock fault returns ErrMonoClockRead with zero writes and no latch state.
 	lb := m.v.leaseBoot(s)
-	now, isMonoW, gerr := entryMonoSample(m.env.now)
+	expired, gerr := checkLeaseExpired(m.env.now, lb, s.BootUntil)
 	if gerr != nil {
 		return gerr
-	}
-	if isMonoW {
-		defer pinOperationNow(m, now)()
 	}
 	if s.Attempts >= 3 && !m.env.alive(s.Worker.Proc) {
 		return m.fail(&s)
 	}
 	if nowBootID() == "" {
-		if !now.Before(s.BootUntil) {
+		// Untagged legacy semantics (expired == !env.now().Before(BootUntil)).
+		if expired {
 			return m.fail(&s)
 		}
 		return busy
 	}
-	expired, crossDomain := compareLeaseAt(now, lb, s.BootUntil)
-	if crossDomain {
-		if lb == "" {
-			// Torn/unbound domain: leave to recover() rebind without expiry.
-			return ErrTornLeaseDomain
-		}
-		return busy
+	crossBoot, torn := leaseCrossDomain(lb)
+	if torn {
+		// Torn/unbound domain: leave to recover() rebind without expiry.
+		return ErrTornLeaseDomain
 	}
-	if !crossDomain && expired {
+	if crossBoot {
+		return busy // cross-boot busy: NOT ErrVaultLockBusy
+	}
+	if expired {
 		return m.fail(&s)
 	}
 	return busy
@@ -415,25 +468,27 @@ func (m *machine) recover(job string, x executor) error {
 		return nil
 	}
 	base, ready := m.env.baseline()
-	// ONE monotonic sample governs lease check, rebind target and post-persist
-	// check for the entire recover() call. Clock faults return immediately.
-	beginClockOp()
-	defer endClockOp()
-	sampleNow, isMono, gerr := entryMonoSample(m.env.now)
+	// Stateless fresh clock check at recover entry: clock fault returns err
+	// immediately (never m.fail, never rebind, never persist). Untagged path
+	// samples m.env.now() live with err == nil.
+	lb := m.v.leaseBoot(s)
+	expEntry, gerr := checkLeaseExpired(m.env.now, lb, s.BootUntil)
 	if gerr != nil {
 		return gerr
 	}
-	defer pinOperationNow(m, sampleNow)()
-	var rebindUntil time.Time
 	crossBoot := false
-	if isMono {
-		lb := m.v.leaseBoot(s)
-		_, crossDomain := compareLeaseAt(sampleNow, lb, s.BootUntil)
-		if crossDomain || lb != nowBootID() {
+	var rebindUntil time.Time
+	if nowBootID() != "" {
+		cb, _ := leaseCrossDomain(lb)
+		if cb {
 			crossBoot = true
+			sampleNow, serr := sampleMonoNow()
+			if serr != nil {
+				return serr
+			}
 			rebindUntil = sampleNow.Add(60 * time.Second)
 		}
-	} else if !s.Phase.open() && !sampleNow.Before(s.BootUntil) {
+	} else if !s.Phase.open() && expEntry {
 		// Untagged legacy wall-clock expiry semantics.
 		return m.fail(&s)
 	}
@@ -449,6 +504,9 @@ func (m *machine) recover(job string, x executor) error {
 			return busy
 		}
 		if s.Attempts >= 3 {
+			if _, ferr := checkLeaseExpired(m.env.now, m.v.leaseBoot(s), s.BootUntil); ferr != nil {
+				return ferr
+			}
 			return m.fail(&s)
 		}
 		// Refuse untrusted links before publishing a replacement owner.
@@ -469,6 +527,15 @@ func (m *machine) recover(job string, x executor) error {
 				return e
 			}
 		}
+		// Fresh pre-persist checkpoint after any rebind / slow history work.
+		lb = m.v.leaseBoot(s)
+		expPre, preErr := checkLeaseExpired(m.env.now, lb, s.BootUntil)
+		if preErr != nil {
+			return preErr
+		}
+		if nowBootID() == "" && !s.Phase.open() && expPre {
+			return m.fail(&s)
+		}
 		if e = m.persist(&s, boot); e != nil {
 			return e
 		}
@@ -476,25 +543,29 @@ func (m *machine) recover(job string, x executor) error {
 		if e = m.v.rebindDeadline(&s, rebindUntil); e != nil {
 			return e
 		}
+		if _, ferr := checkLeaseExpired(m.env.now, m.v.leaseBoot(s), s.BootUntil); ferr != nil {
+			return ferr
+		}
 		if e = m.persist(&s, s.Phase); e != nil {
 			return e
 		}
 	}
 
-	if clockOpFaultLatched() {
-		return ErrMonoClockRead
+	lb = m.v.leaseBoot(s)
+	exp3, exp3Err := checkLeaseExpired(m.env.now, lb, s.BootUntil)
+	if exp3Err != nil {
+		return exp3Err
 	}
 	if nowBootID() == "" {
-		if !sampleNow.Before(s.BootUntil) {
+		if exp3 {
 			return m.fail(&s)
 		}
 	} else {
-		lb := m.v.leaseBoot(s)
-		exp3, cd3 := compareLeaseAt(sampleNow, lb, s.BootUntil)
-		if cd3 {
+		_, torn := leaseCrossDomain(lb)
+		if torn {
 			return ErrTornLeaseDomain
 		}
-		if !cd3 && exp3 {
+		if exp3 {
 			return m.fail(&s)
 		}
 	}
@@ -502,6 +573,9 @@ func (m *machine) recover(job string, x executor) error {
 		return deferred
 	}
 	if !base.valid() || base.Config != s.Base.Config || base.Listen != s.Base.Listen {
+		if _, ferr := checkLeaseExpired(m.env.now, lb, s.BootUntil); ferr != nil {
+			return ferr
+		}
 		return m.fail(&s)
 	}
 	if base.Dae.Boot == s.Base.Dae.Boot && base.Dae != s.Base.Dae {
@@ -609,7 +683,7 @@ func (m *machine) supervise(ctx context.Context) error {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-tick.C:
-			if e := m.watch(); e != busy {
+			if e := m.watch(); !errors.Is(e, busy) {
 				return e
 			}
 		}
