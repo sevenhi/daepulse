@@ -4,6 +4,7 @@ package upgrade
 import (
 	"bytes"
 	"crypto/ed25519"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -23,7 +24,15 @@ const (
 var ErrDisabled = errors.New("upgrade disabled: no production signing keys")
 
 // Only new candidate admission uses this gate. Recovery must remain independent.
-func productionKeys() []ed25519.PublicKey { return []ed25519.PublicKey{} }
+// Production release trust anchor.
+// key_id (SHA-256 of the public key): cb56dab67cecfd15eb1ffacba37ac6f495d2784083219f506c60730575d3a4fc
+func productionKeys() []ed25519.PublicKey {
+	pub, err := hex.DecodeString("85d9498dccd18a4418ff51184e4f93ade1cedc2b7dc179619bc82e0f016b463e")
+	if err != nil || len(pub) != ed25519.PublicKeySize {
+		panic("invalid embedded production release public key")
+	}
+	return []ed25519.PublicKey{ed25519.PublicKey(pub)}
+}
 
 type Manifest = manifest
 type Asset = asset

@@ -171,7 +171,8 @@ func TestOfflineRelease(t *testing.T) {
 		validate(f, tag, commit)
 	}
 	exerciseGH(t, tag, commit, raw, f, pub)
-	reject(t, "production-disabled", "upgrade disabled: no production signing keys", func() { verify(f, tag, commit) })
+	// Production trust anchor is embedded: test-key-signed manifests fail verification ("invalid release signature", never "upgrade disabled") with PATCH=0.
+	reject(t, "production-disabled", "invalid release signature", func() { verify(f, tag, commit) })
 	reject(t, "wrong-public", "test signature", func() { testVerify(make([]byte, 32)) })
 	f[signature][0] ^= 1
 	reject(t, "signature", "test signature", func() { testVerify(pub) })
@@ -331,8 +332,9 @@ func exerciseGH(t *testing.T, tag, commit string, raw []byte, f files, pub ed255
 		"ancestry":         "tag drift or not main ancestor",
 		"published":        "release conflict",
 		"extra":            "asset metadata",
-		"empty-anchor":     upgrade.ErrDisabled.Error(),
-		"wrong-key":        "test signature",
+		// Test-key signature must be rejected by the configured production trust anchor with PATCH=0.
+		"empty-anchor": "invalid release signature",
+		"wrong-key":    "test signature",
 	} {
 		t.Run("finalize-"+name, func(t *testing.T) {
 			mode = name
@@ -369,6 +371,7 @@ func exerciseGH(t *testing.T, tag, commit string, raw []byte, f files, pub ed255
 				check(hash(key) == must(upgrade.ParseRelease(b[manifest], tag)).KeyID, "key id")
 				validate(b, tag, commit)
 			}
+			// Production verify uses embedded productionKeys(), not the test keypair.
 			if name == "empty-anchor" {
 				verifier = verify
 			}
