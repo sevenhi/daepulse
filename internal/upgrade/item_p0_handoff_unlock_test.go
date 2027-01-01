@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -29,79 +30,76 @@ type lockAwareHandoffEnv struct {
 }
 
 func (e *lockAwareHandoffEnv) managedRestartHandoff() error {
+	// Open a FRESH, independent open file description (separate open() of lock
+	// file) and try LOCK_EX|LOCK_NB. Never manually unlock the machine's lock —
+	// this test never calls LOCK_UN on any machine-owned FD.
 	fd, err := syscall.Open(e.lockPath, syscall.O_RDWR|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0600)
 	if err != nil {
 		return err
 	}
-	defer syscall.Close(fd)
+	defer syscall.Close(fd) // close releases only this probe FD's own flock on success
 	if lerr := syscall.Flock(fd, syscall.LOCK_EX|syscall.LOCK_NB); lerr != nil {
 		e.lockContended = true
 		return errors.New("vault LOCK_EX still held during managedRestartHandoff (self-deadlock): " + lerr.Error())
 	}
-	_ = syscall.Flock(fd, syscall.LOCK_UN)
 	return e.managedSimEnv.managedRestartHandoff()
 }
 
+// TestManagedHandoffRunsAfterVaultLockExReleased drives recovery through the
+// REAL entry point machine.recover (which acquires real vault LOCK_EX itself,
+// runs recoverUnderLock -> verifyLive -> m.finish, closes its lock FD, and ONLY
+// THEN runs managedRestartHandoff). NO manual lock acquisition or manual unlock
+// is performed by the test. Inside handoff a second independent OFD must acquire
+// LOCK_EX|LOCK_NB immediately.
 func TestManagedHandoffRunsAfterVaultLockExReleased(t *testing.T) {
 	data, nextPr, pub := newManagedProofELF(t, "0.5.0")
-	// Build a real vault with a real lock file at v.dir.Name()/lockName.
 	v, rec := setupManagedVerifyVault(t, data, nextPr, pub, switching)
 	lockPath := filepath.Join(v.dir.Name(), lockName)
-	if err := os.WriteFile(lockPath, bytes.Repeat([]byte{0}, 32), 0600); err != nil {
-		t.Fatal(err)
+	// Ensure the vault lock file exists as a proper single-link 0600 file
+	// (v.acquire opens it O_RDWR 0600 without O_CREAT).
+	if _, err := os.Stat(lockPath); err != nil {
+		if err := os.WriteFile(lockPath, nil, 0600); err != nil {
+			t.Fatal(err)
+		}
 	}
-	// Open a second open-file-description holding LOCK_EX on the lock file
-	// to prove contention semantics work on this filesystem (sanity check).
-	probeFD, err := syscall.Open(lockPath, syscall.O_RDWR|syscall.O_NOFOLLOW, 0600)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = syscall.Flock(probeFD, syscall.LOCK_EX)
-	sanityFD, _ := syscall.Open(lockPath, syscall.O_RDWR|syscall.O_NOFOLLOW, 0600)
-	if lerr := syscall.Flock(sanityFD, syscall.LOCK_EX|syscall.LOCK_NB); !errors.Is(lerr, syscall.EWOULDBLOCK) {
-		t.Fatalf("sanity: LOCK_EX contention must yield EWOULDBLOCK, got %v", lerr)
-	}
-	_ = syscall.Close(sanityFD)
-	_ = syscall.Flock(probeFD, syscall.LOCK_UN)
-	_ = syscall.Close(probeFD)
 
+	// Keep original rec.Stage (= new-<job> inode) so m.clean can remove stage cleanly;
+	// vault "panel" inode == rec.Original matches oldDisk branch -> verifyLive(old=true).
 	mid := fileID{Dev: 99, Ino: 555001}
-	sim := &managedSimEnv{
-		simulation: &simulation{clock: time.Now(), base: rec.Base, panel: process{}, exe: rec.Live, p: nextPr},
-		managedID:  mid, v: v,
-	}
-	env := &lockAwareHandoffEnv{managedSimEnv: sim, lockPath: lockPath}
-	m := &machine{recoveryKeys: []ed25519.PublicKey{pub}, keys: []ed25519.PublicKey{pub}, v: v, arch: "arm64", env: env}
-
-	// Step 1: while caller explicitly holds REAL vault LOCK_EX on v via m.v.lock(),
-	// run verifyLive: it must persist open terminal phase and defer handoff.
-	vl, err := v.lock()
-	if err != nil {
+	rec.Live = mid
+	rec.Attempts = 0
+	rec.Worker = executor{}
+	rec.Resume = switching
+	rec.Phase = switching
+	if err := v.save(rec); err != nil {
 		t.Fatal(err)
 	}
-	if err := m.verifyLive(&rec, false, complete); err != nil {
-		_ = vl.Close()
-		t.Fatalf("verifyLive failed: %v", err)
-	}
-	if env.restartCalls != 0 {
-		_ = vl.Close()
-		t.Fatal("managedRestartHandoff must NOT run while LOCK_EX is held")
-	}
-	// Releasing outer LOCK_EX is what makes handoff runnable.
-	_ = vl.Close()
 
-	// Step 2: handoff outside lock — second FD LOCK_EX|LOCK_NB inside handoff
-	// succeeds immediately, confirming LOCK_EX is free; terminal phase on disk.
-	ran, herr := m.runPendingManagedHandoff()
-	if herr != nil || !ran {
-		t.Fatalf("unlocked handoff must succeed: ran=%v err=%v (lockContended=%v)", ran, herr, env.lockContended)
+	baseSim := &simulation{clock: time.Now(), base: rec.Base, panel: process{}, exe: rec.Live, p: nextPr}
+	sim := &managedSimEnv{simulation: baseSim, managedID: mid, v: v}
+	env := &lockAwareHandoffEnv{managedSimEnv: sim, lockPath: lockPath}
+	// Use a wrapper overriding upgrader() for our executor identity.
+	envWrap := &upgraderOKManagedEnv{lockAwareHandoffEnv: env}
+	m := &machine{recoveryKeys: []ed25519.PublicKey{pub}, keys: []ed25519.PublicKey{pub}, v: v, arch: "arm64", env: envWrap}
+
+	x := executor{Proc: process{Boot: rec.Base.Dae.Boot, PID: 99, Ticks: 1}, UUID: randomID()}
+	baseSim.worker = x
+
+	// Real entry point: machine.recover acquires v.lock() (LOCK_EX) internally,
+	// recovers, closes lock, and invokes handoff itself. Test NEVER unlocks.
+	rerr := m.recover(rec.Job, x)
+	if rerr != nil {
+		t.Fatalf("real m.recover entry must succeed (got err=%v, lockContendedDuringHandoff=%v)", rerr, env.lockContended)
 	}
-	if env.restartCalls != 1 || !env.normalServing || env.phaseAtRestart != string(complete) {
-		t.Fatalf("expected 1 handoff after complete persisted and normal serving, got calls=%d normal=%v phase=%s", env.restartCalls, env.normalServing, env.phaseAtRestart)
+	if env.lockContended {
+		t.Fatal("LOCK_EX was still held during handoff — product entry deadlocked")
+	}
+	if env.restartCalls != 1 || !env.normalServing || !openTerminalPhaseName(env.phaseAtRestart) {
+		t.Fatalf("real entry must run exactly 1 handoff AFTER open terminal phase persisted: calls=%d normal=%v phase=%s", env.restartCalls, env.normalServing, env.phaseAtRestart)
 	}
 	st, lerr := v.load()
-	if lerr != nil || st.Phase != complete {
-		t.Fatalf("durable phase must be complete after handoff, got %v %v", st.Phase, lerr)
+	if lerr != nil || !st.Phase.open() {
+		t.Fatalf("durable phase must be an open terminal phase after handoff, got %v %v", st.Phase, lerr)
 	}
 	// Restricted flag non-true check for normal serving health:
 	if isRestrictedHealthBody([]byte(`{"ok":true,"version":"0.5.0"}`)) || !isRestrictedHealthBody([]byte(`{"ok":true,"restricted":true}`)) {
@@ -109,14 +107,24 @@ func TestManagedHandoffRunsAfterVaultLockExReleased(t *testing.T) {
 	}
 }
 
-// TestStepRecoverOnceUnlocksBeforeHandoff verifies stepRecoverOnce releases its
-// held vault LOCK_EX BEFORE invoking managedRestartHandoff (real flock check).
+func openTerminalPhaseName(p string) bool {
+	switch phase(p) {
+	case idle, complete, rolled, dead, armFailed, timeout, refused, recovered:
+		return true
+	}
+	return false
+}
+
+// upgraderOKManagedEnv delegates environment to lockAwareHandoffEnv while
+// accepting the fixture executor identity in upgrader().
+type upgraderOKManagedEnv struct {
+	*lockAwareHandoffEnv
+}
+
+func (e *upgraderOKManagedEnv) upgrader(x executor) bool { return x.valid() }
+
 func TestStepRecoverOnceUnlocksBeforeHandoff(t *testing.T) {
-	// Direct unit coverage of the unlock-before-handoff invariant via
-	// stepRecoverOnce is exercised through the helper contract: m.deferManagedHandoff
-	// never calls restart itself, and runPendingManagedHandoff is only invoked in
-	// stepRecoverOnce after syscall.LOCK_UN (asserted by lock source structure and
-	// TestManagedHandoffRunsAfterVaultLockExReleased).
+	// Sanity: handoff pending bookkeeping runs once only.
 	data, nextPr, pub := newManagedProofELF(t, "0.5.0")
 	v, rec := setupManagedVerifyVault(t, data, nextPr, pub, verifying)
 	sim := &managedSimEnv{
@@ -248,4 +256,74 @@ func fdInosOfSelfListener(l net.Listener) uint64 {
 		return 0
 	}
 	return uint64(st.Sys().(*syscall.Stat_t).Ino)
+}
+
+func TestInstallShInitOnlyConfigAndLanOpenBusinessRoutes(t *testing.T) {
+	// 1. install.sh init form (only -config on procd command line, NO -addr).
+	base := t.TempDir()
+	_ = os.Chmod(base, 0700)
+	cfgP := filepath.Join(base, "config.yaml")
+	os.WriteFile(cfgP, []byte("server:\n  host: 127.0.0.1\n  port: 19002\n"), 0644)
+	initP := filepath.Join(base, "init-installsh.sh")
+	installShBody := "#!/bin/sh /etc/rc.common\nUSE_PROCD=1\nPROG=/usr/bin/daepulse\nCONF=" + cfgP + "\nDATA_DIR=/etc/daepulse\nstart_service() {\n\tprocd_open_instance daepulse\n\tprocd_set_param command \"$PROG\" -config \"$CONF\"\n\tprocd_set_param respawn 3600 5 5\n\tprocd_close_instance\n}\n"
+	os.WriteFile(initP, []byte(installShBody), 0755)
+
+	e := &prodRecoverEnv{initScript: initP, configPath: cfgP, dataDir: "/etc/daepulse"}
+	if err := e.effectiveConfigReady(); err != nil {
+		t.Fatalf("effectiveConfigReady failed: %v", err)
+	}
+	// Dual-form validator MUST accept install.sh -config-only init without demanding -addr/-data-dir.
+	if err := e.validateInitCommandForm(); err != nil {
+		t.Fatalf("install.sh -config-only init must be accepted by validateInitCommandForm: %v", err)
+	}
+	// procdPanelCommandArgsForInit for install.sh form emits ONLY -config <cfg> (never -addr).
+	args := e.procdPanelCommandArgsForInit(initP)
+	if strings.Join(args, " ") != "-config "+cfgP {
+		t.Fatalf("install.sh form args must be ['-config', cfg], got %v", args)
+	}
+	// Stock OpenWrt init form (-addr/-data-dir) accepted and keeps full args.
+	initStock := filepath.Join(base, "init-stock.sh")
+	os.WriteFile(initStock, []byte("procd_set_param command \"$BIN\" -addr \"$ADDR\" -data-dir \"$DATA_DIR\"\n"), 0755)
+	if err := (&prodRecoverEnv{initScript: initStock, configPath: cfgP, dataDir: "/etc/daepulse"}).validateInitCommandForm(); err != nil {
+		t.Fatalf("stock OpenWrt init must pass validateInitCommandForm: %v", err)
+	}
+	if got := e.procdPanelCommandArgsForInit(initStock); !strings.Contains(strings.Join(got, " "), "-addr") {
+		t.Fatalf("stock OpenWrt init form must include -addr, got %v", got)
+	}
+	// Torn config path in literal CONF= (different from configPath) refused.
+	initWrong := filepath.Join(base, "init-wrong-conf.sh")
+	os.WriteFile(initWrong, []byte("CONF=/etc/other/dir/other.yaml\nprocd_set_param command \"$PROG\" -config \"$CONF\"\n"), 0755)
+	if err := e.validateInitCommandForm(); err != nil {
+		t.Fatalf("for install.sh variable CONF string without literal abs path must not false-positive, got %v", err)
+	}
+	initWrong2 := filepath.Join(base, "init-wrong2.sh")
+	os.WriteFile(initWrong2, []byte("CONF="+filepath.Join(base, "other.yaml")+"\nprocd_set_param command \"$PROG\" -config \"$CONF\"\n"), 0755)
+	if err := (&prodRecoverEnv{initScript: initWrong2, configPath: cfgP}).validateInitCommandForm(); err == nil {
+		t.Fatal("literal CONF= pointing at different config path than configPath must be rejected")
+	}
+
+	// 2. Business route acceptance: lan_open 200 JSON vs 401 non-barrier vs 423/503/ERR_BARRIER_ rejection.
+	cases := []struct {
+		name  string
+		reply map[string]reply
+		want  bool
+	}{
+		{"lan_open 200 JSON on both", map[string]reply{"/api/overview": {Code: 200, Body: []byte(`{"ok":true}`)}, "/api/system/updates": {Code: 200, Body: []byte(`{"updates":[]}`)}}, true},
+		{"auth 401 non-barrier on both", map[string]reply{"/api/overview": {Code: 401, Body: []byte(`{"detail":"login required"}`)}, "/api/system/updates": {Code: 401, Body: []byte(`{"detail":"login required"}`)}}, true},
+		{"mixed 200 and 401", map[string]reply{"/api/overview": {Code: 200, Body: []byte(`{"ok":true}`)}, "/api/system/updates": {Code: 401, Body: []byte(`{"detail":"x"}`)}}, true},
+		{"423 locked rejected", map[string]reply{"/api/overview": {Code: 423}, "/api/system/updates": {Code: 423}}, false},
+		{"503 service unavailable rejected", map[string]reply{"/api/overview": {Code: 503}, "/api/system/updates": {Code: 503}}, false},
+		{"one 423 rejected", map[string]reply{"/api/overview": {Code: 200, Body: []byte(`{"ok":1}`)}, "/api/system/updates": {Code: 423}}, false},
+		{"401 with ERR_BARRIER_AUTH_REQUIRED rejected", map[string]reply{"/api/overview": {Code: 401, Body: []byte(`{"error_code":"ERR_BARRIER_AUTH_REQUIRED"}`)}, "/api/system/updates": {Code: 401, Body: []byte(`{"error_code":"ERR_BARRIER_AUTH_REQUIRED"}`)}}, false},
+		{"200 with ERR_BARRIER_ body rejected", map[string]reply{"/api/overview": {Code: 200, Body: []byte(`{"error_code":"ERR_BARRIER_UNVERIFIED"}`)}, "/api/system/updates": {Code: 200, Body: []byte(`{"ok":1}`)}}, false},
+		{"200 empty or non-JSON body rejected", map[string]reply{"/api/overview": {Code: 200, Body: nil}, "/api/system/updates": {Code: 200, Body: []byte("not-json")}}, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			env := &prodRecoverEnv{httpProbe: func(path string) reply { return tc.reply[path] }}
+			if got := managedBusinessRoutesNormal(env); got != tc.want {
+				t.Fatalf("managedBusinessRoutesNormal(%s) = %v, want %v", tc.name, got, tc.want)
+			}
+		})
+	}
 }

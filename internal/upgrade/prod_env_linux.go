@@ -639,6 +639,75 @@ func (e *prodRecoverEnv) supervisedWithoutPendingStop() bool {
 	return running
 }
 
+// validateInitCommandForm verifies the init script's procd command against the
+// TWO real production init forms (NEVER rewrites the init file):
+//   - Form A (deploy/openwrt/daepulse.init): `procd_set_param command "$BIN" -addr "$ADDR" -data-dir "$DATA_DIR"`
+//     -> forwards -addr (and -data-dir); also accepts explicit -config arg.
+//   - Form B (scripts/install.sh:458): `procd_set_param command "$PROG" -config "$CONF"`
+//     -> command line only passes -config; the panel main program reads listen
+//     address and data-dir from that YAML config itself. When Form B declares
+//     `-config` on its procd command line, its config path must match the init's
+//     CONF (checked against e.configPath via basename/CONF binding when the
+//     literal path is resolvable) — we never demand -addr/-data-dir from it.
+func (e *prodRecoverEnv) validateInitCommandForm() error {
+	b, err := readAbsoluteFile(e.initScript, 1<<20)
+	if err != nil {
+		return err
+	}
+	s := string(b)
+	if !strings.Contains(s, "procd_set_param command") {
+		return nil
+	}
+	if strings.Contains(s, "-addr") {
+		// Form A: forwards -addr (stock OpenWrt init).
+		return nil
+	}
+	// Form B (install.sh): command line carries -config and no -addr. Accept as
+	// long as the panel reads config from the same config file path.
+	if !strings.Contains(s, "-config") {
+		return fmt.Errorf("init script %s procd command supports neither -addr nor -config form", e.initScript)
+	}
+	// Check config path consistency: if the init script embeds a literal CONF= or
+	// -config <abs path>, ensure its basename/target matches e.configPath (when set).
+	if strings.TrimSpace(e.configPath) != "" {
+		if strings.Contains(s, e.configPath) {
+			return nil
+		}
+		// Extract CONF= assignment literal (install.sh writes CONF=${CONF_FILE} which
+		// install.sh substitutes to /etc/daepulse/config.yaml at install time).
+		for _, line := range strings.Split(s, "\n") {
+			line = strings.TrimSpace(line)
+			if strings.HasPrefix(line, "CONF=") {
+				val := strings.Trim(strings.TrimPrefix(line, "CONF="), `"'`)
+				if strings.HasPrefix(val, "/") && filepath.Clean(val) != filepath.Clean(e.configPath) {
+					return fmt.Errorf("init script CONF=%s differs from verified configPath=%s", val, e.configPath)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// procdPanelCommandArgsForInit builds args matching the init's actual command form:
+// Form B (no -addr in init procd command, has -config) emits ONLY -config (panel
+// reads listen/data-dir from config.yaml); Form A / default emits verified
+// -config/-addr/-data-dir.
+func (e *prodRecoverEnv) procdPanelCommandArgsForInit(initPath string) []string {
+	if initPath == "" {
+		initPath = e.initScript
+	}
+	if b, err := readAbsoluteFile(initPath, 1<<20); err == nil {
+		s := string(b)
+		if strings.Contains(s, "procd_set_param command") && !strings.Contains(s, "-addr") && strings.Contains(s, "-config") {
+			if strings.TrimSpace(e.configPath) != "" {
+				return []string{"-config", e.configPath}
+			}
+			return nil
+		}
+	}
+	return e.procdPanelCommandArgs()
+}
+
 // ensureInitForwardsConfigArgs verifies the init script forwards the flags we
 // pass via procd_set_param command (or "$PROG"/"$BIN" invocation): stock init
 // forwards -addr and -data-dir; install.sh init forwards -config.
@@ -664,7 +733,8 @@ func (e *prodRecoverEnv) ensureInitForwardsConfigArgs() error {
 // and serves normal business routes. Verifies: (1) procd running, (2) real live
 // process (confirmedAlive, never EIO-as-alive), (3) /api/health 200 whose JSON
 // does NOT report restricted:true, and (4) anonymous business endpoint
-// /api/overview returns 401 (normal router auth boundary, NOT restricted
+// /api/overview or /api/system/updates returns 200 non-barrier JSON (lan_open) or
+// 401 non-ERR_BARRIER challenge (auth mode) (normal router, NOT restricted
 // barrier's restricted-mode route policy / closed barrier).
 func (e *prodRecoverEnv) managedRestartHandoff() error {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -734,14 +804,30 @@ func isRestrictedHealthBody(body []byte) bool {
 var managedNormalBusinessProbeHook func(*prodRecoverEnv) bool
 
 // managedBusinessRoutesNormal probes anonymous read-only business endpoints.
-// Normal panel router challenges anonymous access with 401 {"detail":...},
-// whereas the restricted startup barrier rejects non-whitelisted API paths
-// with 401 {"error_code":"ERR_BARRIER_AUTH_REQUIRED"} (or health-only 401).
-// Seeing a business 401 WITHOUT the ERR_BARRIER_* prefix confirms normal routes.
+// Accepts ONLY non-restricted normal router responses:
+//   - 200 (lan_open mode: IsAuthorized returns true, normal JSON business payload
+//     is served; body must be non-empty JSON object and NOT an error/barrier body)
+//   - 401 WITHOUT "ERR_BARRIER_" (auth mode: normal auth middleware challenge
+//     {"detail":"..."} per internal/auth/auth.go IsAuthorized)
+//
+// Rejects 423, 503, any other 2xx/5xx/4xx codes, empty/non-JSON 200 bodies, and
+// ANY body containing "ERR_BARRIER_".
 func managedBusinessRoutesNormal(e *prodRecoverEnv) bool {
 	for _, p := range []string{"/api/overview", "/api/system/updates"} {
 		r := e.getHTTP(p)
-		if r.Code != 401 || bytes.Contains(r.Body, []byte("ERR_BARRIER_")) {
+		if bytes.Contains(r.Body, []byte("ERR_BARRIER_")) {
+			return false
+		}
+		switch r.Code {
+		case 401:
+			// Normal auth middleware challenge (non-barrier).
+		case 200:
+			// lan_open normal business JSON response (non-empty JSON object).
+			var m map[string]any
+			if len(bytes.TrimSpace(r.Body)) == 0 || json.Unmarshal(r.Body, &m) != nil || m == nil || m["error_code"] != nil {
+				return false
+			}
+		default:
 			return false
 		}
 	}
@@ -800,7 +886,7 @@ func (e *prodRecoverEnv) start(p proof, id fileID) bool {
 	if port <= 0 {
 		return false
 	}
-	if err := e.ensureInitForwardsConfigArgs(); err != nil {
+	if err := e.validateInitCommandForm(); err != nil {
 		return false
 	}
 	// Atomically place verified bytes onto the managed target path.
@@ -811,7 +897,7 @@ func (e *prodRecoverEnv) start(p proof, id fileID) bool {
 	if !ok || !e.managedDiskSHAOK(p.SHA) {
 		return false
 	}
-	args := e.procdPanelCommandArgs()
+	args := e.procdPanelCommandArgsForInit(e.initScript)
 	var started bool
 	if e.panelStartViaInitHook != nil {
 		started = e.panelStartViaInitHook(e.configPath, args)

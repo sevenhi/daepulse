@@ -15,6 +15,25 @@ import (
 )
 
 func TestClearManualLockPersistFailureReturnsHTTP503Not423(t *testing.T) {
+	// Isolate platform execution capability AND local enablement credential paths
+	// (mirroring upgrade_test.go:59-72) so arm64 (where UpgradeExecutionEnabled=true)
+	// passes the enablement gate and reaches the injected journal persist failure,
+	// instead of short-circuiting with ERR_LOCAL_ENABLEMENT_REQUIRED.
+	savedCap, savedPaths := platformExecutionEnabled, localEnablementPaths
+	platformExecutionEnabled = false
+	tmpCredDir := t.TempDir()
+	localEnablementPaths = struct {
+		cred, upgrader, initScript string
+		uid, gid                   uint32
+	}{
+		cred:       filepath.Join(tmpCredDir, "enablement.json"),
+		upgrader:   filepath.Join(tmpCredDir, "daepulse-upgrader"),
+		initScript: filepath.Join(tmpCredDir, "daepulse-upgrader.init"),
+		uid:        uint32(os.Geteuid()),
+		gid:        uint32(os.Getegid()),
+	}
+	t.Cleanup(func() { platformExecutionEnabled, localEnablementPaths = savedCap, savedPaths })
+
 	dir, uid := setupItem4OpsDir(t)
 	prodOpen := func() (*ProductionOpsStore, error) { return OpenOpsStoreAt(dir, uid) }
 	seed := &operationStore{prodOpen: prodOpen}
@@ -75,6 +94,46 @@ func TestClearManualLockPersistFailureReturnsHTTP503Not423(t *testing.T) {
 	if rec2.Code != http.StatusOK {
 		t.Fatalf("after healthy store and clean idle vault, status must recover (200), got %d %s", rec2.Code, rec2.Body.String())
 	}
+
+	// Subtest: enablement gate enabled (linux/arm64 production behavior; also
+	// testable on any arch via platformExecutionEnabled override) with MISSING
+	// enablement.json must fail BEFORE any journal sync/write with 503 and exact
+	// error code ERR_LOCAL_ENABLEMENT_REQUIRED, and zero disk writes.
+	t.Run("missing enablement credential returns 503 ERR_LOCAL_ENABLEMENT_REQUIRED zero writes", func(t *testing.T) {
+		platformExecutionEnabled = true
+		credFile := filepath.Join(tmpCredDir, "missing-enablement.json")
+		localEnablementPaths.cred = credFile
+		// Re-seed journal with manual lock (previous section cleared it on recovery).
+		seed2 := &operationStore{prodOpen: prodOpen}
+		manualID2 := strings.Repeat("f", 32)
+		if _, err := seed2.observe(upgradeStatus{Job: manualID2, Phase: "failed_manual_required"}); err != nil {
+			t.Fatal(err)
+		}
+		opsFile := filepath.Join(dir, "operations.json")
+		beforeBytes, rerr := os.ReadFile(opsFile)
+		if rerr != nil {
+			t.Fatal(rerr)
+		}
+		reqNoCred := httptest.NewRequest(http.MethodPost, "/api/system/upgrade/prepare-token", nil)
+		reqNoCred.Header.Set("X-Upgrade-Request", "1")
+		reqNoCred.Header.Set("Origin", "http://"+reqNoCred.Host)
+		reqNoCred.Header.Set("X-Operation-ID", strings.Repeat("d", 32))
+		recNC := httptest.NewRecorder()
+		api.serve(recNC, reqNoCred, "prepare-token")
+		if recNC.Code != 503 {
+			t.Fatalf("missing enablement credential must return HTTP 503, got %d body=%s", recNC.Code, recNC.Body.String())
+		}
+		var nc map[string]string
+		_ = json.Unmarshal(recNC.Body.Bytes(), &nc)
+		if nc["error_code"] != "ERR_LOCAL_ENABLEMENT_REQUIRED" {
+			t.Fatalf("expected ERR_LOCAL_ENABLEMENT_REQUIRED, got %v", nc)
+		}
+		afterBytes, rerr2 := os.ReadFile(opsFile)
+		if rerr2 != nil || string(beforeBytes) != string(afterBytes) {
+			t.Fatal("missing enablement credential path must perform ZERO disk writes")
+		}
+		platformExecutionEnabled = false
+	})
 }
 
 type stubCtrl struct{}
