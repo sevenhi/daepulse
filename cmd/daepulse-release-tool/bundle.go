@@ -115,6 +115,7 @@ func checkHelperELF(assetName string, b []byte, commit string) {
 		"daepulse-first-install-linux-arm64": "github.com/sevenhi/daepulse/cmd/daepulse-first-install",
 	}[assetName]
 	check(info.Main.Path == "github.com/sevenhi/daepulse" && info.Path == wantPkg &&
+		info.GoVersion == "go1.24.13" &&
 		settings["GOOS"] == "linux" && settings["GOARCH"] == "arm64" &&
 		settings["vcs.revision"] == commit && settings["vcs.modified"] == "false", "helper provenance")
 }
@@ -131,6 +132,19 @@ func verifyArtifactBundle13(dir, tag, commit, bundlePath, bundleDigest string) {
 func validateMaterial13(f files, tag, commit string) {
 	validate(f, tag, commit)
 	validateScriptBlobs(f, commit)
+	for _, n := range []string{"daepulse-upgrader-linux-arm64", "daepulse-first-install-linux-arm64"} {
+		checkHelperELF(n, f[n], commit)
+	}
+}
+
+// validateMaterial13Offline performs all release/material content checks
+// without Git or a repo checkout: signed manifest/journal consistency and
+// checksums, both panel ELFs static/arch/buildinfo/web embed validation, and
+// both static arm64 helper ELF provenance checks. Script git-blob identity is
+// impossible offline; the signed F.files[5] SHA/size/path/mode/scope binding is
+// enforced by upgrade.VerifyRelease13*.
+func validateMaterial13Offline(f files, tag, commit string) {
+	validateMaterialFields(f, tag, commit)
 	for _, n := range []string{"daepulse-upgrader-linux-arm64", "daepulse-first-install-linux-arm64"} {
 		checkHelperELF(n, f[n], commit)
 	}
@@ -154,6 +168,22 @@ func verifyRelease13Production(f files, tag, commit string) {
 	validateMaterial13(f, tag, commit)
 }
 
+// verifyRelease13WithKeysOffline verifies the exact 13-file mt6000-material set
+// with explicit trust anchors and performs only repo-free content validation.
+func verifyRelease13WithKeysOffline(prod, rec []ed25519.PublicKey, f files, tag, commit string) {
+	_, err := upgrade.VerifyRelease13WithKeys(prod, rec, f, tag, commit)
+	done(err)
+	validateMaterial13Offline(f, tag, commit)
+}
+
+// verifyRelease13Offline verifies the exact 13-file mt6000-material set using
+// the embedded production anchors without invoking git or reading .git.
+func verifyRelease13Offline(f files, tag, commit string) {
+	_, err := upgrade.VerifyRelease13(f, tag, commit)
+	done(err)
+	validateMaterial13Offline(f, tag, commit)
+}
+
 func build8From(f files) files {
 	out := files{}
 	for _, n := range buildNames13 {
@@ -175,7 +205,7 @@ func fPayloadsFrom(f files) map[string][]byte {
 	return out
 }
 
-func fetchArtifact13(commit string) files {
+func fetchArtifact13(tag, commit string) files {
 	env := os.Getenv
 	run, attempt, id, digest := env("BUILD_RUN_ID"), env("BUILD_RUN_ATTEMPT"), env("ARTIFACT_ID"), env("BUNDLE_SHA256")
 	var a struct {
@@ -191,6 +221,7 @@ func fetchArtifact13(commit string) files {
 	get(path, &a)
 	artifactIdentity(run, attempt, id, digest, a.ID, a.Run.ID, a.Name, a.Digest)
 	check(!a.Expired && a.Run.Head == commit, "artifact run")
+	verifyBuildRun(a.Run.ID, tag, commit)
 	return unpack13(gh(artifactLimit13, "api", api+path+"/zip"), digest)
 }
 
@@ -202,7 +233,7 @@ func prepare13(dir, receiptOut, tag, commit string, validateBuild func(files, st
 	absReceipt := must(filepath.Abs(receiptOut))
 	check(filepath.Dir(absReceipt) != absDir, "receipt must be outside release set")
 	check(!slices.Contains(names13, filepath.Base(absReceipt)), "receipt name conflicts with release asset")
-	f := fetchArtifact13(commit)
+	f := fetchArtifact13(tag, commit)
 	validateBuild(f, tag, commit)
 	done(os.Mkdir(dir, 0700))
 	for k, b := range f {
@@ -580,8 +611,14 @@ func verifyDeviceMaterialData(f13 files, rawReceipt []byte, verifyAll func(files
 	return nil
 }
 
+// deviceMaterialVerifier is the default repo-free verifier used by the device
+// bootstrap entry. Tests may substitute a temporary anchor verifier; production
+// always uses the embedded production anchors via verifyRelease13Offline.
+var deviceMaterialVerifier = verifyRelease13Offline
+
 // verifyDeviceMaterial13 is the device bootstrap verification entry: the
-// directory must contain the exact 13 release assets plus receipt.json.
+// directory must contain the exact 13 release assets plus receipt.json. It is
+// strictly offline and never invokes git or reads a Git repository.
 func verifyDeviceMaterial13(dir string) {
 	st := must(os.Lstat(dir))
 	check(st.IsDir(), "material directory")
@@ -601,6 +638,6 @@ func verifyDeviceMaterial13(dir string) {
 		check(max > 0, "material unexpected file")
 		f13[n] = file(p, max)
 	}
-	done(verifyDeviceMaterialData(f13, rawReceipt, verifyRelease13Production))
+	done(verifyDeviceMaterialData(f13, rawReceipt, deviceMaterialVerifier))
 	fmt.Printf("verified-material-13 %s\n", hash(rawReceipt))
 }

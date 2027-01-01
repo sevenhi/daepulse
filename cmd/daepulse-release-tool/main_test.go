@@ -223,6 +223,31 @@ func TestLegacyWriteEntrypointsDisabled(t *testing.T) {
 	}
 }
 
+// Legacy 4/5-file sign-offline write entrypoint is closed: reject before any
+// seed read, file write or network call.
+func TestLegacySignOfflineDisabled(t *testing.T) {
+	calls := 0
+	original := gh
+	defer func() { gh = original }()
+	gh = func(int64, ...string) []byte {
+		calls++
+		panic("unexpected gh in disabled sign-offline")
+	}
+	dir := t.TempDir()
+	seed := filepath.Join(t.TempDir(), "seed")
+	pub := filepath.Join(t.TempDir(), "pub")
+	e := func() (e any) {
+		defer func() { e = recover() }()
+		dispatch([]string{"sign-offline", dir, "v1.2.3", strings.Repeat("a", 40), seed, pub})
+		return nil
+	}()
+	check(fmt.Sprint(e) == "legacy sign-offline disabled", "disabled sign-offline")
+	check(calls == 0, "network call in disabled sign-offline")
+	entries, err := os.ReadDir(dir)
+	done(err)
+	check(len(entries) == 0, "sign-offline wrote output")
+}
+
 func TestFinalize13EventGate(t *testing.T) {
 	for k, v := range map[string]string{
 		"GITHUB_EVENT_NAME":  "push",
@@ -254,6 +279,20 @@ func TestRootSymlinkRejected(t *testing.T) {
 	reject(t, "verify-root-symlink", "release directory", func() {
 		dispatch([]string{"verify-release-13", link, "v1.2.3", strings.Repeat("a", 40)})
 	})
+}
+
+func TestPaginatedAssetsSingleEmptyPage(t *testing.T) {
+	old := gh
+	defer func() { gh = old }()
+	var path string
+	gh = func(_ int64, args ...string) []byte {
+		path = args[len(args)-1]
+		return []byte(`[[]]`)
+	}
+	if got := paginatedAssets(42); got != nil {
+		t.Fatalf("single empty asset page must return nil, got %#v", got)
+	}
+	check(path == api+"/releases/42/assets?per_page=100", "asset pagination path")
 }
 
 func TestSnapshotPaginatesAssets(t *testing.T) {

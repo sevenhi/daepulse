@@ -184,6 +184,22 @@ func verify13Fixture(fx *toolFixture13) func(files, string, string) {
 
 func noopValidate(files, string, string) {}
 
+func TestDefaultHelperELFFileValidation(t *testing.T) {
+	fx := toolFixture(t)
+	// Default helper checks must reject non-ELF/fake helper payloads for both
+	// required helper asset names and unknown helper names (no default allow).
+	for _, name := range []string{"daepulse-upgrader-linux-arm64", "daepulse-first-install-linux-arm64", "unknown-helper"} {
+		var got any
+		func() {
+			defer func() { got = recover() }()
+			checkHelperELF(name, fx.files[name], fx.commit)
+		}()
+		if got == nil {
+			t.Fatalf("checkHelperELF(%q) accepted non-ELF helper", name)
+		}
+	}
+}
+
 func TestBundle13NamesAllowedAndArchive(t *testing.T) {
 	if len(names13) != 13 || len(buildNames13) != 8 || len(returnNames13) != 5 || len(allowed13()) != 13 || len(allowedBuild13()) != 8 || len(allowedReturn13()) != 5 {
 		t.Fatalf("unexpected 8/13 set sizes")
@@ -504,6 +520,40 @@ func (s *gh13State) dispatch(max int64, args ...string) []byte {
 	switch {
 	case path == api+"/actions/artifacts/22":
 		return encode(map[string]any{"id": 22, "name": "release-11-1", "digest": "sha256:" + hash(s.rawZip), "workflow_run": map[string]any{"id": 11, "head_sha": s.commit}})
+	case path == api+"/actions/runs/11":
+		r := map[string]any{
+			"id":          11,
+			"name":        "Offline release",
+			"path":        ".github/workflows/release.yml",
+			"event":       "push",
+			"status":      "completed",
+			"conclusion":  "success",
+			"head_branch": s.tag,
+			"head_sha":    s.commit,
+			"run_attempt": 1,
+			"repository":  map[string]string{"full_name": repo},
+		}
+		switch s.mode {
+		case "run-event":
+			r["event"] = "workflow_dispatch"
+		case "run-branch":
+			r["head_branch"] = "main"
+		case "run-sha":
+			r["head_sha"] = strings.Repeat("b", 40)
+		case "run-status":
+			r["status"] = "in_progress"
+		case "run-conclusion":
+			r["conclusion"] = "failure"
+		case "run-attempt":
+			r["run_attempt"] = 2
+		case "run-path":
+			r["path"] = ".github/workflows/other.yml"
+		case "run-name":
+			r["name"] = "Other workflow"
+		case "run-repo":
+			r["repository"] = map[string]string{"full_name": "fork/daepulse"}
+		}
+		return encode(r)
 	case path == api+"/actions/artifacts/22/zip":
 		return s.rawZip
 	case path == api+"/releases":
@@ -599,6 +649,37 @@ func TestPrepare13AndUploadReturn13Orchestration(t *testing.T) {
 	wantToken := prepareReceipt(fx.tag, fx.commit, 42, hash(fx.rawM), inventoryHash(m8))
 	if token != wantToken {
 		t.Fatal("prepare13 token mismatch")
+	}
+
+	// Source build run record must be exact: workflow identity, tag push
+	// event/head_branch/head_sha, completed success and run_attempt == 1.
+	for mode, want := range map[string]string{
+		"run-event":      "build run tag push",
+		"run-branch":     "build run tag push",
+		"run-sha":        "build run tag push",
+		"run-status":     "build run completion/attempt",
+		"run-conclusion": "build run completion/attempt",
+		"run-attempt":    "build run completion/attempt",
+		"run-path":       "build workflow identity",
+		"run-name":       "build workflow identity",
+		"run-repo":       "build workflow identity",
+	} {
+		t.Run("prepare-"+mode, func(t *testing.T) {
+			bad := &gh13State{mode: mode, fx: fx, tag: fx.tag, commit: fx.commit, rawZip: rawZip}
+			withGH13(t, bad)
+			outDir := filepath.Join(t.TempDir(), "out")
+			receiptFile := filepath.Join(t.TempDir(), "receipt.json")
+			expectPanic(t, want, func() { prepare13(outDir, receiptFile, fx.tag, fx.commit, noopValidate) })
+			if len(bad.posts) != 0 || bad.patches != 0 || bad.draft.ID != 0 {
+				t.Fatalf("prepare13 wrote on bad build run: posts=%v patches=%d draft=%d", bad.posts, bad.patches, bad.draft.ID)
+			}
+			if _, err := os.Stat(outDir); !os.IsNotExist(err) {
+				t.Fatal("prepare13 created output dir on bad build run")
+			}
+			if _, err := os.Stat(receiptFile); !os.IsNotExist(err) {
+				t.Fatal("prepare13 wrote receipt on bad build run")
+			}
+		})
 	}
 
 	// Upload the exact 5 return files once into the same draft.
@@ -948,6 +1029,136 @@ func TestOfflineRelease13(t *testing.T) {
 	if err := verifyDeviceMaterialData(f13, append(bytes.Clone(rawReceipt), ' '), verify13Fixture(&toolFixture13{prodPub: prodPub, recPub: recPub})); err == nil {
 		t.Fatal("device material accepted tampered receipt")
 	}
+
+	t.Run("offline-device-no-git", func(t *testing.T) {
+		oldVerifier := deviceMaterialVerifier
+		deviceMaterialVerifier = func(f files, tag, commit string) {
+			verifyRelease13WithKeysOffline([]ed25519.PublicKey{prodPub}, []ed25519.PublicKey{recPub}, f, tag, commit)
+		}
+		defer func() { deviceMaterialVerifier = oldVerifier }()
+		outside := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(outside, "cwd"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		t.Chdir(filepath.Join(outside, "cwd"))
+		emptyPath := filepath.Join(outside, "empty-path")
+		if err := os.MkdirAll(emptyPath, 0700); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", emptyPath)
+
+		setupMaterial := func(t *testing.T, content files) string {
+			t.Helper()
+			dir := filepath.Join(t.TempDir(), "material")
+			if err := os.Mkdir(dir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			writeFiles(t, dir, content)
+			write(filepath.Join(dir, upgrade.FirstInstallReceiptName), rawReceipt)
+			return dir
+		}
+		runOffline := func(t *testing.T, dir string) {
+			t.Helper()
+			dispatch([]string{"verify-device-material-13", dir})
+			entries, err := os.ReadDir(dir)
+			done(err)
+			check(len(entries) == len(names13)+1, "offline verifier mutated material")
+			gotReceipt := file(filepath.Join(dir, upgrade.FirstInstallReceiptName), 64<<10)
+			check(bytes.Equal(gotReceipt, rawReceipt), "offline verifier mutated receipt")
+		}
+		rejectOffline := func(t *testing.T, want, dir string) {
+			t.Helper()
+			var got any
+			func() {
+				defer func() { got = recover() }()
+				dispatch([]string{"verify-device-material-13", dir})
+			}()
+			if got == nil || fmt.Sprint(got) != want {
+				t.Fatalf("want %q got %v", want, got)
+			}
+		}
+		resignF := func(t *testing.T, mutate func(*upgrade.FirstInstallManifest)) files {
+			t.Helper()
+			var doc upgrade.FirstInstallManifest
+			done(json.Unmarshal(f13[upgrade.FirstInstallManifestName], &doc))
+			mutate(&doc)
+			raw, err := json.Marshal(doc)
+			done(err)
+			sig, err := upgrade.SignFirstInstallRaw(prodPriv, raw)
+			done(err)
+			m := files{}
+			for k, v := range f13 {
+				m[k] = bytes.Clone(v)
+			}
+			m[upgrade.FirstInstallManifestName] = raw
+			m[upgrade.FirstInstallSignatureName] = sig
+			return m
+		}
+
+		posDir := setupMaterial(t, f13)
+		runOffline(t, posDir)
+
+		badReceipt := setupMaterial(t, f13)
+		done(os.WriteFile(filepath.Join(badReceipt, upgrade.FirstInstallReceiptName), append(bytes.Clone(rawReceipt), ' '), 0600))
+		rejectOffline(t, "receipt mismatch", badReceipt)
+
+		missingReceipt := setupMaterial(t, f13)
+		done(os.Remove(filepath.Join(missingReceipt, upgrade.FirstInstallReceiptName)))
+		rejectOffline(t, "material file count", missingReceipt)
+
+		missingAsset := setupMaterial(t, f13)
+		done(os.Remove(filepath.Join(missingAsset, upgrade.RecoveryAuthName)))
+		rejectOffline(t, "material file count", missingAsset)
+
+		extraFile := setupMaterial(t, f13)
+		done(os.WriteFile(filepath.Join(extraFile, "extra.bin"), []byte("x"), 0600))
+		rejectOffline(t, "material file count", extraFile)
+
+		tamperedAsset := setupMaterial(t, f13)
+		done(os.WriteFile(filepath.Join(tamperedAsset, "daepulse-upgrader.init"), append(bytes.Clone(f13["daepulse-upgrader.init"]), 'x'), 0600))
+		rejectOffline(t, "invalid first-install manifest", tamperedAsset)
+
+		tamperedPanel := setupMaterial(t, f13)
+		panelTampered := bytes.Clone(f13["daepulse-linux-arm64"])
+		panelTampered[len(panelTampered)-1] ^= 1
+		done(os.WriteFile(filepath.Join(tamperedPanel, "daepulse-linux-arm64"), panelTampered, 0600))
+		rejectOffline(t, "invalid first-install manifest", tamperedPanel)
+
+		wrongPath := resignF(t, func(doc *upgrade.FirstInstallManifest) {
+			for i := range doc.Files {
+				if doc.Files[i].Name == "daepulse-linux-arm64" {
+					doc.Files[i].TargetPath = "/usr/bin/daepulse-wrong"
+				}
+			}
+		})
+		rejectOffline(t, "invalid first-install manifest", setupMaterial(t, wrongPath))
+
+		wrongMode := resignF(t, func(doc *upgrade.FirstInstallManifest) {
+			for i := range doc.Files {
+				if doc.Files[i].Name == "daepulse-linux-arm64" {
+					doc.Files[i].Mode = "0777"
+				}
+			}
+		})
+		rejectOffline(t, "invalid first-install manifest", setupMaterial(t, wrongMode))
+
+		symlinkFile := setupMaterial(t, f13)
+		realScript := filepath.Join(outside, "real-script")
+		done(os.WriteFile(realScript, f13["mt6000-first-install"], 0600))
+		done(os.Remove(filepath.Join(symlinkFile, "mt6000-first-install")))
+		done(os.Symlink(realScript, filepath.Join(symlinkFile, "mt6000-first-install")))
+		rejectOffline(t, "regular files only", symlinkFile)
+
+		symlinkReceipt := setupMaterial(t, f13)
+		done(os.Remove(filepath.Join(symlinkReceipt, upgrade.FirstInstallReceiptName)))
+		done(os.Symlink(filepath.Join(posDir, upgrade.FirstInstallReceiptName), filepath.Join(symlinkReceipt, upgrade.FirstInstallReceiptName)))
+		rejectOffline(t, "regular files only", symlinkReceipt)
+
+		rootDir := setupMaterial(t, f13)
+		rootLink := filepath.Join(t.TempDir(), "material-link")
+		done(os.Symlink(rootDir, rootLink))
+		rejectOffline(t, "material directory", rootLink)
+	})
 
 	// Helper ELF static/provenance rejection tests on real built helpers.
 	for _, n := range []string{"daepulse-upgrader-linux-arm64", "daepulse-first-install-linux-arm64"} {

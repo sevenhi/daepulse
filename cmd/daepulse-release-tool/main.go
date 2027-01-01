@@ -196,6 +196,11 @@ func generate(dir, tag, commit, id string) {
 }
 func validate(f files, tag, commit string) {
 	source(tag, commit)
+	validateMaterialFields(f, tag, commit)
+}
+func validateMaterialFields(f files, tag, commit string) {
+	check(shaRE.MatchString(commit), "commit")
+	check(tagRE.MatchString(tag), "tag")
 	m := must(upgrade.ParseRelease(f[manifest], tag))
 	check(m.Commit == commit && bytes.Equal(f[sums], checksums(f)), "identity or checksums")
 	for i, a := range m.Assets {
@@ -345,8 +350,9 @@ func dispatch(a []string) {
 		check(prepareReceipt(a[2], a[3], r.ID, hash(f[manifest]), inventoryHash(m)) == a[6], "prepare receipt")
 		fmt.Println("prepare receipt confirmed")
 	case "sign-offline":
-		check(len(a) == 6, "unexpected arguments")
-		write(filepath.Join(a[1], signature), sign(load(a[1], false), a[2], a[3], a[4], file(a[5], 32)))
+		// Legacy 4/5-file offline signature write entry point is closed.
+		// Only read-only historical verification and the 13-asset offline helpers remain.
+		panic("legacy sign-offline disabled")
 	case "verify-release":
 		check(len(a) == 4, "unexpected arguments")
 		verify(load(a[1], true), a[2], a[3])

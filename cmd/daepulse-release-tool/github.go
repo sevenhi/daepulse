@@ -144,6 +144,31 @@ func inventoryWith(r release, a map[string]int64) map[string]assetInfo {
 func artifactIdentity(run, attempt, id, digest string, actualID, actualRun int64, name, actualDigest string) {
 	check(number(id) == actualID && number(run) == actualRun && name == "release-"+run+"-"+attempt && actualDigest == "sha256:"+digest && len(digest) == 64, "artifact identity")
 }
+
+// verifyBuildRun independently checks the source build workflow run record:
+// exact workflow/repository identity, tag push event aligned to tag/commit,
+// completed successfully on the first attempt.
+func verifyBuildRun(runID int64, tag, commit string) {
+	check(runID > 0, "build run identity")
+	var r struct {
+		ID         int64
+		Name, Path string
+		Event      string
+		Status     string
+		Conclusion string
+		HeadBranch string `json:"head_branch"`
+		HeadSHA    string `json:"head_sha"`
+		RunAttempt int64  `json:"run_attempt"`
+		Repository struct {
+			FullName string `json:"full_name"`
+		} `json:"repository"`
+	}
+	get(fmt.Sprintf("/actions/runs/%d", runID), &r)
+	check(r.ID == runID && r.Repository.FullName == repo &&
+		r.Name == "Offline release" && r.Path == ".github/workflows/release.yml", "build workflow identity")
+	check(r.Event == "push" && r.HeadBranch == tag && r.HeadSHA == commit, "build run tag push")
+	check(r.Status == "completed" && r.Conclusion == "success" && r.RunAttempt == 1, "build run completion/attempt")
+}
 func inventoryHash(m map[string]assetInfo) string { return hash(must(json.Marshal(m))) }
 func prepareReceipt(tag, commit string, id int64, manifestHash, inventory string) string {
 	return hash([]byte(fmt.Sprintf("prepare-v1 %s %s %d %s %s", tag, commit, id, manifestHash, inventory)))
