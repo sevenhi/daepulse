@@ -1,0 +1,19 @@
+#!/bin/sh /etc/rc.common
+# Fake daepulse panel for isolated VM harness (START=96, MT6000 respawn 3600 5 5).
+
+USE_PROCD=1
+START=96
+STOP=10
+
+VAULT="/overlay/daepulse-vm/vault"
+PANEL="$VAULT/panel"
+
+start_service() {
+	mkdir -p "$VAULT"
+	procd_open_instance "daepulse"
+	procd_set_param command "$PANEL" --serve --dir="$VAULT" --addr="127.0.0.1:8765"
+	procd_set_param respawn 3600 5 5
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	procd_close_instance
+}

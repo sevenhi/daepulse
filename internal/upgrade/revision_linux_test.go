@@ -3,6 +3,7 @@ package upgrade
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http/httptest"
 	"os"
 	"os/exec"
@@ -61,7 +62,7 @@ func TestAckProcess(t *testing.T) {
 		os.Stdin.Read(b[:])
 		return
 	}
-	if _, e := v.lock(); e != busy {
+	if _, e := v.lock(); !errors.Is(e, busy) {
 		t.Fatal("parent must own lock")
 	}
 	if _, e = m.acknowledge(req.Ack); e != nil {

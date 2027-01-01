@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"strings"
@@ -15,6 +16,26 @@ import (
 
 var denied = errors.New("unsafe upgrade operation")
 var busy = errors.New("upgrade in progress")
+
+// ErrVaultLockBusy marks PURE vault lock contention (flock could not be
+// acquired). Lease expiry, cross-domain conflicts, precondition denials and
+// timeouts never carry ErrVaultLockBusy, so callers can distinguish pure lock
+// contention with errors.Is(err, ErrVaultLockBusy).
+var ErrVaultLockBusy = errors.New("vault lock busy")
+
+// vaultLockBusyError wraps ErrVaultLockBusy while keeping `errors.Is(err, busy)`
+// true for legacy in-process callers.
+type vaultLockBusyError struct{}
+
+func (vaultLockBusyError) Error() string        { return busy.Error() }
+func (vaultLockBusyError) Is(target error) bool { return target == ErrVaultLockBusy || target == busy }
+
+var vaultLockBusy = vaultLockBusyError{}
+
+// flockNb is injectable for unit tests of non-EWOULDBLOCK flock failures.
+var flockNb = func(fd int, mode int) error {
+	return syscall.Flock(fd, mode|syscall.LOCK_NB)
+}
 
 func randomID() string { var b [16]byte; rand.Read(b[:]); return hex.EncodeToString(b[:]) }
 
@@ -67,7 +88,7 @@ func (v *vault) fd() int { return int(v.dir.Fd()) }
 func (v *vault) open(name string, flags int, mode uint32) (*os.File, fileID, error) {
 	var d, s syscall.Stat_t
 	info, e := os.Lstat(v.dir.Name())
-	if e != nil || !info.IsDir() || syscall.Fstat(v.fd(), &d) != nil || d.Mode&0777 != 0700 || d.Uid != uint32(os.Geteuid()) || info.Sys().(*syscall.Stat_t).Ino != d.Ino || info.Sys().(*syscall.Stat_t).Dev != v.dev || !safeName.MatchString(name) || strings.Contains(name, "..") {
+	if e != nil || !info.IsDir() || syscall.Fstat(v.fd(), &d) != nil || !vaultDirPerm(d) || info.Sys().(*syscall.Stat_t).Ino != d.Ino || info.Sys().(*syscall.Stat_t).Dev != v.dev || !safeName.MatchString(name) || strings.Contains(name, "..") {
 		return nil, fileID{}, denied
 	}
 	fd, e := syscall.Openat(v.fd(), name, flags|syscall.O_CLOEXEC|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, mode)
@@ -92,9 +113,19 @@ func (v *vault) acquire(mode int) (*os.File, error) {
 	if e != nil {
 		return nil, e
 	}
-	if syscall.Flock(int(f.Fd()), mode|syscall.LOCK_NB) != nil {
+	if ferr := flockNb(int(f.Fd()), mode); ferr != nil {
 		f.Close()
-		return nil, busy
+		// ONLY contention errors (EWOULDBLOCK/EAGAIN) are classified as pure
+		// lock-busy retryable errors; EBADF/EINVAL/ENOLCK/EIO etc. return the
+		// raw syscall error so callers never retry them as lock busy.
+		if errors.Is(ferr, syscall.EWOULDBLOCK) || errors.Is(ferr, syscall.EAGAIN) {
+			return nil, vaultLockBusy
+		}
+		return nil, ferr
+	}
+	if e := lockSafetyCheck(f, v.dir); e != nil {
+		f.Close()
+		return nil, e
 	}
 	// Reopen with NOFOLLOW after flock to compare the directory entry.
 	g, now, e := v.open(lockName, 0, 0600)
@@ -146,14 +177,15 @@ func (v *vault) remove(name string, id fileID, mode uint32) error {
 	if got != id || name == lockName || syscall.Unlinkat(v.fd(), name) != nil {
 		return denied
 	}
-	return v.dir.Sync()
+	return syncAfterDirChange(v.dir)
 }
 
 // This deadline is published before preparing and remains readable through
 // every subsequent state/witness transition, including the final rename.
 type deadlineRecord struct {
-	Nonce string
-	Until time.Time
+	Nonce  string
+	Until  time.Time
+	BootID string `json:",omitempty"`
 }
 
 const deadlineName = "job-deadline"
@@ -166,19 +198,90 @@ func (v *vault) deadline() (deadlineRecord, error) {
 	}
 	return d, nil
 }
+
+// leaseBoot returns the boot_id domain bound to s's persisted lease deadline.
+// Empty (untrusted domain) unless the durable job-deadline record matches BOTH
+// s.Nonce AND s.BootUntil exactly and carries a non-empty BootID. Matching only
+// Nonce would wrongly bind a new boot's BootID (already renamed into
+// job-deadline before a crash) to an old state's pre-crash Until value.
+func (v *vault) leaseBoot(s record) string {
+	if nowBootID() == "" {
+		return ""
+	}
+	d, err := v.deadline()
+	return leaseBootDomain(d, err == nil, s)
+}
+
+// leaseBootDomain enforces strong (Nonce, Until) <-> BootID binding: a deadline
+// record proves the clock domain of an in-memory BootUntil only when Nonce and
+// Until are both identical. Any mismatch (interrupted rebind that wrote the new
+// deadline file before persisting the new state record) returns "" so callers
+// treat the domain as torn/cross-domain and never compare old Until against
+// the new BootID's CLOCK_BOOTTIME values.
+func leaseBootDomain(d deadlineRecord, ok bool, s record) string {
+	if !ok || d.Nonce != s.Nonce || !d.Until.Equal(s.BootUntil) {
+		return ""
+	}
+	return d.BootID
+}
+
+// rebindDeadline re-anchors the persisted lease deadline to the current boot's
+// monotonic clock. It validates monotonic clock health with a single read
+// BEFORE creating any file so a clock fault produces zero disk writes. It
+// atomically replaces job-deadline and updates s.BootUntil in memory; the
+// caller persists state under the same lock so (Nonce, Until) <-> BootID become
+// consistent once published. If a crash happens between the deadline rename
+// and state persist, leaseBoot's strict Nonce+Until check detects the torn
+// state and triggers a fresh rebind instead of mixing old Until with new BootID.
+func (v *vault) rebindDeadline(s *record, until time.Time) error {
+	bid := nowBootID()
+	if bid != "" {
+		// Stateless single clock sample before creating any file: on clock
+		// fault refuse with ErrMonoClockRead and zero disk writes. An explicit
+		// past Until (deadline-inversion test injection) is still valid to
+		// persist, but must be non-zero and sampled with a healthy clock.
+		if _, err := sampleMonoNow(); err != nil {
+			return err
+		}
+		if until.IsZero() {
+			return ErrMonoClockRead
+		}
+	}
+	d := deadlineRecord{s.Nonce, until, bid}
+	raw, _ := json.Marshal(d)
+	tmp := "deadline-" + randomID()
+	if _, err := v.create(tmp, raw, 0600); err != nil {
+		return err
+	}
+	if syscall.Renameat(v.fd(), tmp, v.fd(), deadlineName) != nil || syncAfterDirChange(v.dir) != nil {
+		return denied
+	}
+	s.BootUntil = until
+	return nil
+}
+
 func (v *vault) save(s record) error {
 	return v.saveWithClock(s, nil)
 }
 func (v *vault) saveWithClock(s record, now func() time.Time) error {
+	// Stateless pre-write clock health check (no package-level latch/depth):
+	// on CLOCK_BOOTTIME read failure refuse BEFORE creating tmp state or
+	// pending marker files so zero filesystem changes occur. Untagged
+	// builds (nowBootID()=="") skip this guard entirely.
+	if s.Phase != idle && nowBootID() != "" {
+		if _, err := sampleMonoNow(); err != nil {
+			return err
+		}
+	}
 	if s.Phase == preparing {
-		d := deadlineRecord{s.Nonce, s.BootUntil}
+		d := deadlineRecord{s.Nonce, s.BootUntil, nowBootID()}
 		if prev, e := v.deadline(); e != nil || prev.Nonce != s.Nonce {
 			raw, _ := json.Marshal(d)
 			tmp := "deadline-" + randomID()
 			if _, e := v.create(tmp, raw, 0600); e != nil {
 				return e
 			}
-			if syscall.Renameat(v.fd(), tmp, v.fd(), deadlineName) != nil || v.dir.Sync() != nil {
+			if syscall.Renameat(v.fd(), tmp, v.fd(), deadlineName) != nil || syncAfterDirChange(v.dir) != nil {
 				return denied
 			}
 		} else if !prev.Until.Equal(d.Until) {
@@ -212,7 +315,7 @@ func (v *vault) saveWithClock(s record, now func() time.Time) error {
 	if v.syncFault != nil && v.syncFault(s.Phase) != nil {
 		return denied
 	}
-	if e = v.dir.Sync(); e != nil {
+	if e = syncAfterDirChange(v.dir); e != nil {
 		return e
 	}
 	if _, e = v.pin.WriteAt(witness(id, raw), 0); e != nil {
@@ -238,8 +341,35 @@ func (v *vault) saveWithClock(s record, now func() time.Time) error {
 	// Sync can outlast the job even if the watchdog has not polled.
 	// Check the original deadline last, after all blocking verification.
 	// Initialization and closed recovery states need no admission clock.
-	if s.Phase != idle && s.Phase.open() && (now == nil || v.sealed(s) || !now().Before(s.BootUntil)) {
-		return denied
+	// On clock read failure or torn/cross-domain deadline we refuse publication
+	// (return non-nil error) WITHOUT unlinking pending and without rewriting
+	// state/deadline files.
+	if nowBootID() == "" {
+		// Untagged path: exact legacy condition (nowBootID()=="" inside
+		// bootLeaseExpired makes this identical to !now().Before(BootUntil)).
+		if s.Phase != idle && s.Phase.open() && (now == nil || v.sealed(s) || bootLeaseExpired(now(), v.leaseBoot(s), s.BootUntil)) {
+			return denied
+		}
+	} else if s.Phase != idle && s.Phase.open() {
+		if v.sealed(s) {
+			return denied
+		}
+		// Stateless FRESH checkpoint sample (never reuse a frozen or outer
+		// clock value after blocking fsync work): on clock read failure return
+		// ErrMonoClockRead without unlinking pending or advancing state.
+		// Cross-boot/torn domains refuse publication here and are handled by
+		// recover() rebind under lock. Untagged path above is unchanged.
+		freshNow, err := sampleMonoNow()
+		if err != nil {
+			return fmt.Errorf("%w (saveWithClock publish check)", err)
+		}
+		lb := v.leaseBoot(s)
+		if crossBoot, _ := leaseCrossDomain(lb); crossBoot {
+			return denied
+		}
+		if !freshNow.Before(s.BootUntil) {
+			return denied
+		}
 	}
 	return syscall.Unlinkat(v.fd(), pending)
 }

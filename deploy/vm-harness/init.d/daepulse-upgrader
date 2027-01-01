@@ -1,0 +1,27 @@
+#!/bin/sh /etc/rc.common
+# VM-only procd service for daepulse-upgrader (built with daepulse_vm_harness).
+# START=95 (before S96 panel). STOP=11 (after S96 panel shutdown, before dae).
+
+USE_PROCD=1
+START=95
+STOP=11
+
+BIN="/usr/libexec/daepulse-upgrader"
+VAULT="/overlay/daepulse-vm/vault"
+
+start_service() {
+	mkdir -p "$VAULT"
+	chmod 0700 "$VAULT"
+	procd_open_instance "daepulse-upgrader"
+	procd_set_param command /usr/libexec/daepulse-upgrader-svc
+	procd_set_param respawn 300 5 3
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	procd_close_instance
+}
+
+# Synchronous foreground boot(): S95 runs boot-recover and returns.
+# A terminal or idle state exits 0 immediately so procd never respawns.
+boot() {
+	"$BIN" --mode=boot-recover --dir="$VAULT" --timeout-sec=60
+}

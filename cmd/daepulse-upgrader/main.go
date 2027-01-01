@@ -4,8 +4,6 @@ package main
 
 import (
 	"errors"
-	"fmt"
-	"os"
 	"strings"
 )
 
@@ -70,9 +68,3 @@ func production(args []string) error {
 	return dispatch(args, nil)
 }
 
-func main() {
-	if err := production(os.Args[1:]); err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		os.Exit(1)
-	}
-}

@@ -1,0 +1,62 @@
+#!/bin/sh
+# procd-managed wrapper for daepulse-upgrader S95 service (VM harness).
+# Normal terminal completion (rc=0 after strict file + parent-dir fsync inside
+# --mode=run) deletes/stops this procd instance via ubus BEFORE wrapper exits.
+# The ubus delete result (exit code AND stderr) is explicitly checked and logged:
+# - Success: instance is removed from procd supervision -> zero respawn. Wrapper
+#   sleeps briefly so procd finishes deletion, then exits 0.
+# - Failure (non-zero rc or error output): NEVER silently exit 0. Retry up to
+#   UBUS_DELETE_MAX_ATTEMPTS times; if still failing, log to stderr (logread via
+#   procd stdout/stderr capture) and exit with non-zero status (77, or 125 if the
+#   last ubus rc was already 0 despite error output) so procd's respawn 300 5 3
+#   treats this as abnormal termination rather than a clean terminal stop.
+# Abnormal non-zero exit from upgrader itself (e.g. SIGKILL -> 137, timeout -> 1)
+# returns that non-zero status so procd restarts it.
+
+BIN="${DAEPULSE_SVC_BIN:-/usr/libexec/daepulse-upgrader}"
+VAULT="${DAEPULSE_SVC_VAULT:-/overlay/daepulse-vm/vault}"
+INSTANCE="daepulse-upgrader"
+SERVICE="daepulse-upgrader"
+UBUS_BIN="${DAEPULSE_UBUS_BIN:-ubus}"
+UBUS_DELETE_MAX_ATTEMPTS="${DAEPULSE_UBUS_DELETE_MAX_ATTEMPTS:-3}"
+
+log_err() {
+	logger -t daepulse-upgrader-svc "$*" 2>/dev/null || true
+	echo "daepulse-upgrader-svc: $*" >&2
+}
+
+"$BIN" --mode=run --dir="$VAULT" --timeout-sec=60
+rc=$?
+
+if [ "$rc" -ne 0 ]; then
+	exit "$rc"
+fi
+
+attempt=1
+last_ubus_rc=1
+while [ "$attempt" -le "$UBUS_DELETE_MAX_ATTEMPTS" ]; do
+	ubus_err="$("$UBUS_BIN" call service delete '{"name":"'"$SERVICE"'","instance":"'"$INSTANCE"'"}' 2>&1 >/dev/null)"
+	ubus_rc=$?
+	last_ubus_rc=$ubus_rc
+	if [ "$ubus_rc" -ne 0 ] || [ -n "$ubus_err" ]; then
+		log_err "ubus service delete attempt ${attempt}/${UBUS_DELETE_MAX_ATTEMPTS} failed: rc=${ubus_rc} stderr=${ubus_err}"
+		attempt=$((attempt + 1))
+		[ "$attempt" -le "$UBUS_DELETE_MAX_ATTEMPTS" ] && sleep 1
+		continue
+	fi
+	# ubus returned 0 with no error output: instance deletion requested.
+	sleep 2
+	exit 0
+done
+
+# All attempts failed: fail closed with non-zero exit so procd does NOT treat
+# this as a clean exit-0 (and does not silently mask a stuck instance).
+log_err "ubus service delete FAILED after ${UBUS_DELETE_MAX_ATTEMPTS} attempts (last_rc=${last_ubus_rc}); exiting non-zero to avoid silent normal-exit"
+if [ "$last_ubus_rc" -ne 0 ]; then
+	# Map to non-zero deterministic code (preserve small non-zero codes, else 77).
+	case "$last_ubus_rc" in
+		[1-9]|[1-9][0-9]) exit "$last_ubus_rc" ;;
+		*) exit 77 ;;
+	esac
+fi
+exit 77
