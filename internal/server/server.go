@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log"
 	"net/http"
 	"path"
 	"sort"
@@ -32,21 +33,34 @@ import (
 const Version = "0.3.1"
 
 type Server struct {
-	cfg       *config.Config
-	store     *state.Store
-	dae       *dae.Client
-	devices   *devices.Resolver
-	telemetry *telemetry.Adapter
-	quality   *quality.Manager
-	subs      *subscriptions.Manager
-	studio    *studio.Service
-	updates   systemUpdatesProvider
-	distFS    fs.FS
-	mux       *http.ServeMux
-	setupMu   sync.Mutex
-	tickMu    sync.Mutex
-	tickAt    time.Time
-	tickFrame []byte
+	cfg           *config.Config
+	store         *state.Store
+	dae           *dae.Client
+	devices       *devices.Resolver
+	telemetry     *telemetry.Adapter
+	quality       *quality.Manager
+	subs          *subscriptions.Manager
+	studio        *studio.Service
+	updates       systemUpdatesProvider
+	distFS        fs.FS
+	mux           *http.ServeMux
+	setupMu       sync.Mutex
+	tickMu        sync.Mutex
+	tickAt        time.Time
+	tickFrame     []byte
+	writersMu     sync.Mutex
+	writersClosed bool
+	drainDone     chan struct{}
+	drainErr      error
+	drainTimeout  time.Duration
+	drainTestHook func(ctx context.Context) // test-only hook run inside supervised drain worker
+	drainStopFns  []func()                  // test-only extra parallel Stop() jobs
+	sseCancel     context.CancelFunc
+	sseLoopCtx    context.Context
+	sseWg         sync.WaitGroup
+	inflightWg    sync.WaitGroup
+	manualMu      sync.Mutex
+	manualWg      sync.WaitGroup
 }
 
 func New(cfg *config.Config, st *state.Store, distFS fs.FS) *Server {
@@ -159,21 +173,204 @@ func (s *Server) DaeClient() *dae.Client { return s.dae }
 
 // Close gracefully stops background quality scheduler, subscriptions loop, and active probe runs.
 func (s *Server) Close() {
-	if s.quality != nil {
-		s.quality.Stop()
-	}
-	if s.subs != nil {
-		s.subs.Stop()
-	}
-	if s.studio != nil {
-		s.studio.Stop()
-	}
-	if s.telemetry != nil {
-		s.telemetry.Stop()
+	if err := s.DrainWriters(context.Background()); err != nil {
+		log.Printf("drain writers on close: %v", err)
 	}
 }
 
-func (s *Server) Handler() http.Handler { return s.mux }
+// DrainWriters blocks new business writes, cancels SSE streams and drains all
+// background writers. Concurrent and repeated callers all block on the shared
+// drainDone channel and ALL receive the SAME drain error (or nil on clean exit).
+func (s *Server) DrainWriters(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	s.writersMu.Lock()
+	if !s.writersClosed {
+		s.writersClosed = true
+		if s.sseCancel != nil {
+			s.sseCancel()
+		}
+		s.drainDone = make(chan struct{})
+		done := s.drainDone
+		go s.runDrain(done)
+	}
+	done := s.drainDone
+	s.writersMu.Unlock()
+
+	// Respect caller ctx cancellation/deadline as well as shared drain completion.
+	// drainErr is written before close(done), so the done branch observes it safely.
+	select {
+	case <-done:
+		return s.drainErr
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (s *Server) runDrain(done chan struct{}) {
+	// Order matters: close(done) AFTER s.drainErr assignment via defer LIFO.
+	defer close(done)
+	timeout := s.drainTimeout
+	if timeout <= 0 {
+		timeout = 30 * time.Second
+	}
+	dctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+
+	// Run quality drain and each manager Stop() in its OWN parallel goroutine so
+	// a permanently blocking Stop() never delays other managers from starting or
+	// finishing their Stop(). All workers report to a buffered channel (cap N)
+	// and runDrain selects on allJobsDone vs shared dctx timeout. If one worker
+	// hangs forever, runDrain still closes(done) after dctx timeout; any stuck
+	// worker goroutine remains resident in background, which is documented and
+	// acceptable in that exceptional timeout path.
+	var jobs []func() error
+	jobs = append(jobs, func() error {
+		if s.quality != nil {
+			return s.quality.DrainWriters(dctx)
+		}
+		return nil
+	})
+	jobs = append(jobs, func() error {
+		if s.subs != nil {
+			s.subs.Stop()
+		}
+		return nil
+	})
+	jobs = append(jobs, func() error {
+		if s.studio != nil {
+			s.studio.Stop()
+		}
+		return nil
+	})
+	jobs = append(jobs, func() error {
+		if s.telemetry != nil {
+			s.telemetry.Stop()
+		}
+		return nil
+	})
+	for _, fn := range s.drainStopFns {
+		f := fn
+		jobs = append(jobs, func() error { f(); return nil })
+	}
+	if s.drainTestHook != nil {
+		hook := s.drainTestHook
+		jobs = append(jobs, func() error { hook(dctx); return nil })
+	}
+	var jobMu sync.Mutex
+	var jobErrs []error
+	var jobsWg sync.WaitGroup
+	for _, j := range jobs {
+		jobsWg.Add(1)
+		go func(run func() error) {
+			defer jobsWg.Done()
+			err := run()
+			if err != nil {
+				jobMu.Lock()
+				jobErrs = append(jobErrs, err)
+				jobMu.Unlock()
+			}
+		}(j)
+	}
+	workDone := make(chan struct{})
+	go func() {
+		jobsWg.Wait()
+		close(workDone)
+	}()
+
+	wgDone := make(chan struct{})
+	go func() {
+		s.manualWg.Wait()
+		s.inflightWg.Wait()
+		s.sseWg.Wait()
+		close(wgDone)
+	}()
+
+	var firstErr error
+	keep := func(err error) {
+		if err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	remaining := 2
+	for remaining > 0 {
+		select {
+		case <-workDone:
+			// jobsWg.Wait happened-before close(workDone), so jobErrs is visible.
+			for _, jerr := range jobErrs {
+				keep(jerr)
+			}
+			workDone = nil
+			remaining--
+		case <-wgDone:
+			wgDone = nil
+			remaining--
+		case <-dctx.Done():
+			keep(dctx.Err())
+			remaining = 0
+		}
+	}
+	s.drainErr = firstErr
+}
+
+func (s *Server) Handler() http.Handler { return s.writerGateMiddleware(s.mux) }
+
+// isAdminRoute returns true for routes protected by requireAdmin (or upgrade
+// admin endpoints) so anonymous requests on them must get 401 before 503.
+func (s *Server) isAdminRoute(r *http.Request) bool {
+	if strings.HasPrefix(r.URL.Path, upgradePath+"/") {
+		return true
+	}
+	// RequireAdmin handlers check auth.IsAuthorized; test whether caller is admin
+	// is done at call site, so classify non-GET non-public mutation routes.
+	st := s.store.Snapshot()
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		// Allow unauthenticated public POST routes (login/setup) to keep normal semantics.
+		switch r.URL.Path {
+		case "/api/auth/login", "/api/auth/token", "/api/auth/logout", "/api/setup", "/api/auth/setup", "/api/auth/password", "/api/settings/password":
+			return false
+		}
+		// All other POST/PUT/PATCH/DELETE endpoints in panel are admin-only.
+		return !auth.IsAuthorized(r, st, s.cfg.Auth.AdminToken)
+	}
+	return false
+}
+
+// writerGateMiddleware blocks non-GET/HEAD requests once DrainWriters begins,
+// but ALWAYS checks anonymous authorization FIRST so anonymous callers get
+// 401 and never learn drained state via an early 503. In-flight non-SSE
+// requests are also tracked in inflightWg for full drain completion.
+func (s *Server) writerGateMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			s.writersMu.Lock()
+			closed := s.writersClosed
+			if !closed {
+				s.inflightWg.Add(1)
+			}
+			s.writersMu.Unlock()
+			if closed {
+				// lan_open grants local network access to normal admin routes,
+				// NEVER upgrade execution endpoints: those always require real
+				// admin credentials and return 401 for anonymous callers first.
+				upgradeEndpoint := strings.HasPrefix(r.URL.Path, upgradePath+"/")
+				st := s.store.Snapshot()
+				if upgradeEndpoint {
+					st.AuthMode = ""
+				}
+				if (upgradeEndpoint || s.isAdminRoute(r)) && !auth.IsAuthorized(r, st, s.cfg.Auth.AdminToken) {
+					writeJSON(w, http.StatusUnauthorized, map[string]any{"detail": "需要管理员凭据"})
+					return
+				}
+				writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error_code": "ERR_WRITERS_DRAINED"})
+				return
+			}
+			defer s.inflightWg.Done()
+		}
+		next.ServeHTTP(w, r)
+	})
+}
 
 func (s *Server) routes() {
 	m := s.mux
@@ -957,12 +1154,33 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
 		return
 	}
+	s.writersMu.Lock()
+	if s.writersClosed {
+		s.writersMu.Unlock()
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error_code": "ERR_WRITERS_DRAINED"})
+		return
+	}
+	if s.sseCancel == nil {
+		var ctx context.Context
+		ctx, s.sseCancel = context.WithCancel(context.Background())
+		s.sseLoopCtx = ctx
+	}
+	sseCtx := s.sseLoopCtx
+	s.sseWg.Add(1)
+	s.writersMu.Unlock()
+	defer s.sseWg.Done()
+
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+	stopLink := context.AfterFunc(sseCtx, cancel)
+	defer stopLink()
+
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("X-Accel-Buffering", "no")
 
 	sendTick := func() bool {
-		if !s.canRead(r, s.store.Snapshot()) {
+		if ctx.Err() != nil || !s.canRead(r, s.store.Snapshot()) {
 			return false
 		}
 		_, err := w.Write(s.sharedTick())
@@ -979,7 +1197,7 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 	defer ticker.Stop()
 	for {
 		select {
-		case <-r.Context().Done():
+		case <-ctx.Done():
 			return
 		case <-ticker.C:
 			if !sendTick() {
@@ -1370,14 +1588,32 @@ func (s *Server) handleLogsStream(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
 		return
 	}
+	s.writersMu.Lock()
+	if s.writersClosed {
+		s.writersMu.Unlock()
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error_code": "ERR_WRITERS_DRAINED"})
+		return
+	}
+	if s.sseCancel == nil {
+		ctx, cancel := context.WithCancel(context.Background())
+		s.sseCancel = cancel
+		s.sseLoopCtx = ctx
+	}
+	sseCtx := s.sseLoopCtx
+	s.sseWg.Add(1)
+	s.writersMu.Unlock()
+	defer s.sseWg.Done()
+
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("X-Accel-Buffering", "no")
 
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
+	stopLink := context.AfterFunc(sseCtx, cancel)
+	defer stopLink()
 	err := s.dae.ProxySSE(ctx, "/logs", func(line string) {
-		if !s.canRead(r, s.store.Snapshot()) {
+		if ctx.Err() != nil || !s.canRead(r, s.store.Snapshot()) {
 			cancel()
 			return
 		}
@@ -1386,7 +1622,7 @@ func (s *Server) handleLogsStream(w http.ResponseWriter, r *http.Request) {
 			flusher.Flush()
 		}
 	})
-	if err != nil && r.Context().Err() == nil {
+	if err != nil && ctx.Err() == nil {
 		b, _ := json.Marshal(map[string]any{"error": err.Error()})
 		fmt.Fprintf(w, "event: offline\ndata: %s\n\n", b)
 		flusher.Flush()

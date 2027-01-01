@@ -1,0 +1,1100 @@
+// Command daepulse-first-install is the standalone static device-side atomic
+// installer/rollback helper for MT6000 first installation (whitelist X member
+// daepulse-first-install-linux-arm64). It has NO build tags (no daepulse_vm_harness),
+// never imports internal/vmharness, never execs or depends on daepulse-upgrader,
+// and performs all writes via pinned dirfd O_NOFOLLOW + fsync + renameat from
+// internal/upgrade.
+package main
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"syscall"
+
+	"github.com/sevenhi/daepulse/internal/upgrade"
+)
+
+const (
+	backupsRootName = "backups"
+	modeInspect     = "inspect"
+	modeVerify      = "verify"
+	modeInstall     = "install"
+	modeRollback    = "rollback"
+
+	// Fixed production targets. No arbitrary target paths are accepted.
+	targetPanel       = "/usr/bin/daepulse"
+	targetUpgrader    = "/usr/libexec/daepulse-upgrader"
+	targetUpgraderIni = "/etc/init.d/daepulse-upgrader"
+
+	// Panel permission follows deploy/openwrt/daepulse.init (/usr/bin/daepulse
+	// ELF executed by root procd) and OpenWrt conventions: ELF and init.d
+	// scripts are 0755 (no embedded secrets; secrets live in 0600/0700 private
+	// data), private state files restored at 0600, backup dir at 0700.
+	permELF        uint32 = 0755
+	permInit       uint32 = 0755
+	permState      uint32 = 0600
+	permBackup     uint32 = 0700
+	permDir        uint32 = 0700
+	defaultDataDir        = "/etc/daepulse"
+	opsRelativeDir        = "upgrade"
+	opsFileName           = "operations.json"
+	// targetAbsentMark explicitly records "original target did not exist" in
+	// original.json so fresh-add targets can be re-entered and removed on rollback.
+	targetAbsentMark = "__absent__"
+)
+
+// fixedTargetPerms maps ONLY approved target paths to their exact mode.
+// /usr/libexec/daepulse-upgrader-wrapper is intentionally ABSENT (whitelist X
+// has exactly 4 items and no separate wrapper script).
+var fixedTargetPerms = map[string]uint32{
+	targetPanel:       permELF,
+	targetUpgrader:    permELF,
+	targetUpgraderIni: permInit,
+}
+
+// privateStateRelPaths lists exact panel private state files backed up/restored.
+// Directory trees (quality/runs, telemetry/*, studio/route-*) are collected via
+// privateStateRelPathsGlob below. operations.json is NEVER included.
+var privateStateRelPaths = []string{
+	"state.json",
+	"audit.jsonl",
+	filepath.Join("subscriptions", "sources.json"),
+	filepath.Join("subscriptions", "nodes_cache.json"),
+	filepath.Join("quality", "policy.json"),
+	filepath.Join("quality", "scores.json"),
+	filepath.Join("quality", "exit.key"),
+	filepath.Join("quality", "watch.json"),
+	filepath.Join("studio", "state.json"),
+	filepath.Join("studio", "rules.json"),
+	filepath.Join("studio", "previous.dae"),
+	filepath.Join("studio", "route-history.json"),
+	filepath.Join("studio", "route-pending.json"),
+	filepath.Join("telemetry", "config.json"),
+	filepath.Join("telemetry", "snapshots.jsonl"),
+}
+
+// privateStateDirSpecs collects all regular non-symlink files directly inside
+// state subdirectories (quality/runs/<id>.json, telemetry/* snapshots, studio
+// route-* files) without ever crossing symlinks.
+var privateStateDirSpecs = []struct {
+	dir    string
+	prefix string
+}{
+	{filepath.Join("quality", "runs"), ""},
+	{filepath.Join("studio"), "route-"},
+	{filepath.Join("studio"), "routing-"},
+	{"telemetry", ""},
+}
+
+var (
+	ErrDryRunOnly      = errors.New("write mode requires explicit --confirm-target equal to --target and --expected-sha256")
+	ErrForbiddenTarget = errors.New("--target is not in the fixed install target allowlist")
+	ErrOpsExcluded     = errors.New("operations.json is protected against rollback overwrite")
+	ErrFingerprint     = errors.New("target/state fingerprint changed unexpectedly; refusing success")
+	ErrBadInstallID    = errors.New("install_id must match [A-Za-z0-9][A-Za-z0-9._-]{0,63} (no path traversal)")
+)
+
+var installIDRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
+
+func validInstallID(id string) bool {
+	return installIDRE.MatchString(id) && !strings.Contains(id, "..")
+}
+
+// collectPrivateStateFiles enumerates all private state files (relative to
+// dataDir) to back up or reconcile.
+func collectPrivateStateFiles(dataDir string) ([]string, error) {
+	out := append([]string(nil), privateStateRelPaths...)
+	seen := map[string]bool{}
+	for _, r := range out {
+		seen[r] = true
+	}
+	for _, spec := range privateStateDirSpecs {
+		dirPath := filepath.Join(dataDir, spec.dir)
+		entries, err := os.ReadDir(dirPath)
+		if err != nil {
+			if errors.Is(err, syscall.ENOENT) {
+				continue
+			}
+			return nil, err
+		}
+		for _, e := range entries {
+			name := e.Name()
+			if spec.prefix != "" && !strings.HasPrefix(name, spec.prefix) {
+				continue
+			}
+			rel := filepath.Join(spec.dir, name)
+			if name == opsFileName || rel == opsFileName || strings.Contains(name, "operations.json") {
+				continue
+			}
+			// Skip symlinks / non-regular entries safely via Lstat.
+			fi, lerr := os.Lstat(filepath.Join(dirPath, name))
+			if lerr != nil || !fi.Mode().IsRegular() {
+				continue
+			}
+			if !seen[rel] {
+				seen[rel] = true
+				out = append(out, rel)
+			}
+		}
+	}
+	return out, nil
+}
+
+// snapshotTreeFingerprints hashes current target + all existing private state
+// files (keyed by relative path, with "target" for the installed ELF) so we can
+// detect unexpected external mutation during install/rollback operations.
+func snapshotTreeFingerprints(targetPath, dataDir string) (map[string]string, error) {
+	out := map[string]string{}
+	if b, _, _, err := readFileChecked(targetPath); err == nil {
+		out["target"] = shaHex(b)
+	}
+	rels, err := collectPrivateStateFiles(dataDir)
+	if err != nil {
+		return nil, err
+	}
+	for _, rel := range rels {
+		if b, _, _, err := readFileChecked(filepath.Join(dataDir, rel)); err == nil {
+			out[rel] = shaHex(b)
+		}
+	}
+	return out, nil
+}
+
+func shaHex(b []byte) string { h := sha256.Sum256(b); return hex.EncodeToString(h[:]) }
+
+func main() {
+	mode := flag.String("mode", modeInspect, "inspect|verify|install|rollback")
+	target := flag.String("target", targetPanel, "fixed target path (/usr/bin/daepulse, /usr/libexec/daepulse-upgrader, /etc/init.d/daepulse-upgrader)")
+	src := flag.String("src", "", "absolute path of source payload (install only)")
+	backupDir := flag.String("backup-dir", "", "protected backup root directory (generation stored under <backup-root>/backups/<install_id>)")
+	expectedSHA := flag.String("expected-sha256", "", "expected hex sha256 of new or backup payload")
+	confirm := flag.String("confirm-target", "", "explicit confirmation: must equal target path for install/rollback")
+	rootPrefix := flag.String("root", "", "test root prefix prepended to paths (used for non-destructive staging/tests)")
+	dataDir := flag.String("data-dir", defaultDataDir, "panel private data directory (default /etc/daepulse)")
+	installID := flag.String("install-id", "", "install generation ID ([A-Za-z0-9._-], <=64 chars) isolating backups per batch")
+	flag.Parse()
+
+	code, err := runFull(*mode, *target, *src, *backupDir, *expectedSHA, *confirm, *rootPrefix, *dataDir, *installID)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
+	}
+	os.Exit(code)
+}
+
+// run preserves the narrow entry signature for callers/tests with default data
+// dir and a default validated install generation ("default").
+func run(mode, target, src, backupDir, expectedSHA, confirm, rootPrefix string) (int, error) {
+	return runFull(mode, target, src, backupDir, expectedSHA, confirm, rootPrefix, defaultDataDir, "default")
+}
+
+func prefixedPath(prefix, abs string) string {
+	if prefix == "" {
+		return abs
+	}
+	return filepath.Join(prefix, abs)
+}
+
+func runFull(mode, target, src, backupDir, expectedSHA, confirm, rootPrefix, dataDir, installID string) (rc int, rerr error) {
+	if target == "" || !filepath.IsAbs(target) {
+		return 64, errors.New("--target must be an absolute path")
+	}
+	target = filepath.Clean(target)
+	if strings.Contains(target, "..") || strings.Contains(target, "wrapper") {
+		return 64, ErrForbiddenTarget
+	}
+	wantPerm, ok := fixedTargetPerms[target]
+	if !ok {
+		return 64, ErrForbiddenTarget
+	}
+	dataDir = filepath.Clean(dataDir)
+	if dataDir == "" || dataDir[0] != '/' || strings.Contains(dataDir, "..") {
+		return 64, errors.New("--data-dir must be an absolute clean path")
+	}
+	rootClean := ""
+	if rootPrefix != "" {
+		rootClean = filepath.Clean(rootPrefix)
+		if rootClean == "/" || !filepath.IsAbs(rootClean) {
+			return 64, errors.New("--root must be an absolute non-root directory")
+		}
+	}
+	effectiveTarget := prefixedPath(rootClean, target)
+	effectiveData := prefixedPath(rootClean, dataDir)
+
+	switch mode {
+	case modeInspect, modeVerify:
+		// Strictly read-only inspection (no state writes, no lock files).
+		b, uid, perm, err := readFileChecked(effectiveTarget)
+		if err != nil {
+			if errors.Is(err, syscall.ENOENT) && mode == modeInspect {
+				fmt.Printf("target=%s exists=false\n", target)
+				return 0, nil
+			}
+			return 1, err
+		}
+		sum := shaHex(b)
+		fmt.Printf("target=%s exists=true size=%d mode=%04o uid=%d sha256=%s\n", target, len(b), perm, uid, sum)
+		if mode == modeVerify {
+			if expectedSHA == "" || sum != strings.ToLower(expectedSHA) || perm != wantPerm {
+				return 1, errors.New("verify mismatch on sha256 or exact permission")
+			}
+		}
+		return 0, nil
+
+	case modeInstall, modeRollback:
+		if confirm != target {
+			return 64, ErrDryRunOnly
+		}
+		if mode == modeRollback && expectedSHA == targetAbsentMark {
+			// Explicit absent-original rollback selector; cross-checked against
+			// generation original.json before any filesystem mutation.
+		} else if len(expectedSHA) != 64 {
+			return 64, errors.New("--expected-sha256 (64 lowercase hex chars) is required for writes")
+		}
+		if expectedSHA != strings.ToLower(expectedSHA) {
+			return 64, errors.New("--expected-sha256 must be lowercase hex")
+		}
+		if !validInstallID(installID) {
+			return 64, ErrBadInstallID
+		}
+	default:
+		return 64, fmt.Errorf("unsupported --mode %q", mode)
+	}
+
+	parentDir := filepath.Dir(effectiveTarget)
+	pdir, err := upgrade.OpenDirWalkNoFollow(parentDir, 0700, 0755)
+	if err != nil {
+		return 1, fmt.Errorf("open target dir safely: %w", err)
+	}
+	defer pdir.Close()
+
+	// Record pre-existing operations.json digest to prove rollback never touches it.
+	opsPath := filepath.Join(effectiveData, opsRelativeDir, opsFileName)
+	beforeOps, opsBeforeExists, opsFerr := readOpsFingerprint(opsPath)
+	if opsFerr != nil {
+		return 1, fmt.Errorf("read initial operations.json fingerprint: %w", opsFerr)
+	}
+	defer func() {
+		if mode == modeRollback {
+			afterOps, afterExists, ferr := readOpsFingerprint(opsPath)
+			if ferr != nil || afterExists != opsBeforeExists || afterOps != beforeOps {
+				fmt.Fprintln(os.Stderr, "FATAL: "+ErrOpsExcluded.Error())
+				rc = 1
+				rerr = ErrOpsExcluded
+			}
+		}
+	}()
+
+	// Generation-isolated backup root: <backup-root>/backups/<install_id>.
+	// Rollback is strictly read-only on backup directories: never MkdirAtDir or
+	// Fchmod/Chmod, never create missing backup dirs, and fail closed on any
+	// non-ENOENT error.
+	var rootBdir, bdir *os.File
+	if mode == modeRollback {
+		rootBdir, err = upgrade.OpenDirAt(pdir, backupsRootName)
+		if err != nil {
+			return 1, fmt.Errorf("open existing backups root read-only: %w", err)
+		}
+		defer rootBdir.Close()
+		bdir, err = upgrade.OpenDirAt(rootBdir, installID)
+		if err != nil {
+			return 1, fmt.Errorf("open existing generation backup dir %s read-only: %w", installID, err)
+		}
+		defer bdir.Close()
+		// Verify generation.marker belongs to THIS install_id generation payload
+		// (marker holds "<payload sha>\n") — refuse stale cross-generation rollback.
+		marker, merr := upgrade.ReadFileAtNoFollow(bdir, "generation.marker", 4096, uint32(os.Geteuid()), permState)
+		if merr != nil {
+			return 1, fmt.Errorf("rollback generation.marker unreadable (fail-closed): %w", merr)
+		}
+		if !strings.HasSuffix(string(marker), "\n") || len(strings.TrimSuffix(string(marker), "\n")) != 64 {
+			return 1, fmt.Errorf("generation.marker malformed for install_id %s", installID)
+		}
+	} else {
+		rootBdir, err = upgrade.MkdirAtDir(pdir, backupsRootName, permBackup)
+		if err != nil {
+			return 1, fmt.Errorf("open backups root dir: %w", err)
+		}
+		defer rootBdir.Close()
+		bdir, err = upgrade.MkdirAtDir(rootBdir, installID, permBackup)
+		if err != nil {
+			return 1, fmt.Errorf("open generation backup dir: %w", err)
+		}
+		defer bdir.Close()
+	}
+
+	if mode == modeInstall {
+		if src == "" {
+			return 64, errors.New("--src is required for install")
+		}
+		payload, _, _, err := readFileChecked(src)
+		if err != nil {
+			return 1, fmt.Errorf("read src: %w", err)
+		}
+		sum := shaHex(payload)
+		if sum != expectedSHA {
+			return 1, fmt.Errorf("src sha256 %s != expected %s", sum, expectedSHA)
+		}
+		// Generation marker binds expected payload SHA for later rollback matching.
+		marker := []byte(sum + "\n")
+		if existing, rerr := upgrade.ReadFileAtNoFollow(bdir, "generation.marker", 4096, uint32(os.Geteuid()), permState); rerr == nil {
+			if string(existing) != string(marker) {
+				return 1, fmt.Errorf("install_id %s already belongs to a different generation payload", installID)
+			}
+		} else if errors.Is(rerr, syscall.ENOENT) {
+			if err := upgrade.AtomicInstallAt(bdir, "generation.marker", marker, permState); err != nil {
+				return 1, fmt.Errorf("write generation marker: %w", err)
+			}
+		}
+
+		// 1. Back up old binary (if present) + private state BEFORE replacing anything.
+		// REENTRANT GENERATION PROTECTION: if original.json already exists in this
+		// install_id generation, NEVER overwrite the backed-up 0.3.1 original with
+		// an already-upgraded binary. Only verify existing backups read-only.
+		origManifestRaw, origExists, omErr := readOriginalManifest(bdir)
+		if omErr != nil {
+			return 1, fmt.Errorf("read original backup manifest: %w", omErr)
+		}
+		origManifest := map[string]string{}
+		if origExists {
+			origManifest = origManifestRaw
+			backupSHA, ok := origManifest["__target__"]
+			if !ok {
+				return 1, fmt.Errorf("%w: generation manifest missing __target__", ErrFingerprint)
+			}
+			// Verify archived state + cross-manifest consistency BEFORE trusting reuse.
+			if err := verifyBackupArchiveIntegrity(bdir); err != nil {
+				return 1, err
+			}
+			if err := crossCheckOriginalManifest(bdir, origManifest); err != nil {
+				return 1, err
+			}
+			if backupSHA != targetAbsentMark {
+				bak, _, err := upgrade.ReadFileAtNoFollowAnyUID(bdir, "target-"+backupSHA, 64<<20)
+				if err != nil || shaHex(bak) != backupSHA {
+					return 1, fmt.Errorf("%w: existing original binary backup missing/tampered; refusing overwrite", ErrFingerprint)
+				}
+			}
+			fmt.Printf("backup_reused=true original_sha256=%s\n", backupSHA)
+		} else {
+			originalSnap := map[string]string{}
+			originalSnap["__installed_sha__"] = sum
+			oldBytes, _, _, oldErr := readFileChecked(effectiveTarget)
+			if oldErr == nil {
+				oldSum := shaHex(oldBytes)
+				if err := upgrade.AtomicInstallAt(bdir, "target-"+oldSum, oldBytes, 0600); err != nil {
+					return 1, fmt.Errorf("write binary backup: %w", err)
+				}
+				originalSnap["__target__"] = oldSum
+				fmt.Printf("backup_sha256=%s\n", oldSum)
+			} else if errors.Is(oldErr, syscall.ENOENT) {
+				originalSnap["__target__"] = targetAbsentMark
+				fmt.Println("original_target=absent")
+			} else {
+				return 1, fmt.Errorf("cannot back up existing target: %w", oldErr)
+			}
+			stateManifest, err := backupPrivateState(bdir, effectiveData)
+			if err != nil {
+				return 1, fmt.Errorf("back up private state: %w", err)
+			}
+			for k, v := range stateManifest {
+				originalSnap[k] = v
+			}
+			rawOm, _ := json.Marshal(originalSnap)
+			if err := upgrade.AtomicInstallAt(bdir, "original.json", rawOm, permState); err != nil {
+				return 1, err
+			}
+			if err := upgrade.FsyncDir(bdir); err != nil {
+				return 1, err
+			}
+		}
+
+		// 2. Atomic replace of target with fixed permission.
+		base := filepath.Base(effectiveTarget)
+		if err := upgrade.AtomicInstallAt(pdir, base, payload, wantPerm); err != nil {
+			return 1, fmt.Errorf("atomic install: %w", err)
+		}
+		// 3. Final REOPEN verification of SHA-256 / exact mode / uid.
+		gotBytes, gotUID, gotPerm, err := reopenVerify(effectiveTarget, wantPerm)
+		if err != nil {
+			return 1, fmt.Errorf("reopen verify failed: %w", err)
+		}
+		if gotPerm != wantPerm {
+			return 1, errors.New("reopen verify mode mismatch after atomic replace")
+		}
+		if shaHex(gotBytes) != sum {
+			return 1, fmt.Errorf("%w: installed target sha256 mismatch", ErrFingerprint)
+		}
+		// Persist installed payload sha into original.json (also covers older
+		// original.json manifests created before __installed_sha__ existed).
+		if curOm, okOm, omErr := readOriginalManifest(bdir); omErr == nil && okOm {
+			if curOm["__installed_sha__"] != sum {
+				curOm["__installed_sha__"] = sum
+				if rawOm2, merr := json.Marshal(curOm); merr == nil {
+					if werr := upgrade.AtomicInstallAt(bdir, "original.json", rawOm2, permState); werr != nil {
+						return 1, werr
+					}
+					_ = upgrade.FsyncDir(bdir)
+				}
+			}
+		}
+		// Verify private state fingerprints still match what we backed up (no
+		// unexpected concurrent mutation between snapshot and completion).
+		if err := verifyBackedUpStateFingerprints(bdir, effectiveData); err != nil {
+			return 1, err
+		}
+		// 4. Explicit first-install operations.json high-water init (only if absent).
+		if err := ensureFirstInstallOpsHighWater(effectiveData, gotUID); err != nil {
+			return 1, fmt.Errorf("initialize operations high-water: %w", err)
+		}
+		fmt.Printf("installed=%s install_id=%s mode=%04o sha256=%s verified=true\n", target, installID, wantPerm, sum)
+		return 0, nil
+	}
+
+	// modeRollback: restore from THIS install_id generation backup ONLY, WITHOUT
+	// ever calling daepulse-upgrader and NEVER touching operations.json.
+	// PHASE 1 (strictly read-only): validate ALL manifests, archived state shas and
+	// original binary archive integrity BEFORE touching any live file.
+	origManifest, origOK, omErr := readOriginalManifest(bdir)
+	if omErr != nil || !origOK {
+		return 1, fmt.Errorf("%w: read original.json before rollback: %v", ErrFingerprint, omErr)
+	}
+	if err := crossCheckOriginalManifest(bdir, origManifest); err != nil {
+		return 1, err
+	}
+	if err := verifyBackupArchiveIntegrity(bdir); err != nil {
+		return 1, err
+	}
+	origTarget, ok := origManifest["__target__"]
+	if !ok {
+		return 1, fmt.Errorf("%w: missing __target__ in original manifest", ErrFingerprint)
+	}
+	base := filepath.Base(effectiveTarget)
+	if origTarget == targetAbsentMark {
+		// Original target never existed before this generation: rollback removes
+		// the installed target rather than restoring bytes.
+		if expectedSHA != targetAbsentMark {
+			return 1, fmt.Errorf("%w: generation recorded absent original target; expected-sha256 must be %s", ErrFingerprint, targetAbsentMark)
+		}
+		wantInstalled := origManifest["__installed_sha__"]
+		if len(wantInstalled) != 64 {
+			return 1, fmt.Errorf("%w: original.json missing __installed_sha__ for absent-original rollback", ErrFingerprint)
+		}
+		// Cross-check generation.marker (bound to install_id payload sha) agrees
+		// with __installed_sha__ so cross-generation targets are never removed.
+		markerB, _ := upgrade.ReadFileAtNoFollow(bdir, "generation.marker", 4096, uint32(os.Geteuid()), permState)
+		if strings.TrimSuffix(string(markerB), "\n") != wantInstalled {
+			return 1, fmt.Errorf("%w: generation.marker payload sha disagrees with __installed_sha__ (cross-generation mismatch)", ErrFingerprint)
+		}
+		// PHASE 1 read-only precheck of current target sha before ANY mutation.
+		curSHA, _, _, serr := targetSHAOpenatNoFollow(pdir, base)
+		if errors.Is(serr, syscall.ENOENT) {
+			// Already absent: idempotent skip unlink, still proceed to state reconcile.
+		} else if serr != nil || curSHA != wantInstalled {
+			return 1, fmt.Errorf("%w: current target sha=%s (err=%v) != installed %s; refusing removal", ErrFingerprint, curSHA, serr, wantInstalled)
+		} else if err := removeTargetNoFollow(pdir, base, effectiveTarget, wantInstalled); err != nil {
+			return 1, err
+		}
+	} else {
+		if expectedSHA != origTarget {
+			return 1, fmt.Errorf("%w: expected sha %s != generation original %s", ErrFingerprint, expectedSHA, origTarget)
+		}
+		backupBytes, _, err := upgrade.ReadFileAtNoFollowAnyUID(bdir, "target-"+origTarget, 64<<20)
+		if err != nil || shaHex(backupBytes) != origTarget {
+			return 1, fmt.Errorf("%w: backup content sha256 mismatch/missing", ErrFingerprint)
+		}
+		// PHASE 2: all archive verification passed -> restore binary then state.
+		if err := upgrade.AtomicInstallAt(pdir, base, backupBytes, wantPerm); err != nil {
+			return 1, fmt.Errorf("atomic restore: %w", err)
+		}
+		if got, _, _, err := reopenVerify(effectiveTarget, wantPerm); err != nil || shaHex(got) != expectedSHA {
+			return 1, fmt.Errorf("%w: reopen verify after rollback failed", ErrFingerprint)
+		}
+	}
+	if err := restorePrivateState(bdir, effectiveData); err != nil {
+		return 1, fmt.Errorf("restore private state: %w", err)
+	}
+	// Post-restore reconciliation: every backed-up state file must equal the
+	// restored on-disk fingerprint and operations.json must be unchanged.
+	if err := verifyBackedUpStateFingerprints(bdir, effectiveData); err != nil {
+		return 1, err
+	}
+	afterOps, afterOpsExists, opsAfterErr := readOpsFingerprint(opsPath)
+	if opsAfterErr != nil {
+		return 1, fmt.Errorf("post-rollback operations.json fingerprint read failed: %w", opsAfterErr)
+	}
+	if afterOpsExists != opsBeforeExists || afterOps != beforeOps {
+		return 1, fmt.Errorf("%w: operations.json changed during rollback", ErrOpsExcluded)
+	}
+	fmt.Printf("rolled_back=%s install_id=%s mode=%04o sha256=%s operations_preserved=true (upgrader binary not used)\n", target, installID, wantPerm, origTarget)
+	return 0, nil
+}
+
+// readFileChecked opens via O_NOFOLLOW pinned dirfd and returns bytes, uid, exact perm.
+func readFileChecked(path string) ([]byte, uint32, uint32, error) {
+	dir, err := upgrade.OpenDirWalkNoFollow(filepath.Dir(path))
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	defer dir.Close()
+	fd, err := syscall.Openat(int(dir.Fd()), filepath.Base(path), syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	f := os.NewFile(uintptr(fd), filepath.Base(path))
+	defer f.Close()
+	var st syscall.Stat_t
+	if syscall.Fstat(fd, &st) != nil || st.Mode&syscall.S_IFMT != syscall.S_IFREG || st.Nlink != 1 {
+		return nil, 0, 0, upgrade.ErrUnsafeFS
+	}
+	uid := uint32(st.Uid)
+	if uid != uint32(os.Geteuid()) || st.Mode&0022 != 0 || st.Size < 0 || st.Size > 64<<20 {
+		return nil, 0, 0, upgrade.ErrUnsafeFS
+	}
+	buf := make([]byte, st.Size)
+	n, err := io.ReadFull(f, buf)
+	if err != nil || int64(n) != st.Size {
+		return nil, 0, 0, upgrade.ErrUnsafeFS
+	}
+	return buf, uid, uint32(st.Mode & 0777), nil
+}
+
+// reopenVerify opens a FRESH file descriptor by path after renameat and checks
+// exact mode, regular nlink==1, owner uid and returns bytes for digest check.
+func reopenVerify(path string, wantPerm uint32) ([]byte, uint32, uint32, error) {
+	b, uid, perm, err := readFileChecked(path)
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	if perm != wantPerm {
+		return nil, 0, 0, fmt.Errorf("reopen mode %04o != expected %04o", perm, wantPerm)
+	}
+	return b, uid, perm, nil
+}
+
+// readOpsFingerprint returns (shaHex, exists, err): ONLY ENOENT yields
+// exists=false with err=nil; any I/O/permission/symlink/permission-mode error is
+// fail-closed non-nil error (never silently treated as absent).
+func readOpsFingerprint(path string) (string, bool, error) {
+	b, _, _, err := readFileChecked(path)
+	if err == nil {
+		return shaHex(b), true, nil
+	}
+	if errors.Is(err, syscall.ENOENT) {
+		return "", false, nil
+	}
+	return "", false, err
+}
+
+func readOriginalManifest(bdir *os.File) (map[string]string, bool, error) {
+	raw, err := upgrade.ReadFileAtNoFollow(bdir, "original.json", 16<<20, uint32(os.Geteuid()), permState)
+	if err != nil {
+		if errors.Is(err, syscall.ENOENT) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	m := map[string]string{}
+	if json.Unmarshal(raw, &m) != nil {
+		return nil, false, ErrFingerprint
+	}
+	return m, true, nil
+}
+
+// crossCheckOriginalManifest cross-checks original.json against state-manifest.json
+// and ensures __target__ is either a valid sha or the explicit absent marker.
+func crossCheckOriginalManifest(bdir *os.File, orig map[string]string) error {
+	smRaw, err := upgrade.ReadFileAtNoFollow(bdir, "state-manifest.json", 16<<20, uint32(os.Geteuid()), permState)
+	if err != nil {
+		return fmt.Errorf("%w: read state-manifest.json: %v", ErrFingerprint, err)
+	}
+	sm := map[string]string{}
+	if json.Unmarshal(smRaw, &sm) != nil {
+		return ErrFingerprint
+	}
+	targetSHA, hasTarget := orig["__target__"]
+	if !hasTarget || (targetSHA != targetAbsentMark && (len(targetSHA) != 64 || strings.ToLower(targetSHA) != targetSHA)) {
+		return fmt.Errorf("%w: invalid __target__ value in original.json", ErrFingerprint)
+	}
+	for k, v := range sm {
+		if orig[k] != v {
+			return fmt.Errorf("%w: original.json and state-manifest.json disagree for %s", ErrFingerprint, k)
+		}
+	}
+	for k := range orig {
+		if strings.HasPrefix(k, "__") {
+			continue
+		}
+		if _, ok := sm[k]; !ok {
+			return fmt.Errorf("%w: state-manifest.json missing key %s recorded in original.json", ErrFingerprint, k)
+		}
+	}
+	return nil
+}
+
+// removeTargetNoFollow unlinks an originally-absent target safely via pinned
+// dirfd after verifying the current node is a regular non-symlink file.
+// targetSHAOpenatNoFollow opens target under pdir with O_NOFOLLOW and streams
+// its SHA-256 from the opened FD, returning (sha, dev, ino, err).
+func targetSHAOpenatNoFollow(pdir *os.File, base string) (string, uint64, uint64, error) {
+	fd, err := syscall.Openat(int(pdir.Fd()), base, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return "", 0, 0, err
+	}
+	f := os.NewFile(uintptr(fd), base)
+	defer f.Close()
+	var st syscall.Stat_t
+	if err := syscall.Fstat(fd, &st); err != nil || st.Mode&syscall.S_IFMT != syscall.S_IFREG || st.Nlink != 1 {
+		return "", 0, 0, ErrUnsafeTarget
+	}
+	h := sha256.New()
+	n, err := io.Copy(h, io.LimitReader(f, 64<<20+1))
+	if err != nil || n > 64<<20 || n != st.Size {
+		return "", 0, 0, ErrUnsafeTarget
+	}
+	return hex.EncodeToString(h.Sum(nil)), uint64(st.Dev), uint64(st.Ino), nil
+}
+
+// removeTargetNoFollow unlinks an originally-absent target ONLY if its current
+// content sha256 matches wantSHA. It re-opens and re-hashes the pinned FD inside
+// PHASE 2 right before unlinkat (verifying identical inode + sha) to close TOCTOU.
+func removeTargetNoFollow(pdir *os.File, base, fullPath, wantSHA string) error {
+	sha, dev, ino, err := targetSHAOpenatNoFollow(pdir, base)
+	if err != nil {
+		if errors.Is(err, syscall.ENOENT) {
+			// Already removed (idempotent rollback re-entry): still fsync dir.
+			return upgrade.FsyncDir(pdir)
+		}
+		return err
+	}
+	if sha != wantSHA {
+		return fmt.Errorf("%w: target current sha %s != generation installed %s; refusing unlink (modified or newer generation)", ErrFingerprint, sha, wantSHA)
+	}
+	// PHASE 2 pre-unlink re-verification on fresh pinned FD + inode identity check.
+	sha2, dev2, ino2, err2 := targetSHAOpenatNoFollow(pdir, base)
+	if err2 != nil || sha2 != wantSHA || dev2 != dev || ino2 != ino {
+		return fmt.Errorf("%w: target changed between precheck and unlink; aborting removal", ErrFingerprint)
+	}
+	if err := syscall.Unlinkat(int(pdir.Fd()), base); err != nil && !errors.Is(err, syscall.ENOENT) {
+		return err
+	}
+	if err := upgrade.FsyncDir(pdir); err != nil {
+		return err
+	}
+	if _, err := os.Lstat(fullPath); !errors.Is(err, syscall.ENOENT) {
+		return fmt.Errorf("target still present after unlink: %s", fullPath)
+	}
+	return nil
+}
+
+var ErrUnsafeTarget = errors.New("unsafe target node")
+
+// verifyBackupArchiveIntegrity verifies that every file recorded in
+// state-manifest.json still exists inside the backup archive with exact sha256.
+func verifyBackupArchiveIntegrity(bdir *os.File) error {
+	stateRoot, err := upgrade.OpenDirAt(bdir, "state")
+	if err != nil {
+		return fmt.Errorf("%w: open backup state root: %v", ErrFingerprint, err)
+	}
+	defer stateRoot.Close()
+	raw, err := upgrade.ReadFileAtNoFollow(bdir, "state-manifest.json", 16<<20, uint32(os.Geteuid()), permState)
+	if err != nil {
+		return err
+	}
+	manifest := map[string]string{}
+	if json.Unmarshal(raw, &manifest) != nil {
+		return ErrFingerprint
+	}
+	for rel, sum := range manifest {
+		b, err := readBackupStateFile(stateRoot, rel)
+		if err != nil || shaHex(b) != sum {
+			return fmt.Errorf("%w: archived state backup %s tampered", ErrFingerprint, rel)
+		}
+	}
+	// Also verify no UNRECORDED files sit inside the backup state/ archive.
+	actual, err := collectArchiveStateFiles(stateRoot, "")
+	if err != nil {
+		return err
+	}
+	if len(actual) != len(manifest) {
+		return fmt.Errorf("%w: archived state file count %d != manifest count %d", ErrFingerprint, len(actual), len(manifest))
+	}
+	for _, rel := range actual {
+		if _, ok := manifest[rel]; !ok {
+			return fmt.Errorf("%w: unrecorded file %s in state archive", ErrFingerprint, rel)
+		}
+	}
+	return nil
+}
+
+func collectArchiveStateFiles(dir *os.File, prefix string) ([]string, error) {
+	ents, err := dir.ReadDir(-1)
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	for _, ent := range ents {
+		rel := ent.Name()
+		if prefix != "" {
+			rel = filepath.Join(prefix, rel)
+		}
+		if ent.Type()&os.ModeSymlink != 0 {
+			return nil, fmt.Errorf("%w: symlink in state archive", ErrFingerprint)
+		}
+		if ent.IsDir() {
+			sub, err := upgrade.OpenDirAt(dir, ent.Name())
+			if err != nil {
+				return nil, err
+			}
+			children, serr := collectArchiveStateFiles(sub, rel)
+			_ = sub.Close()
+			if serr != nil {
+				return nil, serr
+			}
+			out = append(out, children...)
+		} else {
+			out = append(out, rel)
+		}
+	}
+	return out, nil
+}
+
+// backupPrivateState saves existing private state files into bdir/state/...
+// and returns the relative-path -> sha256 manifest map.
+func backupPrivateState(bdir *os.File, dataDir string) (map[string]string, error) {
+	rels, err := collectPrivateStateFiles(dataDir)
+	if err != nil {
+		return nil, err
+	}
+	manifest := map[string]string{}
+	for _, rel := range rels {
+		if rel == opsFileName || filepath.Base(rel) == opsFileName {
+			return nil, ErrOpsExcluded
+		}
+		src := filepath.Join(dataDir, rel)
+		b, _, _, err := readFileChecked(src)
+		if errors.Is(err, syscall.ENOENT) {
+			continue
+		}
+		if err != nil {
+			return nil, fmt.Errorf("backup state %s: %w", rel, err)
+		}
+		if err := writeStateInBackup(bdir, rel, b); err != nil {
+			return nil, err
+		}
+		manifest[rel] = shaHex(b)
+	}
+	raw, _ := json.Marshal(manifest)
+	// Always materialize bdir/state (0700) even when zero private state files
+	// were present, so archive verification/reuse/rollback see a consistent dir.
+	stateDir, derr := upgrade.MkdirAtDir(bdir, "state", permDir)
+	if derr != nil {
+		return nil, derr
+	}
+	_ = stateDir.Close()
+	if err := upgrade.AtomicInstallAt(bdir, "state-manifest.json", raw, permState); err != nil {
+		return nil, err
+	}
+	return manifest, nil
+}
+
+// verifyBackedUpStateFingerprints compares on-disk private state fingerprints
+// against the recorded original backup manifest (fail-closed on non-ENOENT I/O
+// errors — never treats permission/IO error as missing).
+func verifyBackedUpStateFingerprints(bdir *os.File, dataDir string) error {
+	want, ok, err := readOriginalManifest(bdir)
+	if err != nil || !ok {
+		return fmt.Errorf("read original backup manifest failed: %v", err)
+	}
+	for rel, sum := range want {
+		if rel == "__target__" || strings.HasPrefix(rel, "__") {
+			continue
+		}
+		b, _, _, err := readFileChecked(filepath.Join(dataDir, rel))
+		if err != nil || shaHex(b) != sum {
+			return fmt.Errorf("%w: state file %s fingerprint mismatch (err=%v)", ErrFingerprint, rel, err)
+		}
+	}
+	return nil
+}
+
+func writeStateInBackup(bdir *os.File, rel string, data []byte) error {
+	dirPath := filepath.Join("state", filepath.Dir(rel))
+	parts := splitCleanParts(dirPath)
+	// Recursion per component closes child handle explicitly on every return
+	// path (no deferred slice closes, no loop-carried open FDs).
+	return withSubdirChain(bdir, parts, permDir, func(leaf *os.File) error {
+		return upgrade.AtomicInstallAt(leaf, filepath.Base(rel), data, permState)
+	})
+}
+
+func splitCleanParts(rel string) []string {
+	var out []string
+	for _, p := range strings.Split(filepath.Clean(rel), string(filepath.Separator)) {
+		if p != "" && p != "." {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// withSubdirChain opens (creating 0700 if missing) each component relative to
+// root dirfd, invoking fn on the leaf dir and closing each opened child FD
+// before unwinding. Maximum parts are bounded by state-relative path depth.
+func withSubdirChain(root *os.File, parts []string, perm uint32, fn func(*os.File) error) error {
+	if len(parts) == 0 {
+		return fn(root)
+	}
+	next, err := upgrade.MkdirAtDir(root, parts[0], perm)
+	if err != nil {
+		return err
+	}
+	defer next.Close()
+	return withSubdirChain(next, parts[1:], perm, fn)
+}
+
+func readSubdirFileChain(root *os.File, parts []string, maxBytes int64, perm uint32) ([]byte, error) {
+	if len(parts) == 1 {
+		return upgrade.ReadFileAtNoFollow(root, parts[0], maxBytes, uint32(os.Geteuid()), perm)
+	}
+	next, err := upgrade.OpenDirAt(root, parts[0])
+	if err != nil {
+		return nil, err
+	}
+	defer next.Close()
+	return readSubdirFileChain(next, parts[1:], maxBytes, perm)
+}
+
+func restorePrivateState(bdir *os.File, dataDir string) error {
+	// Open backup root state dir; missing backup state dir is fine for fresh install.
+	stateRoot, err := upgrade.OpenDirAt(bdir, "state")
+	if err != nil {
+		if errors.Is(err, syscall.ENOENT) {
+			return nil
+		}
+		return err
+	}
+	defer stateRoot.Close()
+	raw, err := upgrade.ReadFileAtNoFollow(bdir, "state-manifest.json", 16<<20, uint32(os.Geteuid()), permState)
+	if err != nil {
+		return fmt.Errorf("read state-manifest.json: %w", err)
+	}
+	manifest := map[string]string{}
+	if json.Unmarshal(raw, &manifest) != nil {
+		return ErrFingerprint
+	}
+	for rel, sum := range manifest {
+		if filepath.Base(rel) == opsFileName || rel == opsFileName || strings.Contains(rel, "..") {
+			return ErrOpsExcluded
+		}
+		b, err := readBackupStateFile(stateRoot, rel)
+		if err != nil {
+			return fmt.Errorf("read backup state %s: %w", rel, err)
+		}
+		if shaHex(b) != sum {
+			return fmt.Errorf("%w: backup manifest sha mismatch for %s", ErrFingerprint, rel)
+		}
+		dst := filepath.Join(dataDir, rel)
+		if err := atomicWriteStatePath(dst, b); err != nil {
+			return fmt.Errorf("restore state %s: %w", rel, err)
+		}
+	}
+	return nil
+}
+
+func readBackupStateFile(root *os.File, rel string) ([]byte, error) {
+	parts := splitCleanParts(rel)
+	if len(parts) == 0 {
+		return nil, ErrUnsafePath
+	}
+	return readSubdirFileChain(root, parts, 16<<20, permState)
+}
+
+// atomicWriteStatePath writes 0600 file via pinned dirfd chain, creating missing
+// private subdirectories 0700 as needed, then reopens to verify exact 0600 + sha.
+func atomicWriteStatePath(dst string, data []byte) error {
+	dirPath := filepath.Dir(dst)
+	base := filepath.Base(dst)
+	if base == opsFileName {
+		return ErrOpsExcluded
+	}
+	// Walk from /etc or root prefix safely component by component.
+	absClean := filepath.Clean(dirPath)
+	rootFD, err := syscall.Open("/", syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return err
+	}
+	root := os.NewFile(uintptr(rootFD), "/")
+	defer root.Close()
+	dir, err := mkdirChainRel(root, splitCleanParts(absClean), permDir, true)
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	if err := upgrade.AtomicInstallAt(dir, base, data, permState); err != nil {
+		return err
+	}
+	got, _, perm, err := reopenVerify(dst, permState)
+	if err != nil || perm != permState || shaHex(got) != shaHex(data) {
+		return errors.New("restored private state reopen verification failed")
+	}
+	return nil
+}
+
+// ensureFirstInstallOpsHighWater explicitly initializes operations.json ONLY
+// when absent (seq=1, phases={}) using O_EXCL create inside a shared flock on
+// operations.lock (same lock inode as server.operations_prod.go). If it already
+// exists (including a concurrent writer's higher seq), it validates and leaves
+// it untouched (monotonic seq is NEVER reset to a lower value).
+func ensureFirstInstallOpsHighWater(dataDir string, uid uint32) error {
+	upDirPath := filepath.Join(dataDir, opsRelativeDir)
+	if err := mkdirChainNoFollow(upDirPath, permDir); err != nil {
+		return err
+	}
+	dir, err := upgrade.OpenChainDirUID(upDirPath, permDir, uid)
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+
+	lfd, err := syscall.Openat(int(dir.Fd()), "operations.lock", syscall.O_RDWR|syscall.O_CREAT|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0600)
+	if err != nil {
+		return err
+	}
+	lf := os.NewFile(uintptr(lfd), "operations.lock")
+	defer lf.Close()
+	if err := syscall.Flock(lfd, syscall.LOCK_EX); err != nil {
+		return err
+	}
+	defer syscall.Flock(lfd, syscall.LOCK_UN)
+
+	existing, rerr := upgrade.ReadFileAtNoFollow(dir, opsFileName, 64<<10, uid, 0600)
+	if rerr == nil {
+		var doc struct {
+			Seq    uint64            `json:"seq"`
+			Phases map[string]string `json:"phases"`
+		}
+		if json.Unmarshal(existing, &doc) != nil || doc.Seq == 0 || doc.Phases == nil {
+			return errors.New("existing operations.json invalid; refusing overwrite")
+		}
+		return nil
+	}
+	if !errors.Is(rerr, syscall.ENOENT) {
+		return errors.New("operations.json unsafe or unreadable; refusing init")
+	}
+	raw := []byte(`{"seq":1,"phases":{}}`)
+	// O_WRONLY|O_CREAT|O_EXCL: if another process created it since our read,
+	// never overwrite — re-read and validate the winner's high-water instead.
+	fd, err := syscall.Openat(int(dir.Fd()), opsFileName, syscall.O_WRONLY|syscall.O_CREAT|syscall.O_EXCL|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0600)
+	if errors.Is(err, syscall.EEXIST) {
+		back, rerr2 := upgrade.ReadFileAtNoFollow(dir, opsFileName, 64<<10, uid, 0600)
+		var doc struct {
+			Seq uint64 `json:"seq"`
+		}
+		if rerr2 != nil || json.Unmarshal(back, &doc) != nil || doc.Seq == 0 {
+			return ErrFingerprint
+		}
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	f := os.NewFile(uintptr(fd), opsFileName)
+	_, werr := f.Write(raw)
+	serr := f.Sync()
+	cerr := f.Close()
+	if werr != nil || serr != nil || cerr != nil {
+		return ErrFingerprint
+	}
+	back, err := upgrade.ReadFileAtNoFollow(dir, opsFileName, 64<<10, uid, 0600)
+	if err != nil || string(back) != string(raw) {
+		return errors.New("operations.json high-water reopen verify failed")
+	}
+	return upgrade.FsyncDir(dir)
+}
+
+// mkdirChainNoFollow walks/creates directory components via mkdirat on pinned
+// dirfds and applies permissions with fchmod on the opened FD (never os.Chmod
+// by path, which would follow symlinks).
+func mkdirChainNoFollow(path string, perm uint32) error {
+	absClean := filepath.Clean(path)
+	if absClean == "/" || absClean == "." {
+		return ErrUnsafePath
+	}
+	rootFD, err := syscall.Open("/", syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return err
+	}
+	root := os.NewFile(uintptr(rootFD), "/")
+	defer root.Close()
+	leaf, err := mkdirChainRel(root, splitCleanParts(absClean), perm, true)
+	if leaf != nil {
+		_ = leaf.Close()
+	}
+	return err
+}
+
+// mkdirChainRel walks/creates components relative to parent dirfd without
+// symlink following. Intermediate components are opened and closed immediately
+// at each recursion level; only the leaf is chmodded via Fchmod on its open FD
+// (returned open so caller can also write atomically via dirfd before closing).
+func mkdirChainRel(parent *os.File, parts []string, perm uint32, leafOnlyChmod bool) (*os.File, error) {
+	if len(parts) == 0 {
+		return nil, ErrUnsafePath
+	}
+	next, oerr := openMkdirChild(parent, parts[0], perm)
+	if oerr != nil {
+		return nil, oerr
+	}
+	isLeaf := len(parts) == 1
+	if isLeaf || !leafOnlyChmod {
+		if err := syscall.Fchmod(int(next.Fd()), perm); err != nil {
+			next.Close()
+			return nil, err
+		}
+	}
+	if isLeaf {
+		return next, nil
+	}
+	leaf, err := mkdirChainRel(next, parts[1:], perm, leafOnlyChmod)
+	next.Close() // explicit close of parent before returning; leaf stays open
+	return leaf, err
+}
+
+func openMkdirChild(parent *os.File, name string, perm uint32) (*os.File, error) {
+	created := false
+	fd, oerr := syscall.Openat(int(parent.Fd()), name, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	if errors.Is(oerr, syscall.ENOENT) {
+		if merr := syscall.Mkdirat(int(parent.Fd()), name, perm); merr != nil && !errors.Is(merr, syscall.EEXIST) {
+			return nil, merr
+		}
+		created = true
+		fd, oerr = syscall.Openat(int(parent.Fd()), name, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	}
+	if oerr != nil {
+		return nil, oerr
+	}
+	var st syscall.Stat_t
+	if syscall.Fstat(fd, &st) != nil || st.Mode&syscall.S_IFMT != syscall.S_IFDIR {
+		syscall.Close(fd)
+		return nil, ErrUnsafePath
+	}
+	// Newly created intermediate dirs also need fchmod (umask may strip bits).
+	if created {
+		if err := syscall.Fchmod(fd, perm); err != nil {
+			syscall.Close(fd)
+			return nil, err
+		}
+	}
+	return os.NewFile(uintptr(fd), name), nil
+}
+
+var ErrUnsafePath = errors.New("unsafe non-directory or symlink path component")

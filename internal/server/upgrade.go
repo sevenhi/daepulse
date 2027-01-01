@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -59,6 +60,53 @@ type upgradeAPI struct {
 	clock            func() time.Time
 }
 
+// Per-route write deadlines for the four upgrade write endpoints.
+const (
+	deadlinePrepareToken = 15 * time.Second
+	deadlineUpgrade      = 60 * time.Second
+	deadlineOffline      = 180 * time.Second
+	deadlineRollback     = 30 * time.Second
+	deadlineStatus       = 15 * time.Second
+)
+
+func upgradeRouteDeadline(action string) time.Duration {
+	switch action {
+	case "prepare-token":
+		return deadlinePrepareToken
+	case "upgrade":
+		return deadlineUpgrade
+	case "offline":
+		return deadlineOffline
+	case "rollback":
+		return deadlineRollback
+	default:
+		return deadlineStatus
+	}
+}
+
+// withUpgradeRouteDeadline sets a per-route context deadline and write deadline
+// via http.ResponseController (ResponseRecorder/custom writers without deadline
+// support simply return http.ErrNotSupported, which is ignored).
+func withUpgradeRouteDeadline(w http.ResponseWriter, r *http.Request, action string, fn func(http.ResponseWriter, *http.Request)) {
+	d := upgradeRouteDeadline(action)
+	ctx, cancel := context.WithTimeout(r.Context(), d)
+	defer cancel()
+	rc := http.NewResponseController(w)
+	now := time.Now()
+	if err := rc.SetWriteDeadline(now.Add(d)); err != nil && !errors.Is(err, http.ErrNotSupported) {
+		// Ignore writer limitations; context deadline still applies.
+		_ = err
+	}
+	if err := rc.SetReadDeadline(now.Add(d)); err != nil && !errors.Is(err, http.ErrNotSupported) {
+		_ = err
+	}
+	defer func() {
+		_ = rc.SetWriteDeadline(time.Time{})
+		_ = rc.SetReadDeadline(time.Time{})
+	}()
+	fn(w, r.WithContext(ctx))
+}
+
 func (s *Server) mountUpgrade(m *http.ServeMux, a *upgradeAPI) {
 	for _, action := range []string{"status", "prepare-token", "upgrade", "offline", "rollback"} {
 		method := "POST"
@@ -73,7 +121,10 @@ func (s *Server) mountUpgrade(m *http.ServeMux, a *upgradeAPI) {
 				upgradeError(w, 401, "ERR_ADMIN_REQUIRED")
 				return
 			}
-			a.serve(w, r, action)
+			actionCopy := action
+			withUpgradeRouteDeadline(w, r, actionCopy, func(w http.ResponseWriter, r *http.Request) {
+				a.serve(w, r, actionCopy)
+			})
 		})
 	}
 }
@@ -170,6 +221,10 @@ func sameOrigin(r *http.Request) bool {
 	return found
 }
 func (a *upgradeAPI) serve(w http.ResponseWriter, r *http.Request, action string) {
+	if err := r.Context().Err(); err != nil {
+		upgradeError(w, 503, "ERR_OPERATION_TIMEOUT")
+		return
+	}
 	if action == "status" {
 		writeJSON(w, 200, a.snapshot(r.URL.Query().Get("job_id")))
 		return

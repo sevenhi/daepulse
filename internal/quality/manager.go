@@ -44,6 +44,7 @@ type Manager struct {
 	wakeCh                   chan struct{}
 	wg                       sync.WaitGroup
 	started                  bool
+	stopping                 bool
 	sourceGeneration         uint64
 	trojanSidecars           map[string]TrojanSidecar
 	trojanSidecarOrder       []string
@@ -232,18 +233,44 @@ func (m *Manager) Start() {
 }
 
 func (m *Manager) Stop() {
-	m.mu.Lock()
-	if !m.started {
-		m.mu.Unlock()
-		return
+	// Preserve historical behavior: Stopping before Start is a no-op; after
+	// Start, cancel work, block new submissions and drain all tracked work
+	// including run-completed callbacks.
+	m.DrainWriters(context.Background())
+}
+
+// DrainWriters blocks new run submissions, closes stopCh, cancels any in-flight
+// run/callback context, and waits for m.wg (loops, executeRun and callbacks).
+// Returns ctx.Err() if the caller's timeout/cancellation fires before exit.
+func (m *Manager) DrainWriters(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	m.started = false
-	close(m.stopCh)
+	m.mu.Lock()
+	if !m.stopping {
+		m.stopping = true
+		if m.started {
+			m.started = false
+			close(m.stopCh)
+		}
+	}
 	if m.runCancel != nil {
 		m.runCancel()
 	}
 	m.mu.Unlock()
-	m.wg.Wait()
+
+	done := make(chan struct{})
+	go func() { m.wg.Wait(); close(done) }()
+	select {
+	case <-done:
+		// Also honor timeout if both became ready simultaneously.
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func (m *Manager) NotifyPolicyChanged() {
@@ -506,6 +533,10 @@ func (m *Manager) TriggerRun(trigger string) (*QualityRun, error) {
 	}
 
 	m.mu.Lock()
+	if m.stopping {
+		m.mu.Unlock()
+		return nil, fmt.Errorf("quality manager is draining writers")
+	}
 	if m.running {
 		m.mu.Unlock()
 		return nil, fmt.Errorf("已有评测任务正在运行")
@@ -769,14 +800,26 @@ func (m *Manager) executeRun(ctx context.Context, run *QualityRun, pol Policy, c
 		m.storeTrojanSidecar(run.ID, sourceSnap)
 	}
 
-	m.mu.RLock()
+	m.mu.Lock()
 	cb := m.onRunCompleted
-	m.mu.RUnlock()
-	if cb != nil {
+	stopping := m.stopping || !m.started
+	if cb != nil && !stopping {
+		m.wg.Add(1)
+	}
+	m.mu.Unlock()
+	if cb != nil && !stopping {
 		runCopy := *run
 		go func() {
+			defer m.wg.Done()
 			cbCtx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 			defer cancel()
+			go func() {
+				select {
+				case <-m.stopCh:
+					cancel()
+				case <-cbCtx.Done():
+				}
+			}()
 			cb(cbCtx, runCopy)
 		}()
 	}

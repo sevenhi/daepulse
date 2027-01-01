@@ -167,11 +167,20 @@ func (a *Adapter) SetRuntimeConfig(ctx context.Context, enabled bool, intervalMi
 			}
 		}
 		if needImmediate {
-			go func() {
-				cctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-				defer cancel()
-				_ = a.RunBuiltinCheck(cctx)
-			}()
+			a.rcMu.RLock()
+			stopped := a.stopped
+			if !stopped {
+				a.wg.Add(1)
+			}
+			a.rcMu.RUnlock()
+			if !stopped {
+				go func() {
+					defer a.wg.Done()
+					cctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+					defer cancel()
+					_ = a.RunBuiltinCheck(cctx)
+				}()
+			}
 		}
 	}
 	return next, nil
@@ -181,7 +190,15 @@ func (a *Adapter) Start() {
 	if a.reportsDir() != "" {
 		return
 	}
+	a.rcMu.Lock()
+	if a.stopped {
+		a.rcMu.Unlock()
+		return
+	}
+	a.wg.Add(1)
+	a.rcMu.Unlock()
 	go func() {
+		defer a.wg.Done()
 		for {
 			rc := a.RuntimeConfig()
 			wait := time.Duration(clampInterval(rc.IntervalMinutes)) * time.Minute
@@ -211,6 +228,7 @@ func (a *Adapter) Stop() {
 		close(a.stopCh)
 	}
 	a.rcMu.Unlock()
+	a.wg.Wait()
 }
 
 func (a *Adapter) RunBuiltinCheck(ctx context.Context) error {

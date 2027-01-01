@@ -1,0 +1,145 @@
+#!/bin/sh
+# MT6000 first-install verified launcher (approved whitelist X: exact 4 files).
+# NEVER execs daepulse-first-install before an INDEPENDENT trusted verifier
+# validates the material manifest signature and each whitelisted file digest.
+# NEVER uses SSH shell cp/mv to overwrite protected files.
+# NO environment-variable overrides of verifier, manifest, pubkey or binary:
+# all verification inputs and the executed binary are fixed paths.
+set -eu
+# Fixed safe PATH (never inherited from untrusted caller env) and umask 077.
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+umask 077
+# Verify shell-resolved external tools come from safe system directories.
+for tool in dirname readlink wc tr grep awk ls sha256sum openssl; do
+	tool_path=$(command -v "$tool" 2>/dev/null || true)
+	case "$tool_path" in
+		/usr/sbin/*|/usr/bin/*|/sbin/*|/bin/*) ;;
+		*) echo "refusing tool resolved outside safe system PATH: $tool -> $tool_path" >&2; exit 65 ;;
+	esac
+done
+
+HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+HERE_REAL=$(readlink -f -- "$HERE")
+[ "$HERE" = "$HERE_REAL" ] || { echo "material directory resolves via symlink" >&2; exit 65; }
+# Material directory itself must not be writable by group/other (prevents swap attacks).
+here_mode=$(ls -ld "$HERE" | awk '{print substr($1,5,6)}')
+case "$here_mode" in
+	*"w"*) echo "material directory must not be group/world writable: $here_mode" >&2; exit 65 ;;
+esac
+
+MANIFEST="$HERE/mt6000-material.sha256"
+SIG="$MANIFEST.sig"
+PUBKEY="/etc/daepulse/keys/release-pubkey.pem"
+VERIFIER="/usr/bin/openssl"
+BIN="$HERE/daepulse-first-install-linux-arm64"
+VERIFY_ONLY=0
+
+# Non-exec self-test/CI verification mode: validates signature + all 4 digests
+# against an explicit pubkey file and exits WITHOUT ever executing a payload.
+# Production invocation takes NO arguments and ignores all env overrides.
+if [ "${1:-}" = "--verify-only" ] && [ "$#" -eq 2 ]; then
+	VERIFY_ONLY=1
+	PUBKEY="$2"
+elif [ "$#" -gt 0 ] && [ "${1:-}" = "--verify-only" ]; then
+	echo "--verify-only requires exactly one pubkey path" >&2
+	exit 64
+fi
+
+# Reject if any component of an absolute path is a symlink or final node is not
+# a regular file, then verify realpath identity (readlink -f) agrees exactly.
+check_real_regular() {
+	p="$1"
+	case "$p" in /*) ;; *) echo "path must be absolute: $p" >&2; return 1 ;; esac
+	rest=${p#/}
+	cur=""
+	oldIFS=$IFS
+	IFS='/'
+	for part in $rest; do
+		[ -n "$part" ] || continue
+		cur="$cur/$part"
+		if [ -L "$cur" ]; then
+			echo "refusing symlink path component: $cur" >&2
+			IFS=$oldIFS
+			return 1
+		fi
+	done
+	IFS=$oldIFS
+	rp=$(readlink -f -- "$p") || return 1
+	if [ "$rp" != "$p" ] || [ ! -f "$p" ] || [ -L "$p" ]; then
+		echo "path fails realpath/regular-file check: $p" >&2
+		return 1
+	fi
+	return 0
+}
+
+case "$VERIFIER" in
+	"$HERE"/*) echo "refusing verifier inside untrusted material directory" >&2; exit 65 ;;
+esac
+if ! check_real_regular "$VERIFIER" || [ ! -x "$VERIFIER" ]; then
+	echo "trusted verifier missing, symlinked, or not executable" >&2
+	exit 65
+fi
+for f in "$MANIFEST" "$SIG" "$PUBKEY"; do
+	if ! check_real_regular "$f"; then
+		echo "verification input missing or unsafe (symlink/non-regular)" >&2
+		exit 66
+	fi
+done
+if [ ! -f "$PUBKEY" ]; then
+	echo "release pubkey missing: $PUBKEY" >&2
+	exit 66
+fi
+
+# 1. Verify detached Ed25519 signature over RAW manifest bytes via OpenSSL
+# pkeyutl -rawin (pure Ed25519 signs raw message bytes directly; openssl dgst
+# -sha256 -verify is NOT compatible with raw Ed25519 and is intentionally absent).
+sig_bytes=$(wc -c < "$SIG" | tr -d ' ')
+if [ "$sig_bytes" != "64" ]; then
+	echo "detached signature must be exactly 64 raw bytes" >&2
+	exit 65
+fi
+if ! "$VERIFIER" pkeyutl -verify -pubin -inkey "$PUBKEY" -rawin -in "$MANIFEST" -sigfile "$SIG" >/dev/null 2>&1; then
+	echo "material manifest Ed25519 signature verification FAILED" >&2
+	exit 65
+fi
+
+# 2. Enforce exact 4-file whitelist digests from the VERIFIED manifest.
+# Whitelist X = { daepulse-upgrader-linux-arm64, daepulse-upgrader.init,
+#                daepulse-first-install-linux-arm64, mt6000-first-install }.
+# (No daepulse-upgrader-wrapper is present or accepted.)
+EXPECTED_X="daepulse-upgrader-linux-arm64 daepulse-upgrader.init daepulse-first-install-linux-arm64 mt6000-first-install"
+if grep -q 'daepulse-upgrader-wrapper' "$MANIFEST"; then
+	echo "material manifest references forbidden 5th wrapper file" >&2
+	exit 65
+fi
+
+for rel in $EXPECTED_X; do
+	want=$(awk -v n="$rel" '{ sub(/^\*/, "", $2); if ($2 == n) print $1 }' "$MANIFEST")
+	if [ "${#want}" -ne 64 ]; then
+		echo "verified manifest lacks valid sha256 for $rel" >&2
+		exit 65
+	fi
+	target="$HERE/$rel"
+	if ! check_real_regular "$target"; then
+		echo "material file missing, symlinked, or non-regular: $rel" >&2
+		exit 66
+	fi
+	got=$(sha256sum "$target" | awk '{print $1}')
+	if [ "$got" != "$want" ]; then
+		echo "material sha256 mismatch for $rel" >&2
+		exit 65
+	fi
+done
+
+if [ "$VERIFY_ONLY" -eq 1 ]; then
+	echo "verified-ok: signature and exact 4-file sha256 manifest validated (no exec)"
+	exit 0
+fi
+
+# 3. Only now exec the exact verified static helper (no env override, no fallback).
+if ! check_real_regular "$BIN" || [ ! -x "$BIN" ]; then
+	echo "verified daepulse-first-install binary missing or unsafe" >&2
+	exit 66
+fi
+exec "$BIN" "$@"

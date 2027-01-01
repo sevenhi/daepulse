@@ -8,8 +8,10 @@ import (
 	"sync"
 )
 
-// Only the offline harness supplies a private directory. No production path
-// is chosen here. The journal contains opaque operation IDs and phases only.
+// Only the offline harness supplies a private directory for operationStore.
+// Production operations.json lives at ProductionOperationsPath (strict store
+// in operations_prod.go) and is never initialized during normal disabled boot.
+// The journal contains opaque operation IDs and phases only.
 type operationStore struct {
 	dir string
 }
