@@ -739,3 +739,21 @@ func (w *VMMachine) ExpectedLive() (string, string, string) {
 	}
 	return string(s.Phase), p.Version, p.SHA
 }
+
+// VMMonoNowStrict returns CLOCK_BOOTTIME time and explicit error (fail-closed).
+func VMMonoNowStrict() (time.Time, error) { return monoNowE() }
+
+// WriteTornDeadlineForTest writes a job-deadline record with missing BootID
+// (simulating interrupted rebind / torn recovery record).
+func (w *VMMachine) WriteTornDeadlineForTest(nonce string, until time.Time, bootID string) error {
+	d := deadlineRecord{Nonce: nonce, Until: until, BootID: bootID}
+	raw, _ := json.Marshal(d)
+	tmp := "deadline-test-" + randomID()
+	if _, err := w.v.create(tmp, raw, 0600); err != nil {
+		return err
+	}
+	if syscall.Renameat(w.v.fd(), tmp, w.v.fd(), deadlineName) != nil {
+		return denied
+	}
+	return w.v.dir.Sync()
+}

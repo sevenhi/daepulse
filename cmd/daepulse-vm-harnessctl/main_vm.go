@@ -152,41 +152,63 @@ func run(args []string) error {
 		return nil
 	case "startup-tick":
 		m, err := openM(*dir)
-		if err != nil { return err }
+		if err != nil {
+			return err
+		}
 		defer m.Close()
 		bm, err := vmharness.LoadBundleMeta(*dir)
-		if err != nil { return err }
+		if err != nil {
+			return err
+		}
 		var pr upgrade.VMProof
 		if *sha != "" {
 			for _, x := range []upgrade.VMProof{bm.OldProof, bm.NextProof} {
-				if x.SHA == *sha { pr = x }
+				if x.SHA == *sha {
+					pr = x
+				}
 			}
 		}
-		if pr.SHA == "" { pr = bm.OldProof }
-		dl := upgrade.VMMonoNow().Add(time.Duration(*bootUntilSec + 30) * time.Second)
-		if *bootUntilSec == 0 { dl = upgrade.VMMonoNow().Add(20 * time.Second) }
+		if pr.SHA == "" {
+			pr = bm.OldProof
+		}
+		dl := upgrade.VMMonoNow().Add(time.Duration(*bootUntilSec+30) * time.Second)
+		if *bootUntilSec == 0 {
+			dl = upgrade.VMMonoNow().Add(20 * time.Second)
+		}
 		err = m.Startup(pr, dl)
 		fmt.Printf("{\"startup_err\":%q}\n", errString(err))
-		if err != nil { return fmt.Errorf("%v", err) }
+		if err != nil {
+			return fmt.Errorf("%v", err)
+		}
 		return nil
 	case "hold-lock":
 		// Fault injection helper: hold exclusive flock on upgrade.lock for -boot-until-sec seconds
 		// (simulates wedged writer holding lock past job deadline so watchdog writes failed-<nonce> veto).
 		sec := int(*bootUntilSec)
-		if sec <= 0 { sec = 20 }
+		if sec <= 0 {
+			sec = 20
+		}
 		f, err := os.OpenFile(filepath.Join(*dir, "upgrade.lock"), os.O_RDWR, 0600)
-		if err != nil { return err }
+		if err != nil {
+			return err
+		}
 		defer f.Close()
-		if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil { return err }
+		if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+			return err
+		}
 		fmt.Printf("holding lock pid=%d sec=%d\n", os.Getpid(), sec)
 		time.Sleep(time.Duration(sec) * time.Second)
 		return nil
 	case "gate-enter":
 		// Calls real machine m.enter() (gate barrier + LOCK_SH lease) for -boot-until-sec seconds.
 		sec := int(*bootUntilSec)
-		if sec <= 0 { sec = 5 }
+		if sec <= 0 {
+			sec = 5
+		}
 		m, err := openM(*dir)
-		if err != nil { return err }
+		if err != nil {
+			return err
+		}
 		defer m.Close()
 		rel, err := m.Enter()
 		if err != nil {
@@ -206,11 +228,27 @@ func run(args []string) error {
 		return doAdmit(*dir, act, *sha, *job, *extraJSON)
 	case "fd-stress":
 		// Concurrent EnsureParentChain stress + /proc/self/fd stability check.
+		// Explicit two-class accounting (never negative arithmetic):
+		// - safe paths (/etc, /usr, ...): nil expected; non-nil => unexpected_errs++
+		// - reject paths (nonexistent tail or extra -extra reject_dirs with unsafe
+		//   uid/mode such as 0777 / chown non-root): non-nil expected; nil or wrong
+		//   rejection => unexpected_errs++ (expected_reject counts actual rejections).
 		workers := int(*bootUntilSec)
 		if workers <= 0 {
 			workers = 16
 		}
+		var extraSpec struct {
+			Rounds     int      `json:"rounds"`
+			RejectDirs []string `json:"reject_dirs"`
+		}
+		_ = json.Unmarshal([]byte(*extraJSON), &extraSpec)
 		rounds := 200
+		if extraSpec.Rounds > 0 {
+			rounds = extraSpec.Rounds
+		}
+		rejectDirs := []string{"/etc/nonexistent-subdir", "/usr/nonexistent-subdir"}
+		rejectDirs = append(rejectDirs, extraSpec.RejectDirs...)
+		safeDirs := []string{"/etc", "/usr", "/bin", "/lib"}
 		countFDs := func() int {
 			ents, _ := os.ReadDir("/proc/self/fd")
 			return len(ents)
@@ -218,38 +256,52 @@ func run(args []string) error {
 		runtime.GC()
 		time.Sleep(50 * time.Millisecond)
 		before := countFDs()
+		var mu sync.Mutex
+		expectedReject, unexpectedErrs, totalCalls := 0, 0, 0
+		firstUnexpected := ""
 		var wg sync.WaitGroup
-		errs := make(chan error, workers*rounds)
 		for w := 0; w < workers; w++ {
 			wg.Add(1)
 			go func(id int) {
 				defer wg.Done()
+				lExpRej, lUnexp, lCalls := 0, 0, 0
+				var lFirst string
 				for r := 0; r < rounds; r++ {
-					p := "/overlay/daepulse-vm/vault"
-					if id%2 == 1 {
-						p = "/etc/rc.d"
+					sp := safeDirs[(id+r)%len(safeDirs)]
+					lCalls++
+					if err := upgrade.EnsureParentChain(sp); err != nil {
+						lUnexp++
+						if lFirst == "" {
+							lFirst = "safe path " + sp + " rejected: " + err.Error()
+						}
 					}
-					if err := upgrade.EnsureParentChain(p); err != nil {
-						errs <- err
+					rp := rejectDirs[(id+r)%len(rejectDirs)]
+					lCalls++
+					if err := upgrade.EnsureParentChain(rp); err != nil {
+						lExpRej++
+					} else {
+						lUnexp++
+						if lFirst == "" {
+							lFirst = "unsafe/missing path NOT rejected: " + rp
+						}
 					}
-					// Also exercise nonexistent and bad-link components.
-					_ = upgrade.EnsureParentChain(p + "/nonexistent-subdir")
 				}
+				mu.Lock()
+				expectedReject += lExpRej
+				unexpectedErrs += lUnexp
+				totalCalls += lCalls
+				if firstUnexpected == "" {
+					firstUnexpected = lFirst
+				}
+				mu.Unlock()
 			}(w)
 		}
 		wg.Wait()
-		close(errs)
 		runtime.GC()
 		time.Sleep(50 * time.Millisecond)
 		after := countFDs()
-		nerr := len(errs)
-		var firstErr string
-		for e := range errs {
-			firstErr = e.Error()
-			break
-		}
-		fmt.Printf("{\"workers\":%d,\"rounds_per_worker\":%d,\"total_calls\":%d,\"fd_before\":%d,\"fd_after\":%d,\"expected_bad_path_errs\":%d,\"unexpected_errs\":%d,\"first_unexpected\":%q}\n",
-			workers, rounds, workers*rounds, before, after, workers*rounds, nerr-workers*rounds, firstErr)
+		fmt.Printf("{\"workers\":%d,\"rounds_per_worker\":%d,\"total_calls\":%d,\"fd_before\":%d,\"fd_after\":%d,\"expected_reject\":%d,\"unexpected_errs\":%d,\"first_unexpected\":%q}\n",
+			workers, rounds, totalCalls, before, after, expectedReject, unexpectedErrs, firstUnexpected)
 		return nil
 	case "http-src":
 		// Send a real HTTP request with explicit source IP binding (LocalAddr).
@@ -292,8 +344,9 @@ func run(args []string) error {
 		if bf, err := os.ReadFile("/proc/sys/kernel/random/boot_id"); err == nil {
 			bid = strings.TrimSpace(string(bf))
 		}
-		fmt.Printf("{\"boot_id\":%q,\"deadline_boot_id\":%q,\"boot_until_ns\":%d,\"mono_now_ns\":%d,\"wall_now_unix\":%d,\"phase\":%q,\"deadline_err\":%q,\"state_err\":%q}\n",
-			bid, m.BootDeadlineBootID(), until.UnixNano(), upgrade.VMMonoNow().UnixNano(), time.Now().Unix(), s.Phase, errString(derr), errString(serr))
+		mt, merr := upgrade.VMMonoNowStrict()
+		fmt.Printf("{\"boot_id\":%q,\"deadline_boot_id\":%q,\"boot_until_ns\":%d,\"mono_now_ns\":%d,\"mono_clock_err\":%q,\"wall_now_unix\":%d,\"phase\":%q,\"deadline_err\":%q,\"state_err\":%q}\n",
+			bid, m.BootDeadlineBootID(), until.UnixNano(), mt.UnixNano(), errString(merr), time.Now().Unix(), s.Phase, errString(derr), errString(serr))
 		return nil
 	case "state":
 		m, err := openM(*dir)

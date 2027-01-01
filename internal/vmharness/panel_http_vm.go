@@ -230,7 +230,20 @@ func ServePanel(ctx context.Context, ps *PanelServer, version string) error {
 }
 
 func servePanelHTTP(w http.ResponseWriter, r *http.Request, ps *PanelServer, version string) {
-	// Local host check is implicit (listener bound to 127.0.0.1 or local iface).
+	// All /__admin/* management endpoints are strictly loopback-only: enforce
+	// localFromRemoteAddr(r.RemoteAddr) at the very top of the handler BEFORE
+	// any endpoint logic or method dispatch. Non-loopback callers get HTTP 403.
+	if strings.HasPrefix(r.URL.Path, "/__admin/") {
+		localAdmin, remoteIP := localFromRemoteAddr(r.RemoteAddr)
+		if !localAdmin {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(403)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"error": "admin endpoints require loopback RemoteAddr", "local": localAdmin, "remote_ip": remoteIP,
+			})
+			return
+		}
+	}
 	if r.URL.Path == "/__admin/admit" && r.Method == "POST" {
 		var ar AdminRequest
 		json.NewDecoder(r.Body).Decode(&ar)

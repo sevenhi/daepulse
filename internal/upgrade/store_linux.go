@@ -171,13 +171,33 @@ func (v *vault) deadline() (deadlineRecord, error) {
 	}
 	return d, nil
 }
-// leaseBoot returns the boot_id bound to s's persisted BootUntil deadline.
-// Empty when untracked or when no matching deadline record exists.
+// leaseBoot returns the boot_id domain bound to s's persisted lease deadline.
+// Empty (untrusted domain) when the durable job-deadline record is missing,
+// corrupt, belongs to a different job nonce, or carries an empty BootID.
+// Note: the monotonic numeric value d.Until can transiently differ from the
+// caller's in-memory snapshot s.BootUntil when another writer rebinds/updates
+// the deadline concurrently; both still belong to the same CLOCK_BOOTTIME
+// coordinate domain. Requiring Until equality here would wrongly report ""
+// (torn BootID) for a valid same-boot record and trigger fail-closed expiry.
+// Untagged builds leave nowBootID()=="" so leaseBoot is never consulted by
+// bootLeaseExpired's untagged branch.
 func (v *vault) leaseBoot(s record) string {
-	if d, err := v.deadline(); err == nil && d.Nonce == s.Nonce && d.Until.Equal(s.BootUntil) {
-		return d.BootID
+	if nowBootID() == "" {
+		return ""
 	}
-	return ""
+	d, err := v.deadline()
+	return leaseBootDomain(d, err == nil, s)
+}
+
+// leaseBootDomain resolves the CLOCK_BOOTTIME domain identifier for record s
+// given its persisted deadline record. Empty string means the persisted record
+// is missing, belongs to a different job nonce, or has an empty/torn BootID;
+// callers must then NEVER compare it against current-boot CLOCK_BOOTTIME.
+func leaseBootDomain(d deadlineRecord, ok bool, s record) string {
+	if !ok || d.Nonce != s.Nonce {
+		return ""
+	}
+	return d.BootID
 }
 
 // rebindDeadline re-anchors the persisted lease deadline to the current boot's

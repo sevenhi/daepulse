@@ -317,9 +317,11 @@ func (m *machine) recover(job string, x executor) error {
 	crossBoot := false
 	if bid := nowBootID(); bid != "" {
 		lb := m.v.leaseBoot(s)
-		crossBoot = lb != "" && lb != bid
+		// Rebind when crossing boot_id OR when persisted BootID is missing/torn:
+		// an unknown-domain deadline is never compared against CLOCK_BOOTTIME.
+		crossBoot = lb != bid
 	}
-	if bootLeaseExpired(m.env.now(), m.v.leaseBoot(s), s.BootUntil) {
+	if monoClockHealthy() && !crossBoot && bootLeaseExpired(m.env.now(), m.v.leaseBoot(s), s.BootUntil) {
 		return m.fail(&s)
 	}
 	if x.Proc.Boot != base.Dae.Boot || !x.valid() || !m.env.upgrader(x) {

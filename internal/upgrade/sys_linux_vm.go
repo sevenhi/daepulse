@@ -72,8 +72,19 @@ func parentChainErr(path string) error {
 		curFD = next
 		cur = filepath.Join(cur, part)
 		var st syscall.Stat_t
-		if syscall.Fstat(curFD, &st) != nil || st.Uid != 0 || st.Mode&0022 != 0 {
-			return fmt.Errorf("untrusted parent dir %s", cur)
+		if err := syscall.Fstat(curFD, &st); err != nil {
+			if curFD != rootFD {
+				syscall.Close(curFD)
+			}
+			return fmt.Errorf("fstat %s: %w", cur, err)
+		}
+		if st.Uid != 0 || st.Mode&0022 != 0 {
+			// Close the untrusted component FD before returning: no early-return
+			// path may leak curFD (rootFD is closed once by the defer above).
+			if curFD != rootFD {
+				syscall.Close(curFD)
+			}
+			return fmt.Errorf("untrusted parent dir %s (uid=%d mode=%o)", cur, st.Uid, st.Mode&07777)
 		}
 	}
 	if curFD != rootFD {
@@ -100,15 +111,23 @@ func readBootID() string {
 	return strings.TrimSpace(string(b))
 }
 
+// clockBoottimeHook is replaceable in unit tests to simulate clock_gettime
+// failure. Production value is clockBoottime (CLOCK_BOOTTIME syscall).
+var clockBoottimeHook = clockBoottime
+
+// ErrClockBoottimeFailClosed is returned when CLOCK_BOOTTIME cannot be read.
+// Callers must NEVER fall back to wall-clock time.Now() on clock failure.
+var ErrClockBoottimeFailClosed = errors.New("CLOCK_BOOTTIME read failed: fail-closed")
+
 // currentMonoNS returns raw kernel CLOCK_BOOTTIME nanoseconds and current
-// boot_id. It never derives monotonic time from CLOCK_REALTIME / time.Now().
-func currentMonoNS() (int64, string) {
-	ns, err := clockBoottime()
+// boot_id. It never derives monotonic time from CLOCK_REALTIME / time.Now();
+// on syscall failure it returns (0, bootID) with an explicit error.
+func currentMonoNS() (int64, string, error) {
+	ns, err := clockBoottimeHook()
 	if err != nil {
-		// Extremely defensive fallback if clock_gettime(CLOCK_BOOTTIME) fails.
-		return time.Now().UnixNano(), readBootID()
+		return 0, readBootID(), fmt.Errorf("%w: %v", ErrClockBoottimeFailClosed, err)
 	}
-	return ns, readBootID()
+	return ns, readBootID(), nil
 }
 
 func vmFstatat(dirfd int, path string, st *syscall.Stat_t) error {
@@ -146,9 +165,23 @@ func init() {
 	// clock plus a per-process offset). All in-process and cross-process lease
 	// and timeout comparisons within one boot_id therefore share one monotonic
 	// coordinate and are completely immune to `date -s` wall-clock changes.
+	// Fail-closed: if clock_gettime(CLOCK_BOOTTIME) fails, monoNowE returns an
+	// error and monoNow returns the epoch (0) which is strictly before every
+	// positive lease/timeout deadline -> callers treat it as expired/refuse
+	// advance rather than silently substituting wall-clock time.Now().
+	monoNowE = func() (time.Time, error) {
+		ns, _, err := currentMonoNS()
+		if err != nil {
+			return time.Time{}, err
+		}
+		return time.Unix(0, ns), nil
+	}
 	monoNow = func() time.Time {
-		ns, _ := currentMonoNS()
-		return time.Unix(0, ns)
+		t, err := monoNowE()
+		if err != nil {
+			return time.Time{}
+		}
+		return t
 	}
 	clockBootID = readBootID
 	nowBootID = readBootID
@@ -290,8 +323,8 @@ func VMProcProcess(pid int) (VMProcess, error) {
 	return toProc(p), err
 }
 
-func VMProcExePath(pid int) string { return procExePath(pid) }
-func VMProcTCPInodes(port int) []uint64 { return procTCPInodes(port) }
+func VMProcExePath(pid int) string              { return procExePath(pid) }
+func VMProcTCPInodes(port int) []uint64         { return procTCPInodes(port) }
 func VMFdSocketsForPID(pid int) map[uint64]bool { return fdSocketsForPID(pid) }
 
 // VMParseProcStat is exported for unit tests of comm parsing with ')' inside.

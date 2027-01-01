@@ -19,6 +19,18 @@ var lockSafetyCheck = func(f, dir *os.File) error { return nil }
 // one boot. Default keeps wall-clock time.Now.
 var monoNow = time.Now
 
+// monoNowE returns the current monotonic timestamp and an explicit error.
+// Default (untagged) uses time.Now with nil error. The VM harness tag binds it
+// to CLOCK_BOOTTIME and NEVER falls back to wall-clock time.Now() on error.
+var monoNowE = func() (time.Time, error) { return time.Now(), nil }
+
+// monoClockHealthy reports whether monotonic CLOCK_BOOTTIME reads succeed.
+// In untagged builds it is always true (no monotonic clock requirement).
+func monoClockHealthy() bool {
+	_, err := monoNowE()
+	return err == nil
+}
+
 // clockBootID identifies the current kernel boot. Empty means untracked.
 var clockBootID = func() string { return "" }
 
@@ -27,15 +39,29 @@ var clockBootID = func() string { return "" }
 var nowBootID = func() string { return "" }
 
 // bootLeaseExpired compares a persisted lease deadline without using the wall
-// clock within one boot_id. In untagged builds (or legacy records without a
-// BootID) it preserves the exact original wall-clock comparison.
-// Across different boot_ids, monotonic values must never be compared directly;
-// the lease is treated as not wall-expired here so the reboot recovery path
-// takes ownership and re-binds the deadline to the new boot's CLOCK_BOOTTIME.
+// clock within one boot_id. In untagged builds nowBootID() returns "" and this
+// preserves the exact original wall-clock comparison `!now.Before(leaseUntil)`.
+// VM tagged semantics (when cur := nowBootID() != ""):
+//   - Clock read failure (monoClockHealthy()==false): fail-closed -> expired=true,
+//     so no dangerous advance is permitted on an untrustworthy clock.
+//   - Missing/empty leaseBootID (torn/interrupted deadline rebind or legacy
+//     record lacking BootID): NEVER fall back to same-domain CLOCK_BOOTTIME
+//     comparison (the deadline could belong to a previous boot or an unknown
+//     coordinate domain). Treat as expired / fail-closed so callers enter the
+//     safe failure/reboot-rebind path instead of comparing incomparable values.
+//   - Different boot_id (cur != leaseBootID): false here so cross-boot reboot
+//     recovery takes over and m.recover explicitly re-binds the deadline to the
+//     current boot's CLOCK_BOOTTIME via rebindDeadline.
 func bootLeaseExpired(now time.Time, leaseBootID string, leaseUntil time.Time) bool {
 	cur := nowBootID()
-	if cur == "" || leaseBootID == "" {
+	if cur == "" {
 		return !now.Before(leaseUntil)
+	}
+	if !monoClockHealthy() {
+		return true
+	}
+	if leaseBootID == "" {
+		return true
 	}
 	if cur != leaseBootID {
 		return false
