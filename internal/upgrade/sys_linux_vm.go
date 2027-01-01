@@ -178,6 +178,7 @@ func init() {
 	monoNow = func() time.Time {
 		t, err := monoNowE()
 		if err != nil {
+			latchClockFault()
 			return time.Time{}
 		}
 		return t

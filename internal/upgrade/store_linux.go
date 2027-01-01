@@ -209,12 +209,16 @@ func leaseBootDomain(d deadlineRecord, ok bool, s record) string {
 func (v *vault) rebindDeadline(s *record, until time.Time) error {
 	bid := nowBootID()
 	if bid != "" {
-		// Sample once to verify monotonic clock readability BEFORE creating any
-		// file. An explicit past/unexpired Until (e.g. deadline-inversion test
-		// injection or an already expired lease) is still a legitimate value to
-		// persist; only clock read failure must block disk writes.
-		if _, err := sampleMonoNow(); err != nil {
-			return err
+		// Inside a guarded lease/recovery operation the entry sample already
+		// proved clock health; never sample a second time. Outside an operation,
+		// sample once before creating any file. An explicit past Until (e.g.
+		// deadline-inversion test injection) is still a valid value to persist.
+		if !clockOpActive() {
+			if _, err := sampleMonoNow(); err != nil {
+				return err
+			}
+		} else if clockOpFaultLatched() {
+			return ErrMonoClockRead
 		}
 		if until.IsZero() {
 			return ErrMonoClockRead
@@ -237,12 +241,13 @@ func (v *vault) save(s record) error {
 	return v.saveWithClock(s, nil)
 }
 func (v *vault) saveWithClock(s record, now func() time.Time) error {
-	// Single monotonic clock fault pre-check BEFORE creating tmp state or
-	// pending marker files or touching job-deadline: a clock fault aborts the
-	// persistence attempt with an error and zero filesystem changes. Untagged
-	// builds nowBootID()=="" skip this guard entirely (legacy behavior).
+	// Reject persistence BEFORE creating tmp state or pending marker files:
+	// if a clock fault already occurred during the current operation (latched),
+	// or a standalone persist pre-check fails, return an error with ZERO
+	// filesystem changes and WITHOUT re-sampling the clock in this process.
+	// Untagged builds nowBootID()=="" skip this guard entirely.
 	if s.Phase != idle {
-		if err := clockFaultGuard(); err != nil {
+		if err := persistMustNotWrite(); err != nil {
 			return err
 		}
 	}
@@ -324,12 +329,18 @@ func (v *vault) saveWithClock(s record, now func() time.Time) error {
 			return denied
 		}
 	} else if s.Phase != idle && s.Phase.open() {
-		if now == nil || v.sealed(s) {
+		if now == nil || v.sealed(s) || clockOpFaultLatched() {
 			return denied
 		}
+		// Reuse the single now() sample (m.env.now() is pinned for the
+		// operation) instead of clockLeaseGuard which would issue a second
+		// CLOCK_BOOTTIME read via sampleMonoNow. Pure comparison only.
 		legacyNow := now()
-		_, expired, crossDomain, gerr := clockLeaseGuard(func() time.Time { return legacyNow }, v.leaseBoot(s), s.BootUntil)
-		if gerr != nil || expired || crossDomain {
+		if clockOpFaultLatched() {
+			return denied
+		}
+		expired, crossDomain := compareLeaseAt(legacyNow, v.leaseBoot(s), s.BootUntil)
+		if expired || crossDomain {
 			return denied
 		}
 	}

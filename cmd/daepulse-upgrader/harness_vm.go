@@ -6,7 +6,6 @@ import (
 	"context"
 	"crypto/ed25519"
 	"encoding/json"
-	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -80,16 +79,21 @@ func harnessMain(args []string) error {
 				if s.Worker.Proc.PID != self.Proc.PID || s.Worker.Proc.Ticks != self.Proc.Ticks {
 					return nil
 				}
-				err := m.Execute(upgrade.VMAck{Job: s.Job, Nonce: s.Nonce, Worker: s.Worker})
-				s2, _ := m.State()
-				fmt.Printf("execute done phase=%s err=%v\n", s2.Phase, err)
-				// Transient flock contention (e.g. parent admit handler or test
-				// injection briefly holding upgrade.lock) is normal and retryable
-				// while still armed by this worker; never exit permanently on busy.
-				if errors.Is(err, upgrade.VMBusy) && s2.Phase == "armed" && s2.Worker.Proc.PID == int64(os.Getpid()) {
-					time.Sleep(100 * time.Millisecond)
-					continue
-				}
+				// Retry ONLY genuine lock contention (VMBusy) while the durable
+				// vault still matches the exact captured (job, nonce, armed)
+				// triple and has not passed BootUntil. Lease expiry, mismatched
+				// job/nonce, non-armed phase, or exhausting bounded retries all
+				// exit immediately with a non-nil error (process exit code 1).
+				capturedJob, capturedNonce := s.Job, s.Nonce
+				calls, err := executeWorkerWithBusyRetry(
+					capturedJob, capturedNonce,
+					func() time.Time { return upgrade.VMMonoNow() },
+					func() error {
+						return m.Execute(upgrade.VMAck{Job: capturedJob, Nonce: capturedNonce, Worker: s.Worker})
+					},
+					m.State,
+				)
+				fmt.Printf("execute done attempts=%d job=%s nonce=%s err=%v\n", calls, capturedJob, capturedNonce, err)
 				return err
 			}
 			if isOpenPhase(s.Phase) && s.Phase != "idle" {
