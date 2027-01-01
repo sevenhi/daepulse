@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"mime"
 	"mime/multipart"
@@ -364,27 +365,47 @@ func (a *upgradeAPI) serve(w http.ResponseWriter, r *http.Request, action string
 		upgradeError(w, 409, "ERR_BUSY")
 		return
 	}
-	reject := func() { a.journal.observe(upgradeStatus{Job: job, Phase: "aborted_recovered"}) }
+	// abortPreparing unifies cleanup of `preparing` reserved placeholders on
+	// reject / failure paths. If the primary transition fails to persist it
+	// runs clearStuckPreparing (also terminal aborted_rejected) and NEVER
+	// swallows cleanup errors silently; non-nil return maps to HTTP 503.
+	abortPreparing := func(terminalPhase string) error {
+		if _, err := a.journal.observe(upgradeStatus{Job: job, Phase: terminalPhase}); err == nil {
+			return nil
+		}
+		if err := a.journal.clearStuckPreparing(job); err != nil {
+			return fmt.Errorf("journal preparing cleanup failed: %w", err)
+		}
+		// Verify in-memory/on-disk phase is terminal (not stuck preparing).
+		obs, oerr := a.journal.observe(upgradeStatus{Phase: "idle"})
+		if oerr != nil || obs.Phases[job] == "preparing" {
+			return fmt.Errorf("journal cleanup verification failed: %v", oerr)
+		}
+		return nil
+	}
 	var parts map[string][]byte
 	if action == "offline" {
 		var status int
 		parts, status = readBundle(w, r)
 		if status != 0 {
-			reject()
+			if cerr := abortPreparing("aborted_recovered"); cerr != nil {
+				upgradeError(w, 503, "ERR_OPERATION_UNKNOWN")
+				return
+			}
 			upgradeError(w, status, "ERR_BUNDLE")
 			return
 		}
 		if hex.EncodeToString(parts["binary"]) != target {
-			reject()
+			if cerr := abortPreparing("aborted_recovered"); cerr != nil {
+				upgradeError(w, 503, "ERR_OPERATION_UNKNOWN")
+				return
+			}
 			upgradeError(w, 400, "ERR_DIGEST")
 			return
 		}
 	}
 	if !a.controller.accept(c.job, action, target, parts) {
-		if _, err := a.journal.observe(upgradeStatus{Job: job, Phase: "aborted_rejected"}); err != nil {
-			// Never leave a stuck `preparing` placeholder from reserve() blocking
-			// subsequent requests after a journal persistence failure.
-			a.journal.clearStuckPreparing(job)
+		if cerr := abortPreparing("aborted_rejected"); cerr != nil {
 			upgradeError(w, 503, "ERR_OPERATION_UNKNOWN")
 			return
 		}
@@ -392,6 +413,33 @@ func (a *upgradeAPI) serve(w http.ResponseWriter, r *http.Request, action string
 		return
 	}
 	writeJSON(w, 202, map[string]string{"job_id": c.job})
+}
+
+// manualFailureClearer is implemented by controllers that support local manual
+// failure clearing (e.g. ProdMachineController).
+type manualFailureClearer interface {
+	ClearManualFailure() error
+}
+
+// clearManualFailure performs controller manual-failure clearing and then, in
+// the same logical operation, unlocks the persisted operations journal manual
+// lock (failed_manual_required -> aborted_recovered keeping ID anti-replay) so
+// new requests can enter acceptance after clear and stay aligned across restart.
+func (a *upgradeAPI) clearManualFailure() error {
+	if a.controller == nil || a.journal == nil {
+		return errors.New("manual failure clear unavailable")
+	}
+	cl, ok := a.controller.(manualFailureClearer)
+	if !ok {
+		return errors.New("controller does not support ClearManualFailure")
+	}
+	if err := cl.ClearManualFailure(); err != nil {
+		return err
+	}
+	if err := a.journal.clearManualLock(); err != nil {
+		return fmt.Errorf("controller manual failure cleared but journal unlock failed: %w", err)
+	}
+	return nil
 }
 
 const overhead = 256 << 10

@@ -483,6 +483,14 @@ func (m *machine) recover(job string, x executor) error {
 		return e
 	}
 	defer l.Close()
+	return m.recoverUnderLock(job, x)
+}
+
+// recoverUnderLock runs the recover state transition with the caller ALREADY
+// holding the exclusive vault lock continuously (so caller-side job/nonce
+// pre-verification, recovery and seal writes share ONE single lock section
+// without re-acquiring flock on a separate open file description).
+func (m *machine) recoverUnderLock(job string, x executor) error {
 	s, e := m.v.load()
 	if e != nil || s.Job != job || s.Phase == manual {
 		return denied

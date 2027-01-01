@@ -197,7 +197,44 @@ func (c *ProdMachineController) SnapshotRO() (ProdStatus, error) {
 	if err != nil {
 		return ProdStatus{Phase: "unknown", VaultOpen: true}, err
 	}
-	return ProdStatus{Phase: string(s.Phase), Job: s.Job, Nonce: s.Nonce, From: s.Old.Version, To: s.Next.Version, Attempts: s.Attempts, VaultOpen: true}, nil
+	st := ProdStatus{Phase: string(s.Phase), Job: s.Job, Nonce: s.Nonce, From: s.Old.Version, To: s.Next.Version, Attempts: s.Attempts, VaultOpen: true}
+	// Fail-closed recovery contract: a surviving failed-<nonce> seal (e.g.
+	// power loss after saving idle BEFORE unlinking the seal) keeps the manual
+	// lock closed even if Phase on disk is already idle (barrier_linux.go:225).
+	if s.Nonce != "" {
+		sealedNow, serr := c.sealStatus(v, s.Nonce)
+		if serr != nil {
+			return ProdStatus{Phase: "unknown", VaultOpen: true}, serr
+		}
+		if sealedNow {
+			st.Phase = string(manual)
+		}
+	}
+	return st, nil
+}
+
+// sealStatus probes failed-<nonce> strictly: ENOENT -> (false, nil); any
+// other open/stat/read error, non-regular/unsafe metadata, or corrupted seal
+// content (not exact string(manual)) returns a non-nil error (never swallowed
+// as "no seal").
+func (c *ProdMachineController) sealStatus(v *vault, nonce string) (bool, error) {
+	if nonce == "" {
+		return false, nil
+	}
+	name := "failed-" + nonce
+	b, _, err := v.read(name, 0600)
+	if errors.Is(err, syscall.ENOENT) {
+		// Also guard against an entry existing but replaced between opens:
+		// fstatat check for non-ENOENT failures is handled inside v.open.
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("failed seal %s read error (fail-closed): %w", name, err)
+	}
+	if string(b) != string(manual) {
+		return false, fmt.Errorf("failed seal %s content corrupt: %w", name, denied)
+	}
+	return true, nil
 }
 
 func phaseIsActiveInFlight(p phase) bool {
@@ -208,35 +245,44 @@ func phaseIsActiveInFlight(p phase) bool {
 	return false
 }
 
-// HasInFlightMatching checks (under LOCK_SH held across read) whether disk holds
-// an active armed/in-flight job. When wantJob != "" it must equal disk Job
-// EXACTLY (mismatch -> (false, st, nil)); when wantNonce != "" it must equal
-// disk Nonce EXACTLY (mismatch -> ErrInFlightMismatch when wantJob matched so
-// wrong-nonce run is refused rather than treated as a brand-new upgrade).
+// HasInFlightMatching checks (under ONE LOCK_SH held from load through decision)
+// whether disk holds an active armed/in-flight job matching wantJob/wantNonce.
+// On active in-flight phase, a wrong --job OR wrong --nonce BOTH return
+// ErrInFlightMismatch. Only absence of an active in-flight phase returns (false, nil).
 func (c *ProdMachineController) HasInFlightMatching(_ string, wantJob, wantNonce string) (bool, ProdStatus, error) {
-	st, err := c.SnapshotRO()
+	if _, err := os.Lstat(c.paths.VaultDir); errors.Is(err, syscall.ENOENT) {
+		return false, ProdStatus{Phase: string(idle)}, nil
+	}
+	v, lf, err := c.openVaultLocked(syscall.LOCK_SH)
 	if err != nil {
-		return false, st, err
+		return false, ProdStatus{Phase: "unknown"}, err
 	}
-	if !phaseIsActiveInFlight(phase(st.Phase)) {
+	defer func() {
+		_ = syscall.Flock(int(lf.Fd()), syscall.LOCK_UN)
+		v.close()
+	}()
+	s, err := c.loadLocked(v)
+	if err != nil {
+		return false, ProdStatus{Phase: "unknown", VaultOpen: true}, err
+	}
+	st := ProdStatus{Phase: string(s.Phase), Job: s.Job, Nonce: s.Nonce, From: s.Old.Version, To: s.Next.Version, Attempts: s.Attempts, VaultOpen: true}
+	if sealed, serr := c.sealStatus(v, s.Nonce); serr != nil {
+		return false, st, serr
+	} else if sealed {
 		return false, st, nil
 	}
-	if wantJob != "" && st.Job != wantJob {
+	if !phaseIsActiveInFlight(s.Phase) {
 		return false, st, nil
 	}
-	if wantNonce != "" && st.Nonce != wantNonce {
+	if (wantJob != "" && st.Job != wantJob) || (wantNonce != "" && st.Nonce != wantNonce) {
 		return false, st, ErrInFlightMismatch
 	}
 	return true, st, nil
 }
 
-// HasInFlightJob legacy-compatible wrapper (nonce-checked when supplied).
+// HasInFlightJob wrapper: same strict semantics (wrong job/nonce -> ErrInFlightMismatch).
 func (c *ProdMachineController) HasInFlightJob(job, nonce string) (bool, ProdStatus, error) {
-	ok, st, err := c.HasInFlightMatching("", job, nonce)
-	if err == nil && job != "" && phaseIsActiveInFlight(phase(st.Phase)) && st.Job != job {
-		return false, st, ErrInFlightMismatch
-	}
-	return ok, st, err
+	return c.HasInFlightMatching("", job, nonce)
 }
 
 // openRWVaultExisting opens an existing vault WITHOUT creating files/dirs.
@@ -290,25 +336,16 @@ func (c *ProdMachineController) RecoverInFlight(ctx context.Context, job, nonce 
 		return false, st, err
 	}
 	if !ok {
-		if job != "" || nonce != "" {
-			// Explicit identity was requested: if a manual job exists with this
-			// job id, recovery is impossible and caller should see explicit error
-			// rather than silent "nothing to do".
-			if st.Phase == string(manual) && (job == "" || st.Job == job) && (nonce == "" || st.Nonce == nonce) {
-				return false, st, fmt.Errorf("target job is in failed_manual_required: %w", denied)
-			}
-			return false, st, ErrInFlightMismatch
-		}
+		// No active in-flight job on disk: return (false, st, nil) ("nothing to
+		// recover") for boot-recover; RunJob separately refuses with ErrInFlightMismatch.
+		// Exception: if disk HAS an active in-flight job but our explicit identity
+		// mismatched it, HasInFlightMatching already returned ErrInFlightMismatch
+		// above and never reaches here.
 		return false, st, nil
 	}
 	targetJob := st.Job
 
-	v, err := c.openRWVaultExisting()
-	if err != nil {
-		return false, st, err
-	}
-	defer v.close()
-	m := c.newMachine(v, newProdRecoverEnv(c.paths))
+	m := c.newMachine(nil, newProdRecoverEnv(c.paths))
 
 	if timeout <= 0 || timeout > 120*time.Second {
 		timeout = 75 * time.Second
@@ -343,83 +380,138 @@ func (c *ProdMachineController) RecoverInFlight(ctx context.Context, job, nonce 
 	}
 }
 
-// stepRecoverOnce verifies phase/job/nonce under one LOCK_SH lock, then runs
-// ONE m.recover call (which internally holds LOCK_EX continuously for its full
-// read-modify-write) only if the identity still matches. The window between SH
-// release and EX acquire inside m.recover is bounded and m.recover itself
-// re-loads and checks s.Job == job && s.Phase != manual under its exclusive
-// lock before persisting anything, so stale identity can never be mutated.
+// stepRecoverOnce holds ONE continuous LOCK_EX on the vault from the moment
+// disk state is read through identity verification AND the entire
+// recoverUnderLock state transition + seal/persist writes (m.recoverUnderLock
+// does NOT re-flock). Any job/nonce mismatch — even if the job changed between
+// an earlier snapshot and lock acquisition — returns ErrInFlightMismatch
+// without touching state.
 func (c *ProdMachineController) stepRecoverOnce(m *machine, job, nonce string, x executor, lastErr *error) (done bool, phaseStr string, err error) {
-	v, lf, lerr := c.openVaultLocked(syscall.LOCK_SH)
+	v, lf, lerr := c.openVaultLocked(syscall.LOCK_EX)
 	if errors.Is(lerr, syscall.ENOENT) {
 		return true, string(idle), nil
 	}
 	if lerr != nil {
-		return false, "", lerr
+		*lastErr = lerr
+		return false, "", nil
 	}
+	defer func() {
+		_ = syscall.Flock(int(lf.Fd()), syscall.LOCK_UN)
+		v.close()
+	}()
+	m.v = v
 	s, loadErr := v.load()
-	_ = syscall.Flock(int(lf.Fd()), syscall.LOCK_UN)
-	v.close()
 	if loadErr != nil {
+		// load() folds seal to manual; if raw read failed we must not proceed.
 		*lastErr = loadErr
-		return false, "unknown", nil
+		return false, "", loadErr
 	}
-	if s.Job != job || (nonce != "" && s.Nonce != nonce) {
+	// Seal presence check is fail-closed for IO/permission/corrupt errors.
+	if sealed, serr := c.sealStatus(v, s.Nonce); serr != nil {
+		return true, "", serr
+	} else if sealed && s.Phase != manual {
+		s.Phase = manual
+	}
+	if (job != "" && s.Job != job) || (nonce != "" && s.Nonce != nonce) {
 		return true, "", ErrInFlightMismatch
-	}
-	if s.Phase.open() {
-		return true, string(s.Phase), nil
 	}
 	if s.Phase == manual {
 		return true, string(manual), nil
 	}
-	// m.recover checks s.Job != job and s.Phase == manual under its OWN held
-	// exclusive lock before any write; identity (job+nonce) was also verified
-	// above under LOCK_SH immediately before this call.
-	*lastErr = m.recover(job, x)
-	_ = m.watch()
+	if s.Phase.open() {
+		return true, string(s.Phase), nil
+	}
+	// Full recovery transition under THIS SAME held LOCK_EX.
+	rerr := m.recoverUnderLock(s.Job, x)
+	*lastErr = rerr
+	// After recoverUnderLock completes, check phase under the SAME lock.
+	s2, lerr2 := v.load()
+	if lerr2 != nil {
+		return true, "", lerr2
+	}
+	if s2.Phase.open() || s2.Phase == manual {
+		return true, string(s2.Phase), rerrIfFatal(rerr)
+	}
 	return false, "", nil
 }
 
-// RunJob strictly binds (job, nonce): requires an existing active in-flight job
-// on disk with EXACTLY matching Job and (if non-empty) Nonce. Never starts a new
-// task from an open/idle/manual state.
-func (c *ProdMachineController) RunJob(ctx context.Context, job, nonce string, timeout time.Duration) (bool, ProdStatus, error) {
-	if job == "" || nonce == "" {
-		// If CLI omitted job/nonce for run, allow single-job resume ONLY when an
-		// active in-flight job exists; otherwise ErrInFlightMismatch.
-		ok, st, err := c.HasInFlightMatching("", job, nonce)
-		if err != nil {
-			return false, st, err
-		}
-		if !ok {
-			return false, st, ErrInFlightMismatch
-		}
-		return c.RecoverInFlight(ctx, st.Job, st.Nonce, timeout)
+func rerrIfFatal(err error) error {
+	// busy/deferred are expected transient retries, not terminal errors.
+	if errors.Is(err, busy) || errors.Is(err, deferred) || errors.Is(err, vaultLockBusy) {
+		return nil
 	}
-	return c.RecoverInFlight(ctx, job, nonce, timeout)
+	return err
+}
+
+// RunJob strictly binds (job, nonce): requires an existing active in-flight job
+// on disk with EXACTLY matching Job and Nonce. Never starts a new task from an
+// open/idle/manual state.
+func (c *ProdMachineController) RunJob(ctx context.Context, job, nonce string, timeout time.Duration) (bool, ProdStatus, error) {
+	ok, st, err := c.HasInFlightMatching("", job, nonce)
+	if err != nil {
+		return false, st, err
+	}
+	if !ok {
+		return false, st, ErrInFlightMismatch
+	}
+	return c.RecoverInFlight(ctx, st.Job, st.Nonce, timeout)
 }
 
 func prodSelfExecutor() executor {
 	bid := readBootIDBounded()
 	if bid == "" {
-		bid = readBootID()
+		bid = "unknown-boot"
 	}
 	t := int64(1)
 	if p, err := procProcess(os.Getpid()); err == nil && p.Ticks > 0 {
 		t = p.Ticks
 	}
-	id := randomID()
-	return executor{Proc: process{Boot: bid, PID: int64(os.Getpid()), Ticks: t}, UUID: id}
+	return executor{Proc: process{Boot: bid, PID: int64(os.Getpid()), Ticks: t}, UUID: randomID()}
 }
 
 // ClearManualFailure atomically (under ONE exclusive vault lock from read to
 // write-back) clears failed_manual_required ONLY when the recorded worker
-// process is dead. It removes the failed-<nonce> seal AND writes a canonical
-// zero-Job idle record (`Phase: idle, Job: ""`), satisfying protocol_linux.go
-// record.valid() (`if s.Phase == idle { return s.Job == "" }`) so a subsequent
-// close + reopen of the vault NEVER hits permanent load() denial.
+// process is dead (fail-closed process probe) and seal metadata/content is
+// valid (fail-closed seal probe).
+// ORDER (power-loss safe): FIRST v.save(record{Phase: idle, Nonce: s.Nonce}) —
+// Job cleared (satisfies record.valid()) while retaining Nonce anchor — and
+// fsync completes; THEN unlink failed-<nonce> seal. If power is lost between
+// those two steps, disk holds idle + surviving failed-<nonce> seal, which BOTH
+// barrier_linux.go:225 and SnapshotRO()/HasInFlightMatching treat as
+// failed_manual_required (manual lock NEVER lost). Seals and state are all
+// written strictly inside ONE held LOCK_EX.
+var (
+	// prodProcessProbe injectable for unit tests of I/O fail-closed behavior.
+	prodProcessProbe = func(pid int) (process, error) { return procProcess(pid) }
+	// clearManualBeforeUnlinkHook (tests only) runs AFTER idle is durably saved
+	// and BEFORE unlinking the seal; returning an error simulates power-loss
+	// interruption at that exact window (seal is left intact).
+	clearManualBeforeUnlinkHook func() error
+)
+
+func clearManualProbeDead(p process) error {
+	if !p.valid() {
+		return nil
+	}
+	q, err := prodProcessProbe(int(p.PID))
+	if err != nil {
+		if errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ESRCH) || os.IsNotExist(err) {
+			return nil // process genuinely absent
+		}
+		// EIO / EACCES / EPERM / parse failure: fail-closed, never assume dead.
+		return fmt.Errorf("worker process probe failed (fail-closed, refusing clear): %w", err)
+	}
+	if q.Ticks == p.Ticks && (p.Boot == "" || q.Boot == p.Boot || q.Boot == readBootID()) {
+		return errors.New("worker process still alive")
+	}
+	return nil
+}
+
 func (c *ProdMachineController) ClearManualFailure() error {
+	return c.clearManualFailureWithHook(clearManualBeforeUnlinkHook)
+}
+
+func (c *ProdMachineController) clearManualFailureWithHook(hook func() error) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	v, err := c.openRWVaultExisting()
@@ -427,7 +519,7 @@ func (c *ProdMachineController) ClearManualFailure() error {
 		return err
 	}
 	defer v.close()
-	lf, err := v.lock() // LOCK_EX held across entire read-verify-write critical section
+	lf, err := v.lock() // ONE LOCK_EX held across read-verify-save-unlink.
 	if err != nil {
 		return err
 	}
@@ -436,32 +528,54 @@ func (c *ProdMachineController) ClearManualFailure() error {
 	if err != nil {
 		return err
 	}
+	sealOK, serr := c.sealStatus(v, s.Nonce)
+	if serr != nil {
+		return serr // seal IO / permission / corrupt content -> fail closed
+	}
 	if s.Phase != manual {
-		return errors.New("state is not failed_manual_required")
-	}
-	if s.Worker.Proc.valid() {
-		if q, e := procProcess(int(s.Worker.Proc.PID)); e == nil && q.Ticks == s.Worker.Proc.Ticks && q.Boot == s.Worker.Proc.Boot {
-			return errors.New("worker still alive")
+		// idle with leftover seal from an interrupted previous clear is still
+		// allowed to finish cleanup; any other non-manual state refuses.
+		if !(s.Phase == idle && sealOK) {
+			return errors.New("state is not failed_manual_required")
 		}
 	}
-	// Remove negative seal BEFORE publishing clean idle state, then write a
-	// fresh canonical idle record with Job/Nonce/Resume/Phase-clean fields so
-	// v.load() after reopen succeeds without denied().
+	if err := clearManualProbeDead(s.Worker.Proc); err != nil {
+		return err
+	}
 	name := "failed-" + s.Nonce
-	if _, id, e := v.read(name, 0600); e == nil {
-		if err := v.remove(name, id, 0600); err != nil {
-			return err
+	var sealID fileID
+	if sealOK {
+		_, sealID, err = v.read(name, 0600)
+		if err != nil {
+			return fmt.Errorf("failed seal vanished during clear: %w", err)
 		}
 	}
-	// Use v.save with a record whose Phase == idle and Job == "" (invariant).
-	// Note: v.save's pending-marker unlink branch checks `s.Phase != idle` so
-	// idle publication never depends on BootUntil/clock lease expiry.
-	clean := record{Phase: idle}
+	// 1. Persist + fsync clean idle (Job=="") FIRST. Nonce anchor retained only
+	// until seal removal so an intervening power cut cannot lose the manual lock.
+	clean := record{Phase: idle, Nonce: s.Nonce}
 	if err := v.save(clean); err != nil {
 		return err
 	}
-	// Read-back verification before releasing the same exclusive lock: confirm
-	// on-disk state reloads cleanly and is open+idle with empty Job.
+	if err := v.dir.Sync(); err != nil {
+		return err
+	}
+	// Simulated power-loss / failure window between save(idle) and unlink(seal):
+	if hook != nil {
+		if herr := hook(); herr != nil {
+			return herr // returns WITHOUT deleting the seal: failure lock retained
+		}
+	}
+	// 2. Unlink seal second, inside the SAME exclusive lock.
+	if sealOK {
+		if err := v.remove(name, sealID, 0600); err != nil {
+			return err
+		}
+	}
+	// Drop the temporary Nonce anchor once seal is gone (clean canonical idle).
+	if err := v.save(record{Phase: idle}); err != nil {
+		return err
+	}
+	// Read-back verification before releasing the same exclusive lock.
 	back, err := v.load()
 	if err != nil || back.Phase != idle || back.Job != "" {
 		return fmt.Errorf("post-ClearManualFailure reload verification failed: phase=%s job=%q err=%v", back.Phase, back.Job, err)

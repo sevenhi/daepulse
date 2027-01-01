@@ -63,8 +63,8 @@ func init() {
 	// sample, non-positive/errno returns ErrMonoClockRead, never wall clock.
 	monoNowE = func() (time.Time, error) { return sampleClockBoottime() }
 	monoNow = sampleMonoNowForHooks
-	clockBootID = readBootID
-	nowBootID = readBootID
+	clockBootID = readBootIDMonotonic
+	nowBootID = readBootIDMonotonic
 	monoOffset = func() time.Duration { return 0 }
 }
 

@@ -299,6 +299,25 @@ func runFull(mode, target, src, backupDir, expectedSHA, confirm, rootPrefix, dat
 	}
 	defer unlockMaint()
 
+	// FIRST STEP after acquiring the maintenance lock for a new install: refuse
+	// if pending-generation.json exists (or has a non-ENOENT read error) BEFORE
+	// creating backups root, generation backup dir or writing any backup file.
+	if mode == modeInstall {
+		rootBR, roErr := upgrade.OpenDirAt(pdir, backupsRootName)
+		if roErr == nil {
+			pe, peErr := pendingGenerationExists(rootBR)
+			_ = rootBR.Close()
+			if peErr != nil {
+				return 1, fmt.Errorf("install pending-generation pre-check failed (fail-closed): %w", peErr)
+			}
+			if pe {
+				return 1, fmt.Errorf("%w: pending-generation.json already exists; refusing new install before creating backups", ErrFingerprint)
+			}
+		} else if !errors.Is(roErr, syscall.ENOENT) {
+			return 1, fmt.Errorf("open backups root for pending pre-check failed: %w", roErr)
+		}
+	}
+
 	// Record pre-existing operations.json digest to prove rollback never touches it.
 	opsPath := filepath.Join(effectiveData, opsRelativeDir, opsFileName)
 	beforeOps, opsBeforeExists, opsFerr := readOpsFingerprint(opsPath)
@@ -323,6 +342,7 @@ func runFull(mode, target, src, backupDir, expectedSHA, confirm, rootPrefix, dat
 	var rootBdir, bdir *os.File
 	var act generationPointerDoc
 	rollbackPendingSameID := false
+	cleanupPendingReadOnly := false
 	if mode == modeRollback {
 		rootBdir, err = upgrade.OpenDirAt(pdir, backupsRootName)
 		if err != nil {
@@ -343,34 +363,42 @@ func runFull(mode, target, src, backupDir, expectedSHA, confirm, rootPrefix, dat
 		if perr != nil || markerID != installID {
 			return 1, fmt.Errorf("generation.marker does not belong to install_id %s (cross-generation rollback refused)", installID)
 		}
-		// Pending-generation handling (E.1 power-loss contract):
-		//  - pending belonging to a DIFFERENT install_id (or malformed) blocks
-		//    rollback (fail-closed, never touch another generation's intent);
-		//  - pending belonging to THIS SAME install_id (+ matching payload sha)
-		//    marks an interrupted install of THIS generation: rollback performs
-		//    E.1 reverse-order compensation instead of refusing outright.
-		if pexists, perr := pendingGenerationExists(rootBdir); perr != nil {
-			return 1, fmt.Errorf("rollback pending-generation check failed (fail-closed): %w", perr)
-		} else if pexists {
+		// Read active-generation.json FIRST (before pending): the power-cut
+		// window between durably writing active.state=="rolled_back" and unlinking
+		// pending-generation.json MUST route directly to the read-only repeat
+		// branch (cleaning same-generation pending) and NEVER restorePrivateState.
+		actRead, aok, aerr := readActiveGeneration(rootBdir)
+		act = actRead
+		pendingPresent, perrP := pendingGenerationExists(rootBdir)
+		if perrP != nil {
+			return 1, fmt.Errorf("rollback pending-generation check failed (fail-closed): %w", perrP)
+		}
+		if pendingPresent {
 			pid, psha, pperr := readPendingGeneration(rootBdir)
 			if pperr != nil || pid != installID || psha != markerSHA {
 				return 1, fmt.Errorf("%w: pending-generation.json belongs to a different/unknown generation (cross-generation install intent); refusing rollback", ErrFingerprint)
 			}
-			rollbackPendingSameID = true
-		} else {
-			// Without pending intent, active-generation.json is REQUIRED for
-			// rollback: missing/unreadable/mismatched fails closed.
-			actRead, aok, aerr := readActiveGeneration(rootBdir)
-			act = actRead
-			if aerr != nil {
-				return 1, fmt.Errorf("active-generation.json invalid/unreadable: %w", aerr)
-			}
-			if !aok {
-				return 1, fmt.Errorf("%w: active-generation.json missing; refusing rollback of unknown generation state", ErrFingerprint)
-			}
+		}
+		if aerr != nil {
+			return 1, fmt.Errorf("active-generation.json invalid/unreadable: %w", aerr)
+		}
+		if aok {
 			if act.InstallID != installID || act.PayloadSHA != markerSHA {
 				return 1, fmt.Errorf("%w: target generation advanced to install_id=%s, refusing rollback of stale install_id=%s", ErrFingerprint, act.InstallID, installID)
 			}
+		}
+		switch {
+		case aok && act.State == stateRolledBack:
+			// Already rolled back (either cleanly or power-cut before pending unlink):
+			// read-only verification + removal of leftover same-gen pending.
+			cleanupPendingReadOnly = pendingPresent
+		case pendingPresent:
+			// Active is NOT rolled_back and same-gen pending exists -> E.1 compensation.
+			rollbackPendingSameID = true
+		case aok:
+			// Normal first rollback (no pending, active matches generation).
+		default:
+			return 1, fmt.Errorf("%w: active-generation.json missing; refusing rollback of unknown generation state", ErrFingerprint)
 		}
 	} else {
 		rootBdir, err = upgrade.MkdirAtDir(pdir, backupsRootName, permBackup)
@@ -567,10 +595,13 @@ func runFull(mode, target, src, backupDir, expectedSHA, confirm, rootPrefix, dat
 	if rerr != nil || perrMarker != nil || mIDrb != installID || (!rollbackPendingSameID && markerSHA != act.PayloadSHA) {
 		return 1, fmt.Errorf("%w: rollback generation.marker cross-check failed", ErrFingerprint)
 	}
-	// Cross-check __installed_sha__ (when present) against generation.marker
-	// payload sha for BOTH present-original and absent-original targets.
+	// Cross-check __installed_sha__ (MANDATORY strict 64 lowercase hex for ALL
+	// rollback and E.1 compensation targets) against generation.marker payload sha.
 	installedSHA := origManifest["__installed_sha__"]
-	if installedSHA != "" && installedSHA != markerSHA {
+	if !isStrictHex64(installedSHA) {
+		return 1, fmt.Errorf("%w: original.json missing/invalid __installed_sha__ (strict 64 lowercase hex required)", ErrFingerprint)
+	}
+	if installedSHA != markerSHA {
 		return 1, fmt.Errorf("%w: generation.marker payload sha disagrees with __installed_sha__ (cross-generation mismatch)", ErrFingerprint)
 	}
 
@@ -599,7 +630,12 @@ func runFull(mode, target, src, backupDir, expectedSHA, confirm, rootPrefix, dat
 		}
 		curSHA, _, _, serr := targetSHAOpenatNoFollow(pdir, base)
 		if origTarget == targetAbsentMark {
-			if serr != nil && !errors.Is(serr, syscall.ENOENT) {
+			// Target file reappearing on disk after rolled_back __absent__ must
+			// return non-zero (never silently report verified_original=true).
+			if serr == nil {
+				return 1, fmt.Errorf("%w: rolled-back original-absent target REAPPEARED on disk (cur=%s); refusing success", ErrFingerprint, curSHA)
+			}
+			if !errors.Is(serr, syscall.ENOENT) {
 				return 1, fmt.Errorf("%w: rolled-back original-absent target re-verification failed: %v", ErrFingerprint, serr)
 			}
 		} else if serr != nil || curSHA != origTarget {
@@ -608,6 +644,16 @@ func runFull(mode, target, src, backupDir, expectedSHA, confirm, rootPrefix, dat
 		afterOps, afterOpsExists, opsAfterErr := readOpsFingerprint(opsPath)
 		if opsAfterErr != nil || afterOpsExists != opsBeforeExists || afterOps != beforeOps {
 			return 1, fmt.Errorf("%w: operations.json fingerprint mismatch during read-only repeat rollback", ErrOpsExcluded)
+		}
+		// Clean leftover same-generation pending from the rolled_back->unlink
+		// power-cut window (only after read-only verification passed).
+		if cleanupPendingReadOnly {
+			if err := upgrade.UnlinkAtDir(rootBdir, pendingGenName); err != nil && !errors.Is(err, syscall.ENOENT) {
+				return 1, fmt.Errorf("clear leftover pending-generation intent in read-only repeat rollback: %w", err)
+			}
+			if err := upgrade.FsyncDir(rootBdir); err != nil {
+				return 1, err
+			}
 		}
 		fmt.Printf("rolled_back_repeat=readonly install_id=%s verified_original=true private_state_untouched=true\n", installID)
 		return 0, nil
@@ -649,8 +695,8 @@ func runFull(mode, target, src, backupDir, expectedSHA, confirm, rootPrefix, dat
 		}
 		if curSHA == origTarget {
 			// Already original: idempotent skip (do not rewrite target).
-		} else if curSHA != markerSHA && (installedSHA == "" || curSHA != installedSHA) {
-			return 1, fmt.Errorf("%w: in-place target sha=%s matches neither installed %s nor original %s (externally modified); refusing overwrite", ErrFingerprint, curSHA, markerSHA, origTarget)
+		} else if curSHA != installedSHA {
+			return 1, fmt.Errorf("%w: in-place target sha=%s matches neither installed %s nor original %s (externally modified); refusing overwrite", ErrFingerprint, curSHA, installedSHA, origTarget)
 		} else {
 			if err := upgrade.AtomicInstallAt(pdir, base, backupBytes, wantPerm); err != nil {
 				return 1, fmt.Errorf("atomic restore: %w", err)

@@ -87,6 +87,14 @@ func leaseCrossDomain(leaseBoot string) (crossBoot, torn bool) {
 //     instead route to cross-domain refusal or recover() rebind logic (see
 //     leaseCrossDomain).
 func checkLeaseExpired(envNow func() time.Time, leaseBoot string, until time.Time) (expired bool, err error) {
+	// Production strict domain: verify boot_id readability FIRST so a kernel
+	// boot_id read fault never falls through to the wall-clock (nowBootID()=="")
+	// branch below.
+	if strictBootIDCheck != nil {
+		if _, serr := strictBootIDCheck(); serr != nil {
+			return false, fmt.Errorf("%w: boot_id read failed in lease check: %v", ErrMonoClockRead, serr)
+		}
+	}
 	if nowBootID() == "" {
 		now := envNow()
 		return !now.Before(until), nil
@@ -130,6 +138,12 @@ var clockBootID = func() string { return "" }
 // nowBootID returns the current kernel boot_id for binding persisted lease
 // deadlines to CLOCK_BOOTTIME. Untagged builds return "" (wall-clock behavior).
 var nowBootID = func() string { return "" }
+
+// strictBootIDCheck, when non-nil (bound by BindProductionMonotonicHooks on
+// Linux), forces lease checks to fail closed on boot_id read failure instead of
+// entering the untagged `nowBootID() == ""` wall-clock branch. Declared here in
+// the untagged file so cross-GOOS builds always see the symbol.
+var strictBootIDCheck func() (string, error)
 
 // bootLeaseExpired is a pure comparison helper retained for callers that only
 // need a boolean answer (no state transition decision). It takes at most ONE

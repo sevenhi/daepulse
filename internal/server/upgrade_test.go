@@ -52,6 +52,25 @@ func (f *fakeUpgrade) accept(job, action, target string, parts map[string][]byte
 	return action != "offline" || len(parts) == 3
 }
 func TestUpgradeContract(t *testing.T) {
+	// Isolate platform execution capability AND enablement credential paths
+	// for the ENTIRE test (including arm64 where UpgradeExecutionEnabled=true)
+	// so NO subtest ever touches host /etc/daepulse/upgrade/operations.json or
+	// host enablement credential paths. Do NOT call t.Parallel with globals.
+	savedCap, savedPaths := platformExecutionEnabled, localEnablementPaths
+	platformExecutionEnabled = false
+	tmpCredDir := t.TempDir()
+	localEnablementPaths = struct {
+		cred, upgrader, initScript string
+		uid, gid                   uint32
+	}{
+		cred:       filepath.Join(tmpCredDir, "enablement.json"),
+		upgrader:   filepath.Join(tmpCredDir, "daepulse-upgrader"),
+		initScript: filepath.Join(tmpCredDir, "daepulse-upgrader.init"),
+		uid:        uint32(os.Geteuid()),
+		gid:        uint32(os.Getegid()),
+	}
+	t.Cleanup(func() { platformExecutionEnabled, localEnablementPaths = savedCap, savedPaths })
+
 	cfg := config.Default()
 	cfg.Storage.DataDir = t.TempDir()
 	cfg.Auth.AdminToken = "test-admin-upgrade"
@@ -132,11 +151,6 @@ func TestUpgradeContract(t *testing.T) {
 		mock.view = upgradeStatus{Phase: "idle"}
 	})
 	a.enabled = true
-	// Isolate platform enablement + credential paths so this test does not
-	// depend on host /etc/daepulse or run differently on linux/arm64 vs amd64.
-	savedCap, savedPaths := platformExecutionEnabled, localEnablementPaths
-	platformExecutionEnabled = false
-	defer func() { platformExecutionEnabled, localEnablementPaths = savedCap, savedPaths }()
 	dir := t.TempDir()
 	if e := os.WriteFile(filepath.Join(dir, "operations.json"), []byte(`{"Phases":{}}`), 0600); e != nil {
 		t.Fatal(e)

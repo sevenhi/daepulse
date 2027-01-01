@@ -3,9 +3,11 @@ package server
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
+	"time"
 )
 
 // Only the offline harness supplies a private directory for operationStore.
@@ -128,76 +130,139 @@ func (o operations) locked() bool {
 	return o.Phases[o.Last] == "failed_manual_required" || o.Last != "" && !finished(o.Phases[o.Last])
 }
 func (s *operationStore) updateProd(change func(*operations) bool) (operations, error) {
+	return s.updateProdTimeout(DefaultOpsLockTimeout, change)
+}
+
+func (s *operationStore) updateProdTimeout(timeout time.Duration, change func(*operations) bool) (operations, error) {
 	var zero operations
 	st, err := s.prodOpen()
 	if err != nil || st == nil {
 		return zero, errOperation
 	}
 	defer st.Close()
-	doc, err := st.Load()
-	if err != nil || doc.Phases == nil {
-		return zero, errOperation
-	}
-	orig := make(map[string]string, len(doc.Phases))
-	phases := make(map[string]string, len(doc.Phases))
-	for k, v := range doc.Phases {
-		orig[k] = v
-		phases[k] = v
-	}
-	o := operations{Last: deriveLast(phases), Phases: phases}
-	if !change(&o) {
-		return o, nil
-	}
-	// Never persist empty Last or missing phase values.
-	if o.Last != "" && o.Phases[o.Last] == "" {
-		return zero, errOperation
-	}
-	if s.prodSaveHook != nil {
-		if herr := s.prodSaveHook(); herr != nil {
-			return zero, errOperation
+	// ONE bounded exclusive lock across Load -> modify -> SaveNext (no nested
+	// flock, no cross-lock lost update). Never call st.Load/st.SaveNext inside fn.
+	out := zero
+	cleanupTargets := map[string]bool{}
+	err = st.WithOpsLock(timeout, func(doc OpsDocument, save func(map[string]string) (uint64, error)) error {
+		if doc.Phases == nil {
+			return ErrOpsCorrupt
 		}
-	}
-	if _, err := st.SaveNext(o.Phases); err != nil {
-		// Guarantee NO stuck `preparing` placeholder survives a failed write:
-		// if (partial/uncertain write) on-disk doc contains a preparing entry
-		// that differed from orig, rewrite orig phases to release busy state.
-		if cur, lerr := st.Load(); lerr == nil {
-			needsHeal := false
-			for k, v := range cur.Phases {
-				if v == "preparing" && orig[k] != "preparing" {
-					needsHeal = true
-					break
+		orig := make(map[string]string, len(doc.Phases))
+		phases := make(map[string]string, len(doc.Phases))
+		for k, v := range doc.Phases {
+			orig[k] = v
+			phases[k] = v
+		}
+		o := operations{Last: deriveLast(phases), Phases: phases}
+		if !change(&o) {
+			out = o
+			return nil
+		}
+		for k, v := range o.Phases {
+			if v == "preparing" && orig[k] != "preparing" {
+				cleanupTargets[k] = true
+			}
+		}
+		if o.Last != "" && o.Phases[o.Last] == "" {
+			return errOperation
+		}
+		if s.prodSaveHook != nil {
+			if herr := s.prodSaveHook(); herr != nil {
+				return errOperation
+			}
+		}
+		if _, werr := save(o.Phases); werr != nil {
+			return werr
+		}
+		out = o
+		return nil
+	})
+	if err != nil {
+		if errors.Is(err, ErrOpsLockTimeout) {
+			return zero, err
+		}
+		if len(cleanupTargets) > 0 {
+			healErr := st.WithOpsLock(DefaultOpsLockTimeout, func(doc OpsDocument, save func(map[string]string) (uint64, error)) error {
+				if doc.Phases == nil {
+					return nil
 				}
-			}
-			if needsHeal {
-				_, _ = st.SaveNext(orig)
+				changed := false
+				np := map[string]string{}
+				for k, v := range doc.Phases {
+					if v == "preparing" && cleanupTargets[k] {
+						np[k] = "aborted_rejected"
+						changed = true
+					} else {
+						np[k] = v
+					}
+				}
+				if changed {
+					_, serr := save(np)
+					return serr
+				}
+				return nil
+			})
+			if healErr != nil {
+				return zero, fmt.Errorf("%w (and journal cleanup failed: %v)", errOperation, healErr)
 			}
 		}
 		return zero, errOperation
 	}
-	return o, nil
+	return out, nil
 }
 
-// clearStuckPreparing best-effort replaces a non-terminal `preparing` placeholder
-// left by a failed subsequent journal write with terminal aborted_rejected so
-// future requests never block on phantom busy. Idempotent, never clobbers a
-// phase that has already advanced beyond `preparing`.
-func (s *operationStore) clearStuckPreparing(id string) {
-	_, _ = s.update(func(o *operations) bool {
+// finishPreparing converts a non-terminal `preparing` placeholder for id into
+// terminal phase (default aborted_rejected) and propagates any persist error.
+// Idempotent, never clobbers a phase that already advanced beyond `preparing`.
+func (s *operationStore) finishPreparing(id string, terminalPhase string) error {
+	if id == "" {
+		return nil
+	}
+	if terminalPhase == "" {
+		terminalPhase = "aborted_rejected"
+	}
+	_, err := s.update(func(o *operations) bool {
 		if o.Phases[id] != "preparing" {
 			return false
 		}
-		o.Phases[id] = "aborted_rejected"
+		o.Phases[id] = terminalPhase
 		if o.Last == id {
 			o.Last = deriveLast(o.Phases)
-			// Prefer another non-finished job if deriveLast returned none; for
-			// locked() only o.Last's phase matters.
 			if o.Last == "" || finished(o.Phases[o.Last]) {
 				o.Last = id
 			}
 		}
 		return true
 	})
+	return err
+}
+
+func (s *operationStore) clearStuckPreparing(id string) error {
+	return s.finishPreparing(id, "aborted_rejected")
+}
+
+// clearManualLock clears failed_manual_required in the persisted operations
+// journal (mapping it to terminal aborted_recovered while KEEPING the operation
+// ID key for anti-replay) so locked() becomes false and subsequent NEW requests
+// can enter acceptance. Persisted via the same single-lock path so it survives
+// restart. Idempotent and non-destructive when there is no manual lock.
+func (s *operationStore) clearManualLock() error {
+	_, err := s.update(func(o *operations) bool {
+		changed := false
+		for id, ph := range o.Phases {
+			if ph == "failed_manual_required" {
+				o.Phases[id] = "aborted_recovered"
+				changed = true
+			}
+		}
+		if !changed {
+			return false
+		}
+		o.Last = deriveLast(o.Phases)
+		return true
+	})
+	return err
 }
 
 func (s *operationStore) reserve(id string) bool {
