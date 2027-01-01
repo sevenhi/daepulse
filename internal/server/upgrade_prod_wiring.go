@@ -10,6 +10,14 @@ import (
 
 func syscallGeteuid() int { return os.Geteuid() }
 
+func init() {
+	prodVaultCleanIdleProbeFn = func() bool {
+		mc := upgrade.NewProdMachineController(upgrade.DefaultProductionPaths())
+		st, err := mc.SnapshotRO()
+		return err == nil && st.Phase == "idle"
+	}
+}
+
 // productionJournalOpener opens an existing strict operations.json via
 // ProductionOpsStore (Load/SaveNext) without ever creating or initializing it
 // at startup. Tests override the directory/uid through productionOpsTestDir.

@@ -57,6 +57,10 @@ var (
 // Load/Update/Save paths (never blocks indefinitely on a wedged holder).
 const DefaultOpsLockTimeout = 2 * time.Second
 
+// prodVaultCleanIdleProbeFn, when bound by upgrade_prod_wiring.go init, returns
+// true ONLY if the real vault currently has NO manual seal and clean Phase=idle.
+var prodVaultCleanIdleProbeFn func() bool
+
 // OpenProductionOpsStore opens the fixed production directory. Requires root.
 func OpenProductionOpsStore() (*ProductionOpsStore, error) {
 	return OpenOpsStoreAt(ProductionOperationsDir, 0)

@@ -12,6 +12,34 @@ import (
 
 var deferred = errors.New("recovery handed to later supervisor")
 
+// managedPanelLifecycle is implemented ONLY by the production procd-backed env
+// (prodRecoverEnv). Under procd the supervised daemon runs the installed binary
+// at its fixed target path (e.g. /usr/bin/daepulse) — NOT a direct exec of the
+// vault `panel` file — so its /proc/<pid>/exe inode is the on-disk target inode,
+// while s.Live is synchronized to that installed inode. VM harness and test
+// simulations do not implement this interface and keep vault inode == exe inode.
+type managedPanelLifecycle interface {
+	managedPanelExeID() (fileID, bool) // current on-disk managed binary inode (stat, no symlink follow)
+	managedDiskSHAOK(proofSHA string) bool
+}
+
+func (m *machine) managedLiveID(fallback fileID) fileID {
+	if ml, ok := m.env.(managedPanelLifecycle); ok {
+		if id, ok := ml.managedPanelExeID(); ok && id.Ino != 0 {
+			return id
+		}
+	}
+	return fallback
+}
+
+func (m *machine) syncLiveToManaged(s *record) {
+	if ml, ok := m.env.(managedPanelLifecycle); ok {
+		if id, ok := ml.managedPanelExeID(); ok && id.Ino != 0 {
+			s.Live = id
+		}
+	}
+}
+
 func (m *machine) healthy(s record, p proof, original bool) bool {
 	var first process
 	for i := 0; i < 2; i++ {
@@ -27,7 +55,11 @@ func (m *machine) healthy(s record, p proof, original bool) bool {
 		}
 		first = o.Panel
 		data, id, e := m.v.read("panel", 0555)
-		if e != nil || id != s.Live {
+		_, managed := m.env.(managedPanelLifecycle)
+		if e != nil || (!managed && id != s.Live) || (managed && m.managedLiveID(fileID{}) != s.Live) {
+			return false
+		}
+		if ml, ok := m.env.(managedPanelLifecycle); ok && !ml.managedDiskSHAOK(p.SHA) {
 			return false
 		}
 		web, e := p.check(m.recoveryKeys, data, "0.0.0", m.arch)
@@ -167,7 +199,11 @@ func (m *machine) execute(a ack) error {
 	}
 	// Re-read both signed artifacts from pinned identities immediately before stop.
 	o := m.env.observe()
-	if o.Panel != s.Parent || o.Exe != s.Original || o.SHA != s.Old.SHA {
+	origExeID := s.Original
+	if _, ok := m.env.(managedPanelLifecycle); ok {
+		origExeID = m.managedLiveID(origExeID)
+	}
+	if o.Panel != s.Parent || o.Exe != origExeID || o.SHA != s.Old.SHA {
 		if _, ferr := checkLeaseExpired(m.env.now, lb, s.BootUntil); ferr != nil {
 			return ferr
 		}
@@ -247,7 +283,7 @@ func (m *machine) execute(a ack) error {
 	if e = m.point("swapped"); e != nil {
 		return e
 	}
-	s.Live = s.Stage
+	s.Live = m.managedLiveID(s.Stage)
 	return m.verifyLive(&s, false, complete)
 }
 func (m *machine) replace(name string) error {
@@ -272,18 +308,27 @@ func (m *machine) verifyLive(s *record, old bool, end phase) error {
 		return e
 	}
 	data, id, e := m.v.read("panel", 0555)
-	if e == nil && id == s.Live {
+	_, managed := m.env.(managedPanelLifecycle)
+	if e == nil && (id == s.Live || (managed && m.managedLiveID(s.Live) == s.Live)) {
 		// Probe clock health before startChecked's boolean v.save so an EIO
 		// inside save is never silently converted into rollback/fail.
 		if _, err := checkLeaseExpired(m.env.now, m.v.leaseBoot(*s), s.BootUntil); err != nil {
 			return err
 		}
-		if _, e = p.check(m.recoveryKeys, data, "0.0.0", m.arch); e == nil && m.startChecked(s, p, id) && m.healthy(*s, p, false) {
-			if e = m.finish(s, end); e != nil {
-				return e
+		if _, e = p.check(m.recoveryKeys, data, "0.0.0", m.arch); e == nil && m.startChecked(s, p, id) {
+			// After procd started the verified on-disk binary, record its real
+			// inode in s.Live and persist BEFORE healthy() checks o.Exe == s.Live.
+			m.syncLiveToManaged(s)
+			if m.v.save(*s) != nil {
+				return denied
 			}
-			m.gate.release()
-			return nil
+			if m.healthy(*s, p, false) {
+				if e = m.finish(s, end); e != nil {
+					return e
+				}
+				m.gate.release()
+				return nil
+			}
 		}
 	}
 	if old {
@@ -320,7 +365,11 @@ func (m *machine) rollback(s *record) error {
 	}
 	if !m.env.quiet() {
 		o := m.env.observe()
-		if !s.Started.valid() || o.Panel != s.Started || o.Exe != s.Stage || o.SHA != s.Next.SHA || !m.env.stop(s.Started, 15*time.Second) || !m.env.quiet() {
+		stageExeID := s.Stage
+		if _, ok := m.env.(managedPanelLifecycle); ok {
+			stageExeID = m.managedLiveID(stageExeID)
+		}
+		if !s.Started.valid() || o.Panel != s.Started || o.Exe != stageExeID || o.SHA != s.Next.SHA || !m.env.stop(s.Started, 15*time.Second) || !m.env.quiet() {
 			if _, ferr := checkLeaseExpired(m.env.now, lb, s.BootUntil); ferr != nil {
 				return ferr
 			}
@@ -618,18 +667,18 @@ func (m *machine) recoverUnderLock(job string, x executor) error {
 	s.Base = base
 	data, id, e := m.v.read("panel", 0555)
 	if e == nil && id == s.Restore && digest(data) == s.Old.SHA {
-		s.Live = id
+		s.Live = m.managedLiveID(id)
 		return m.verifyLive(&s, true, rolled)
 	}
-	if s.Resume == rolling || s.Resume == restoring && s.Live != s.Stage {
+	if s.Resume == rolling || s.Resume == restoring && s.Live != s.Stage && m.managedLiveID(s.Live) != s.Stage {
 		return m.rollback(&s)
 	}
 	if e == nil && id == s.Stage && digest(data) == s.Next.SHA {
-		s.Live = id
+		s.Live = m.managedLiveID(id)
 		return m.verifyLive(&s, false, complete)
 	}
 	if m.oldDisk(s) {
-		s.Live = s.Original
+		s.Live = m.managedLiveID(s.Original)
 		return m.verifyLive(&s, true, recovered)
 	}
 	return m.rollback(&s)
@@ -665,7 +714,11 @@ func (m *machine) startup(expected proof, deadline time.Time) error {
 	}
 	if !m.env.quiet() {
 		o := m.env.observe()
-		if o.Exe != id || o.SHA != expected.SHA {
+		expExeID := id
+		if _, ok := m.env.(managedPanelLifecycle); ok {
+			expExeID = m.managedLiveID(id)
+		}
+		if o.Exe != expExeID || o.SHA != expected.SHA {
 			return denied
 		}
 		return nil

@@ -320,6 +320,10 @@ func (c *ProdMachineController) newMachine(v *vault, env environment) *machine {
 	return m
 }
 
+// prodRecoverStepHook is a test-only hook invoked at the top of each recovery
+// loop iteration before stepRecoverOnce (nil in production).
+var prodRecoverStepHook func(iter int)
+
 // RecoverInFlight drives an existing armed/in-flight job matching (job, nonce)
 // through machine.recover under per-transition vault locks. With no in-flight
 // job on disk and no explicit --job/--nonce, returns (false, st, nil) ("nothing
@@ -343,7 +347,12 @@ func (c *ProdMachineController) RecoverInFlight(ctx context.Context, job, nonce 
 		// above and never reaches here.
 		return false, st, nil
 	}
+	// Pin BOTH job and nonce from this initial snapshot (including argument-less
+	// boot-recover where nonce was ""). Every recovery step re-verifies BOTH under
+	// the same held LOCK_EX so a generation change between steps returns
+	// ErrInFlightMismatch instead of recovering a newer generation's job.
 	targetJob := st.Job
+	targetNonce := st.Nonce
 
 	m := c.newMachine(nil, newProdRecoverEnv(c.paths))
 
@@ -357,8 +366,11 @@ func (c *ProdMachineController) RecoverInFlight(ctx context.Context, job, nonce 
 	// subsequent iterations treat our own live process as an external worker
 	// and return busy forever.
 	x := prodSelfExecutor()
-	for {
-		doneNow, curPhase, cerr := c.stepRecoverOnce(m, targetJob, nonce, x, &lastErr)
+	for iter := 0; ; iter++ {
+		if prodRecoverStepHook != nil {
+			prodRecoverStepHook(iter)
+		}
+		doneNow, curPhase, cerr := c.stepRecoverOnce(m, targetJob, targetNonce, x, &lastErr)
 		if cerr != nil {
 			return true, st, cerr
 		}
@@ -388,12 +400,12 @@ func (c *ProdMachineController) RecoverInFlight(ctx context.Context, job, nonce 
 // without touching state.
 func (c *ProdMachineController) stepRecoverOnce(m *machine, job, nonce string, x executor, lastErr *error) (done bool, phaseStr string, err error) {
 	v, lf, lerr := c.openVaultLocked(syscall.LOCK_EX)
-	if errors.Is(lerr, syscall.ENOENT) {
-		return true, string(idle), nil
-	}
 	if lerr != nil {
+		// Fail closed: vault lock file missing (ENOENT), deleted/replaced
+		// (nlink==0 or inode mismatch), non-regular or unreadable -> error, never
+		// "nothing to recover / success".
 		*lastErr = lerr
-		return false, "", nil
+		return true, "unknown", fmt.Errorf("vault lock acquire/open failed (fail-closed): %w", lerr)
 	}
 	defer func() {
 		_ = syscall.Flock(int(lf.Fd()), syscall.LOCK_UN)
@@ -421,13 +433,21 @@ func (c *ProdMachineController) stepRecoverOnce(m *machine, job, nonce string, x
 	if s.Phase.open() {
 		return true, string(s.Phase), nil
 	}
+	// Re-verify generation identity on the exact loaded record under THIS lock
+	// right before running recovery (job AND pinned nonce must both match).
+	if (job != "" && s.Job != job) || (nonce != "" && s.Nonce != nonce) {
+		return true, "", ErrInFlightMismatch
+	}
 	// Full recovery transition under THIS SAME held LOCK_EX.
 	rerr := m.recoverUnderLock(s.Job, x)
 	*lastErr = rerr
-	// After recoverUnderLock completes, check phase under the SAME lock.
+	// After recoverUnderLock completes, check phase and generation under the SAME lock.
 	s2, lerr2 := v.load()
 	if lerr2 != nil {
 		return true, "", lerr2
+	}
+	if (job != "" && s2.Job != job) || (nonce != "" && s2.Nonce != nonce) {
+		return true, "", ErrInFlightMismatch
 	}
 	if s2.Phase.open() || s2.Phase == manual {
 		return true, string(s2.Phase), rerrIfFatal(rerr)

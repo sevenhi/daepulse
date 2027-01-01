@@ -91,9 +91,23 @@ func checkLeaseExpired(envNow func() time.Time, leaseBoot string, until time.Tim
 	// boot_id read fault never falls through to the wall-clock (nowBootID()=="")
 	// branch below.
 	if strictBootIDCheck != nil {
-		if _, serr := strictBootIDCheck(); serr != nil {
+		// Single-shot strict domain: read boot_id ONCE via strictBootIDCheck and
+		// sample the monotonic clock ONCE via sampleMonoNow. NEVER re-read
+		// nowBootID() a second time (whose failure returning "" would silently
+		// fall through to wall-clock time comparison).
+		bid, serr := strictBootIDCheck()
+		if serr != nil || bid == "" {
 			return false, fmt.Errorf("%w: boot_id read failed in lease check: %v", ErrMonoClockRead, serr)
 		}
+		sample, serr := sampleMonoNow()
+		if serr != nil {
+			return false, fmt.Errorf("%w (checkpoint lease check)", serr)
+		}
+		if leaseBoot == "" || bid != leaseBoot {
+			// Cross-boot or torn lease domain: never compare same-domain expiry.
+			return false, nil
+		}
+		return !sample.Before(until), nil
 	}
 	if nowBootID() == "" {
 		now := envNow()

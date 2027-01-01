@@ -65,6 +65,17 @@ func init() {
 	monoNow = sampleMonoNowForHooks
 	clockBootID = readBootIDMonotonic
 	nowBootID = readBootIDMonotonic
+	// Bind strictBootIDCheck to the shared strict reader wrapper that delegates
+	// to the current nowBootID hook (so harness tests injecting simulated boot_id
+	// via nowBootID keep identical semantics, while real boot_id failures never
+	// silently fall back to wall-clock inside checkLeaseExpired).
+	strictBootIDCheck = func() (string, error) {
+		s := nowBootID()
+		if s == "" {
+			return "", ErrBootIDRead
+		}
+		return s, nil
+	}
 	monoOffset = func() time.Duration { return 0 }
 }
 

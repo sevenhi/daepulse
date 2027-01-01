@@ -546,6 +546,12 @@ func (m *machine) acknowledge(a ack) (fileID, error) {
 	if e != nil || s.Phase != prepared || a.Job != s.Job || a.Nonce != s.Nonce || !m.env.now().Before(s.Until) {
 		return fileID{}, denied
 	}
+	// Pre-ACK executor inode binding (production procd env): verify that our
+	// own /proc/self/exe inode matches the pinned target upgrader binary inode
+	// BEFORE writing ACK. Environments without this verifier keep prior logic.
+	if ver, ok := m.env.(interface{ ackExecutorInodeOK() bool }); ok && !ver.ackExecutorInodeOK() {
+		return fileID{}, denied
+	}
 	raw, _ := json.Marshal(a)
 	return m.v.create(s.ackName(), raw, 0600)
 }

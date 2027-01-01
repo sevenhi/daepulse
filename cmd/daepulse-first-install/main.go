@@ -343,6 +343,7 @@ func runFull(mode, target, src, backupDir, expectedSHA, confirm, rootPrefix, dat
 	var act generationPointerDoc
 	rollbackPendingSameID := false
 	cleanupPendingReadOnly := false
+	compensateOverActiveA := false
 	if mode == modeRollback {
 		rootBdir, err = upgrade.OpenDirAt(pdir, backupsRootName)
 		if err != nil {
@@ -382,7 +383,18 @@ func runFull(mode, target, src, backupDir, expectedSHA, confirm, rootPrefix, dat
 		if aerr != nil {
 			return 1, fmt.Errorf("active-generation.json invalid/unreadable: %w", aerr)
 		}
-		if aok {
+		// Deadlock-free cross-generation pending compensation: install A finished
+		// (active=A, state=active), then install B wrote pending=B and powered off
+		// before writing active=B (active still A, pending=B). Rollback of B MUST
+		// be allowed when pending precisely matches B (same install_id + sha,
+		// which is also cross-checked against B's original.json __installed_sha__
+		// below) and active points at an older/different live generation A. Other
+		// stale-install_id rollbacks (without matching pending) stay refused.
+		pendingOverOtherActive := pendingPresent && aok && act.State == stateActive && act.InstallID != installID
+		if pendingOverOtherActive {
+			compensateOverActiveA = true
+		}
+		if aok && !compensateOverActiveA {
 			if act.InstallID != installID || act.PayloadSHA != markerSHA {
 				return 1, fmt.Errorf("%w: target generation advanced to install_id=%s, refusing rollback of stale install_id=%s", ErrFingerprint, act.InstallID, installID)
 			}
@@ -720,9 +732,24 @@ func runFull(mode, target, src, backupDir, expectedSHA, confirm, rootPrefix, dat
 		return 1, fmt.Errorf("%w: operations.json changed during rollback", ErrOpsExcluded)
 	}
 	// Persist explicit rolled_back state in active-generation.json BEFORE
-	// removing pending-generation.json (if compensating), both fsynced. A
-	// subsequent repeat rollback enters the read-only branch above and never
-	// touches private state created after this point.
+	// removing pending-generation.json (if compensating), both fsynced — EXCEPT
+	// when compensating an interrupted install B over still-active generation A:
+	// in that case active=A MUST remain untouched (never clobbered with B), and
+	// only B's leftover pending-generation.json is removed so subsequent installs
+	// (or operations on A) are no longer blocked by pending=B.
+	if compensateOverActiveA {
+		if err := upgrade.UnlinkAtDir(rootBdir, pendingGenName); err != nil && !errors.Is(err, syscall.ENOENT) {
+			return 1, fmt.Errorf("clear interrupted pending B after E.1 compensation over active A: %w", err)
+		}
+		if err := upgrade.FsyncDir(rootBdir); err != nil {
+			return 1, err
+		}
+		if err := upgrade.FsyncDir(bdir); err != nil {
+			return 1, err
+		}
+		fmt.Printf("compensated_pending_over_active=true install_id=%s preserved_active_install_id=%s sha256=%s operations_preserved=true\n", installID, act.InstallID, origTarget)
+		return 0, nil
+	}
 	actRaw, _ := json.Marshal(generationPointerDoc{InstallID: installID, PayloadSHA: markerSHA, State: stateRolledBack})
 	if err := upgrade.AtomicInstallAt(rootBdir, activeGenName, actRaw, permState); err != nil {
 		return 1, fmt.Errorf("write rolled-back active generation pointer: %w", err)

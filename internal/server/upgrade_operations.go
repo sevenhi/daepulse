@@ -3,7 +3,6 @@ package server
 import (
 	"encoding/json"
 	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
@@ -140,10 +139,11 @@ func (s *operationStore) updateProdTimeout(timeout time.Duration, change func(*o
 		return zero, errOperation
 	}
 	defer st.Close()
-	// ONE bounded exclusive lock across Load -> modify -> SaveNext (no nested
-	// flock, no cross-lock lost update). Never call st.Load/st.SaveNext inside fn.
+	// ONE bounded exclusive lock across Load -> modify -> SaveNext AND (on write
+	// failure) the compensating rollback of ONLY the preparing entries THIS call
+	// newly introduced. NEVER acquires a second lock (no window to clobber a
+	// concurrent same-ID operation or fail from a second lock acquisition).
 	out := zero
-	cleanupTargets := map[string]bool{}
 	err = st.WithOpsLock(timeout, func(doc OpsDocument, save func(map[string]string) (uint64, error)) error {
 		if doc.Phases == nil {
 			return ErrOpsCorrupt
@@ -159,9 +159,14 @@ func (s *operationStore) updateProdTimeout(timeout time.Duration, change func(*o
 			out = o
 			return nil
 		}
+		// ONLY entries whose previous on-disk phase was NOT already `preparing`
+		// belong to this transaction; entries that were ALREADY `preparing`
+		// before this lock (e.g. a concurrent same-ID winner's persisted reserve)
+		// are NEVER touched by our cleanup.
+		newlyPreparing := map[string]bool{}
 		for k, v := range o.Phases {
 			if v == "preparing" && orig[k] != "preparing" {
-				cleanupTargets[k] = true
+				newlyPreparing[k] = true
 			}
 		}
 		if o.Last != "" && o.Phases[o.Last] == "" {
@@ -169,47 +174,73 @@ func (s *operationStore) updateProdTimeout(timeout time.Duration, change func(*o
 		}
 		if s.prodSaveHook != nil {
 			if herr := s.prodSaveHook(); herr != nil {
-				return errOperation
+				return s.rollbackInLockSave(save, o, orig, newlyPreparing, herr)
 			}
 		}
 		if _, werr := save(o.Phases); werr != nil {
-			return werr
+			return s.rollbackInLockSave(save, o, orig, newlyPreparing, werr)
 		}
 		out = o
 		return nil
 	})
 	if err != nil {
-		if errors.Is(err, ErrOpsLockTimeout) {
-			return zero, err
-		}
-		if len(cleanupTargets) > 0 {
-			healErr := st.WithOpsLock(DefaultOpsLockTimeout, func(doc OpsDocument, save func(map[string]string) (uint64, error)) error {
-				if doc.Phases == nil {
-					return nil
-				}
-				changed := false
-				np := map[string]string{}
-				for k, v := range doc.Phases {
-					if v == "preparing" && cleanupTargets[k] {
-						np[k] = "aborted_rejected"
-						changed = true
-					} else {
-						np[k] = v
-					}
-				}
-				if changed {
-					_, serr := save(np)
-					return serr
-				}
-				return nil
-			})
-			if healErr != nil {
-				return zero, fmt.Errorf("%w (and journal cleanup failed: %v)", errOperation, healErr)
-			}
-		}
-		return zero, errOperation
+		return zero, err
 	}
 	return out, nil
+}
+
+// rollbackInLockSave runs INSIDE the caller's held LOCK_EX callback (same held
+// lock, never a second WithOpsLock) to produce a snapshot with NO stuck preparing
+// introduced or stranded by this failed write, and persists it once:
+//   - entries this call newly turned INTO `preparing` (orig[k] != "preparing") are
+//     reverted to orig (removed if absent before) so we never erase or mutate a
+//     concurrent same-ID record that was ALREADY `preparing` on disk;
+//   - entries this call explicitly transitioned FROM `preparing` TO a terminal
+//     phase (the failed finishPreparing write) are set to that terminal phase so
+//     no stuck `preparing` is left behind on disk;
+//   - every other entry is restored to exact orig (undoing any uncertain partial
+//     write while holding the lock).
+//
+// In-memory `o` is updated too. If the rollback write also fails, returns
+// errors.Join(origErr, cleanupErr); otherwise returns origErr (caller maps to 503).
+func (s *operationStore) rollbackInLockSave(save func(map[string]string) (uint64, error), o operations, orig map[string]string, newlyPreparing map[string]bool, origErr error) error {
+	back := make(map[string]string, len(orig))
+	for k, v := range orig {
+		back[k] = v
+	}
+	needSave := len(newlyPreparing) > 0
+	for k := range newlyPreparing {
+		if prev, ok := orig[k]; ok {
+			back[k] = prev
+		} else {
+			delete(back, k)
+		}
+	}
+	// Complete any explicit in-flight preparing->terminal intent that failed to
+	// persist so the entry is never left stuck in `preparing` on disk.
+	for k, prev := range orig {
+		if prev == "preparing" {
+			if next, ok := o.Phases[k]; ok && next != "preparing" {
+				back[k] = next
+				needSave = true
+			}
+		}
+	}
+	o.Phases = back
+	o.Last = deriveLast(back)
+	for k, v := range back {
+		if v == "preparing" && newlyPreparing[k] {
+			// Should never happen by construction above; guard fail-closed.
+			return origErr
+		}
+	}
+	if !needSave {
+		return origErr
+	}
+	if _, cerr := save(back); cerr != nil {
+		return errors.Join(origErr, cerr)
+	}
+	return origErr
 }
 
 // finishPreparing converts a non-terminal `preparing` placeholder for id into
@@ -272,7 +303,22 @@ func (s *operationStore) reserve(id string) bool {
 
 // reserveErr returns (false, nil) for ordinary busy/replay conflict and
 // (false, err) for journal I/O/persistence failure (mapped to HTTP 503).
+// syncManualLockWithVault reconciles a stale persisted failed_manual_required
+// journal lock against the REAL vault: when a read-only vault probe confirms the
+// vault has no manual seal and is clean idle (e.g. after external CLI
+// clear-manual-failure), clears the journal's failed_manual_required lock via
+// clearManualLock (keeping old operation IDs in phases for anti-replay).
+func (s *operationStore) syncManualLockWithVault() {
+	if s == nil || s.prodOpen == nil || prodVaultCleanIdleProbeFn == nil {
+		return
+	}
+	if prodVaultCleanIdleProbeFn() {
+		_ = s.clearManualLock()
+	}
+}
+
 func (s *operationStore) reserveErr(id string) (bool, error) {
+	s.syncManualLockWithVault()
 	accepted := false
 	_, e := s.update(func(o *operations) bool {
 		if o.locked() || o.Phases[id] != "" {

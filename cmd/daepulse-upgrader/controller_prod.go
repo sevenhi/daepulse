@@ -5,6 +5,8 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
+	"os"
 	"sync"
 	"time"
 
@@ -81,6 +83,19 @@ func (p *prodVaultController) Run() error {
 	return err
 }
 
+// opsManualClearDir (overridable in tests) points at the strict production
+// operations.json directory (default /etc/daepulse/upgrade).
+var opsManualClearDir = "/etc/daepulse/upgrade"
+
 func (p *prodVaultController) ClearManualFailure() error {
-	return p.mc.ClearManualFailure()
+	if err := p.mc.ClearManualFailure(); err != nil {
+		return err
+	}
+	// After vault manual failure is durably cleared, also release the persisted
+	// operations.json failed_manual_required lock (same operations.lock inode as
+	// the panel) so restarting the panel does NOT stay locked out of acceptance.
+	if err := upgrade.ClearOpsManualFailureAt(opsManualClearDir, uint32(os.Geteuid())); err != nil {
+		return fmt.Errorf("vault manual failure cleared, but operations.json unlock failed: %w", err)
+	}
+	return nil
 }

@@ -31,7 +31,7 @@ func setupItem3Root(t *testing.T) (tRoot string) {
 func writeItem3Src(t *testing.T, tRoot string, content []byte) string {
 	t.Helper()
 	srcDir := filepath.Join(tRoot, "srcdir")
-	if err := os.Mkdir(srcDir, 0700); err != nil {
+	if err := os.MkdirAll(srcDir, 0700); err != nil {
 		t.Fatal(err)
 	}
 	src := filepath.Join(srcDir, "payload")

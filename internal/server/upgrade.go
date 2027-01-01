@@ -181,6 +181,7 @@ func (a *upgradeAPI) snapshot(job string) upgradeStatus {
 	if a.controller != nil {
 		s = a.controller.status("")
 		if a.journal != nil {
+			a.journal.syncManualLockWithVault()
 			o, err := a.journal.observe(s)
 			if err != nil {
 				s = upgradeStatus{Phase: "unknown"}
@@ -366,22 +367,12 @@ func (a *upgradeAPI) serve(w http.ResponseWriter, r *http.Request, action string
 		return
 	}
 	// abortPreparing unifies cleanup of `preparing` reserved placeholders on
-	// reject / failure paths. If the primary transition fails to persist it
-	// runs clearStuckPreparing (also terminal aborted_rejected) and NEVER
-	// swallows cleanup errors silently; non-nil return maps to HTTP 503.
+	// reject / failure paths in a SINGLE WithOpsLock transaction (including
+	// single-lock compensation of stranded preparing on write failure — NO
+	// second lock acquisition). ANY persistence error returns non-nil and maps
+	// strictly to HTTP 503 (never 409/400).
 	abortPreparing := func(terminalPhase string) error {
-		if _, err := a.journal.observe(upgradeStatus{Job: job, Phase: terminalPhase}); err == nil {
-			return nil
-		}
-		if err := a.journal.clearStuckPreparing(job); err != nil {
-			return fmt.Errorf("journal preparing cleanup failed: %w", err)
-		}
-		// Verify in-memory/on-disk phase is terminal (not stuck preparing).
-		obs, oerr := a.journal.observe(upgradeStatus{Phase: "idle"})
-		if oerr != nil || obs.Phases[job] == "preparing" {
-			return fmt.Errorf("journal cleanup verification failed: %v", oerr)
-		}
-		return nil
+		return a.journal.finishPreparing(job, terminalPhase)
 	}
 	var parts map[string][]byte
 	if action == "offline" {
