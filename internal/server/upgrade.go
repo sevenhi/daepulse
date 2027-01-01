@@ -266,19 +266,25 @@ func (a *upgradeAPI) serve(w http.ResponseWriter, r *http.Request, action string
 		writeJSON(w, 200, a.snapshot(r.URL.Query().Get("job_id")))
 		return
 	}
-	if !a.enabled || a.controller == nil {
+	if !a.enabled {
 		upgradeError(w, 503, "ERR_UPGRADE_EXECUTION_DISABLED")
 		return
 	}
 	// Local enablement gate: capability enabled on this build still requires a
 	// valid root-only enablement credential matching live upgrader+init SHA-256.
 	// Auth already passed above (401 for anonymous); failures here are 503 with
-	// zero disk writes and zero task creation. Enablement is NEVER issued by Web.
+	// zero disk writes and zero task creation. Checked BEFORE controller==nil /
+	// trust-anchor / manual-lock short-circuits so arm64 without credential always
+	// answers ERR_LOCAL_ENABLEMENT_REQUIRED rather than controller-disabled.
 	if platformExecutionEnabled {
 		if err := a.verifyLocalEnablement(); err != nil {
 			upgradeError(w, 503, "ERR_LOCAL_ENABLEMENT_REQUIRED")
 			return
 		}
+	}
+	if a.controller == nil {
+		upgradeError(w, 503, "ERR_UPGRADE_EXECUTION_DISABLED")
+		return
 	}
 	if !a.trusted {
 		upgradeError(w, 503, "ERR_TRUST_ANCHOR_UNCONFIGURED")

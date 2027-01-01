@@ -876,7 +876,10 @@ func TestSamePayloadDifferentInstallIDAndFlockGuard(t *testing.T) {
 		t.Fatalf("install B failed: %d %v", code, err)
 	}
 	// Rollback A (stale install_id, SAME payload sha) MUST be rejected and leave B's target untouched.
-	if code, err := runFull(modeRollback, "/usr/bin/daepulse", "", "", sum, "/usr/bin/daepulse", root, dataDir, "A"); err == nil || code == 0 {
+	// Pass the REAL original sha (shaHex(orig)), not the installed payload sum, so
+	// the expected-sha mismatch check does not mask the cross-generation guard.
+	origSHA := shaHex(orig)
+	if code, err := runFull(modeRollback, "/usr/bin/daepulse", "", "", origSHA, "/usr/bin/daepulse", root, dataDir, "A"); err == nil || code == 0 {
 		t.Fatalf("same-payload cross-install_id rollback A must fail, got code=%d err=%v", code, err)
 	}
 	if got := mustRead(t, filepath.Join(usrBin, "daepulse")); string(got) != string(payload) {

@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -122,24 +123,49 @@ func TestRecoveryProductionAnchorCrossImpersonationPR(t *testing.T) {
 	//        whose key_id equals real R_KEY_ID? verify() requires digest(pub)==hint.ID, so
 	//        to bind R_KEY_ID to a signer we verify with verify() using R pub as table and
 	//        a signature produced by non-R key -> hard reject ("invalid release signature").
-	rawM := []byte(`{"schema_version":2,"key_id":"` + rID + `"}`)
+	// Full schema_version=2 manifest fixture passing parse()/validWeb() format
+	// checks so verify() reaches signature verification (fails BEFORE parse()).
+	fullManifest := func(keyID string) []byte {
+		h := strings.Repeat("a", 64)
+		web := fmt.Sprintf(`{"/":"%s","/assets/app.js":"%s"}`, strings.Repeat("b", 64), h)
+		m := fmt.Sprintf(`{"schema_version":2,"repo":"sevenhi/daepulse","tag":"v0.4.0","version":"0.4.0","commit":"%s","published_at":"2026-12-28T08:00:00Z","web_assets_sha256":%s,"assets":[{"name":"daepulse-linux-arm64","os":"linux","arch":"arm64","size":1024,"sha256":"%s"},{"name":"daepulse-linux-amd64","os":"linux","arch":"amd64","size":1024,"sha256":"%s"}],"key_id":"%s"}`,
+			strings.Repeat("c", 40), web, strings.Repeat("d", 64), strings.Repeat("e", 64), keyID)
+		// Sanity: if signed with its matching key, the fixture itself passes verify().
+		return []byte(m)
+	}
+	rawM := fullManifest(rID)
+	// Verify fixture completeness: R's pubkey is in recs, a signature by non-R key
+	// must fail specifically with "invalid release signature", NOT a format error.
 	forgedSig := make([]byte, ed25519.SignatureSize)
-	// Sign rawM with ephemeral non-R key using Ed25519 (raw message like manifest does).
 	_, rndPriv, _ := ed25519.GenerateKey(rand.Reader)
 	forgedSig = ed25519.Sign(rndPriv, rawM)
-	if _, _, err := verify(recs, rawM, forgedSig, "v0.4.0", "0.3.1", "arm64"); err == nil {
-		t.Fatal("manifest M with key_id=R_KEY_ID signed by non-R key must fail manifest verify()")
+	if _, _, err := verify(recs, rawM, forgedSig, "v0.4.0", "0.3.1", "arm64"); err == nil ||
+		!strings.Contains(err.Error(), "invalid release signature") {
+		t.Fatalf("manifest M with key_id=R_KEY_ID signed by non-R key must fail signature verification, got %v", err)
 	}
+	// Same fixture signed by a key that is NOT in recs (and signed by rndPriv whose
+	// key_id does not match) fails key lookup -> also "invalid release signature".
 	// Simulated R-role private key (not P) signing M for P's key_id also fails verify().
 	pID := RecoveryKeyID(prods[0])
-	rawM2 := []byte(`{"schema_version":2,"key_id":"` + pID + `"}`)
+	rawM2 := fullManifest(pID)
 	sigSimR := ed25519.Sign(rndPriv, rawM2)
-	if _, _, err := verify(prods, rawM2, sigSimR, "v0.4.0", "0.3.1", "arm64"); err == nil {
-		t.Fatal("manifest M with key_id=P_KEY_ID signed by non-P key must fail manifest verify()")
+	if _, _, err := verify(prods, rawM2, sigSimR, "v0.4.0", "0.3.1", "arm64"); err == nil ||
+		!strings.Contains(err.Error(), "invalid release signature") {
+		t.Fatalf("manifest M with key_id=P_KEY_ID signed by non-P key must fail signature verification, got %v", err)
+	}
+	// Positive fixture control: signed by rndPriv with its own key_id, verify()
+	// with [pubOf(rndPriv)] passes parse() + signature completely, proving the
+	// fixture is format-complete and only the signer/key binding fails above.
+	otherPub := rndPriv.Public().(ed25519.PublicKey)
+	rawSelf := fullManifest(RecoveryKeyID(otherPub))
+	sigSelf := ed25519.Sign(rndPriv, rawSelf)
+	if _, _, err := verify([]ed25519.PublicKey{otherPub}, rawSelf, sigSelf, "v0.4.0", "0.3.1", "arm64"); err != nil {
+		t.Fatalf("complete manifest fixture must pass format+signature verify with matching key: %v", err)
 	}
 	// Also VerifyRelease production path rejects R-role/random key manifest.
-	if err := VerifyRelease(rawM, forgedSig, "v0.4.0"); err == nil {
-		t.Fatal("VerifyRelease production must reject manifest claiming R_KEY_ID")
+	if err := VerifyRelease(rawM, forgedSig, "v0.4.0"); err == nil ||
+		!strings.Contains(err.Error(), "invalid release signature") {
+		t.Fatalf("VerifyRelease production must reject manifest claiming R_KEY_ID with signature error, got %v", err)
 	}
 
 	// 3. P public key is NOT inside R trust set.

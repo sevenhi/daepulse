@@ -110,8 +110,8 @@ func TestUpgradeContract(t *testing.T) {
 			}
 			a.enabled = false
 		}
-		if len(a.tokens) != 0 || UpgradeExecutionEnabled {
-			t.Fatal()
+		if len(a.tokens) != 0 || UpgradeExecutionEnabled != expectedBuildExecEnabled {
+			t.Fatalf("unexpected tokens or UpgradeExecutionEnabled=%v (want %v)", UpgradeExecutionEnabled, expectedBuildExecEnabled)
 		}
 	})
 	a.trusted = true
