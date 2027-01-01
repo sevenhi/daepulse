@@ -1,0 +1,43 @@
+#!/bin/sh
+# Companion procd wrapper for daepulse-upgrader.init.
+# Usage: daepulse-upgrader-wrapper <upgrader-bin> <vault-dir> <job> <nonce>
+# Runs the worker synchronously, performs terminal fsync (sync + the upgrader's
+# own internal fsync), then deletes ONLY this specific named procd instance via
+# ubus service delete with 3 retries (1s apart). Never deletes the whole service
+# or any sibling instance.
+set -u
+
+UPGRADER_BIN="${1:-}"
+VAULT_DIR="${2:-}"
+JOB="${3:-}"
+NONCE="${4:-}"
+
+if [ -z "$UPGRADER_BIN" ] || [ -z "$VAULT_DIR" ] || [ "${#JOB}" -ne 32 ] || [ "${#NONCE}" -ne 32 ]; then
+	exit 64
+fi
+case "$JOB" in *[!0-9a-f]*) exit 64 ;; esac
+case "$NONCE" in *[!0-9a-f]*) exit 64 ;; esac
+
+# Run worker synchronously and capture its exit code.
+"$UPGRADER_BIN" --mode=run --dir="$VAULT_DIR" --job="$JOB" --nonce="$NONCE"
+rc=$?
+
+# Terminal durability flush of vault directory contents before instance removal.
+sync
+
+if [ "$rc" -eq 0 ]; then
+	INSTANCE_NAME="upgrader-$(printf '%s' "$JOB" | cut -c1-12)-$(printf '%s' "$NONCE" | cut -c1-12)"
+	payload=$(printf '{"name":"%s"}' "$INSTANCE_NAME")
+	attempt=1
+	while [ "$attempt" -le 3 ]; do
+		if ubus call service delete "$payload" >/dev/null 2>&1; then
+			exit 0
+		fi
+		attempt=$((attempt + 1))
+		[ "$attempt" -le 3 ] && sleep 1
+	done
+	exit 70
+fi
+
+# Non-zero exit: return non-zero so procd respawn (300 5 3) applies.
+exit "$rc"

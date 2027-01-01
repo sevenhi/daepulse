@@ -171,7 +171,8 @@ func (e *VMRealEnv) Stop(p VMProcess, timeout time.Duration) bool {
 		return true
 	}
 	if e.UseProcd {
-		_ = exec.Command("/etc/init.d/daepulse", "stop").Run()
+		ps := NewProcdService("daepulse", "/etc/init.d/daepulse")
+		_ = ps.Stop(context.Background(), 10*time.Second)
 	}
 	syscall.Kill(int(p.PID), syscall.SIGTERM)
 	deadline := time.Now().Add(timeout)
@@ -212,8 +213,9 @@ func portOf(addr string) int {
 
 func (e *VMRealEnv) SupervisedWithoutPendingStop() bool {
 	if e.UseProcd {
-		out, err := exec.Command("ubus", "call", "service", "list", "{\"name\":\"daepulse\"}").CombinedOutput()
-		if err == nil && strings.Contains(string(out), `"running":true`) {
+		ps := NewProcdService("daepulse", "/etc/init.d/daepulse")
+		running, err := ps.ServiceRunning(context.Background())
+		if err == nil && running {
 			return false
 		}
 	}

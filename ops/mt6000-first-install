@@ -1,0 +1,18 @@
+#!/bin/sh
+# MT6000 first-install atomic material launcher.
+# Validates arguments and execs the signed static Go helper binary that ships
+# in the SAME signed material directory as this script.
+# NEVER uses SSH shell cp/mv to overwrite protected files: all device-side
+# atomic writes are performed by daepulse-first-install via dirfd O_NOFOLLOW +
+# fsync + renameat inside its Go implementation.
+set -eu
+
+HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+BIN="${DAEPULSE_FIRST_INSTALL_BIN:-$HERE/daepulse-first-install}"
+
+if [ ! -f "$BIN" ] || [ ! -x "$BIN" ]; then
+	echo "daepulse-first-install static binary missing or not executable: $BIN" >&2
+	exit 66
+fi
+
+exec "$BIN" "$@"

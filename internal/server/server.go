@@ -32,21 +32,26 @@ import (
 const Version = "0.3.1"
 
 type Server struct {
-	cfg       *config.Config
-	store     *state.Store
-	dae       *dae.Client
-	devices   *devices.Resolver
-	telemetry *telemetry.Adapter
-	quality   *quality.Manager
-	subs      *subscriptions.Manager
-	studio    *studio.Service
-	updates   systemUpdatesProvider
-	distFS    fs.FS
-	mux       *http.ServeMux
-	setupMu   sync.Mutex
-	tickMu    sync.Mutex
-	tickAt    time.Time
-	tickFrame []byte
+	cfg           *config.Config
+	store         *state.Store
+	dae           *dae.Client
+	devices       *devices.Resolver
+	telemetry     *telemetry.Adapter
+	quality       *quality.Manager
+	subs          *subscriptions.Manager
+	studio        *studio.Service
+	updates       systemUpdatesProvider
+	distFS        fs.FS
+	mux           *http.ServeMux
+	setupMu       sync.Mutex
+	tickMu        sync.Mutex
+	tickAt        time.Time
+	tickFrame     []byte
+	writersMu     sync.Mutex
+	writersClosed bool
+	sseCancel     context.CancelFunc
+	sseLoopCtx    context.Context
+	sseWg         sync.WaitGroup
 }
 
 func New(cfg *config.Config, st *state.Store, distFS fs.FS) *Server {
@@ -159,8 +164,26 @@ func (s *Server) DaeClient() *dae.Client { return s.dae }
 
 // Close gracefully stops background quality scheduler, subscriptions loop, and active probe runs.
 func (s *Server) Close() {
+	_ = s.DrainWriters(context.Background())
+}
+
+// DrainWriters blocks new business writes (HTTP non-GET/HEAD and manual run
+// submissions), cancels active SSE streams so Shutdown cannot hang on them, and
+// drains all quality runs/callbacks and background managers.
+func (s *Server) DrainWriters(ctx context.Context) error {
+	s.writersMu.Lock()
+	if s.writersClosed {
+		s.writersMu.Unlock()
+		return nil
+	}
+	s.writersClosed = true
+	if s.sseCancel != nil {
+		s.sseCancel()
+	}
+	s.writersMu.Unlock()
+
 	if s.quality != nil {
-		s.quality.Stop()
+		s.quality.DrainWriters(ctx)
 	}
 	if s.subs != nil {
 		s.subs.Stop()
@@ -171,9 +194,33 @@ func (s *Server) Close() {
 	if s.telemetry != nil {
 		s.telemetry.Stop()
 	}
+	done := make(chan struct{})
+	go func() { s.sseWg.Wait(); close(done) }()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
-func (s *Server) Handler() http.Handler { return s.mux }
+func (s *Server) Handler() http.Handler { return s.writerGateMiddleware(s.mux) }
+
+// writerGateMiddleware blocks non-GET/HEAD requests once DrainWriters begins.
+func (s *Server) writerGateMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			s.writersMu.Lock()
+			closed := s.writersClosed
+			s.writersMu.Unlock()
+			if closed {
+				writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error_code": "ERR_WRITERS_DRAINED"})
+				return
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
 
 func (s *Server) routes() {
 	m := s.mux
@@ -957,12 +1004,33 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
 		return
 	}
+	s.writersMu.Lock()
+	if s.writersClosed {
+		s.writersMu.Unlock()
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error_code": "ERR_WRITERS_DRAINED"})
+		return
+	}
+	if s.sseCancel == nil {
+		var ctx context.Context
+		ctx, s.sseCancel = context.WithCancel(context.Background())
+		s.sseLoopCtx = ctx
+	}
+	sseCtx := s.sseLoopCtx
+	s.sseWg.Add(1)
+	s.writersMu.Unlock()
+	defer s.sseWg.Done()
+
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+	stopLink := context.AfterFunc(sseCtx, cancel)
+	defer stopLink()
+
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("X-Accel-Buffering", "no")
 
 	sendTick := func() bool {
-		if !s.canRead(r, s.store.Snapshot()) {
+		if ctx.Err() != nil || !s.canRead(r, s.store.Snapshot()) {
 			return false
 		}
 		_, err := w.Write(s.sharedTick())
@@ -979,7 +1047,7 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 	defer ticker.Stop()
 	for {
 		select {
-		case <-r.Context().Done():
+		case <-ctx.Done():
 			return
 		case <-ticker.C:
 			if !sendTick() {

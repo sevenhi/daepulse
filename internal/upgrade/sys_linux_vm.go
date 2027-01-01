@@ -7,12 +7,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"runtime"
-	"strconv"
-	"strings"
 	"syscall"
 	"time"
-	"unsafe"
 )
 
 const HarnessSentinelPath = "/etc/daepulse-vm-harness.sentinel"
@@ -41,106 +37,7 @@ func VerifyHarnessSentinel() error {
 	return nil
 }
 
-// EnsureParentChain walks every component of an absolute directory path from
-// '/' and verifies each is owned by uid 0 and not group/world-writable.
-func EnsureParentChain(path string) error { return parentChainErr(path) }
-
-func parentChainErr(path string) error {
-	clean := filepath.Clean(path)
-	if !strings.HasPrefix(clean, "/") {
-		return errors.New("path must be absolute")
-	}
-	rootFD, err := syscall.Open("/", syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
-	if err != nil {
-		return err
-	}
-	defer syscall.Close(rootFD)
-	curFD := rootFD
-	cur := "/"
-	for _, part := range strings.Split(strings.TrimPrefix(clean, "/"), "/") {
-		if part == "" {
-			continue
-		}
-		next, err := syscall.Openat(curFD, part, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
-		if curFD != rootFD {
-			// Close the previous component FD exactly once, never rootFD twice.
-			syscall.Close(curFD)
-		}
-		if err != nil {
-			return fmt.Errorf("openat %s: %w", cur+"/"+part, err)
-		}
-		curFD = next
-		cur = filepath.Join(cur, part)
-		var st syscall.Stat_t
-		if err := syscall.Fstat(curFD, &st); err != nil {
-			if curFD != rootFD {
-				syscall.Close(curFD)
-			}
-			return fmt.Errorf("fstat %s: %w", cur, err)
-		}
-		if st.Uid != 0 || st.Mode&0022 != 0 {
-			// Close the untrusted component FD before returning: no early-return
-			// path may leak curFD (rootFD is closed once by the defer above).
-			if curFD != rootFD {
-				syscall.Close(curFD)
-			}
-			return fmt.Errorf("untrusted parent dir %s (uid=%d mode=%o)", cur, st.Uid, st.Mode&07777)
-		}
-	}
-	if curFD != rootFD {
-		syscall.Close(curFD)
-	}
-	return nil
-}
-
-func clockBoottime() (int64, error) {
-	var ts syscall.Timespec
-	// CLOCK_BOOTTIME = 7 on Linux
-	_, _, errno := syscall.RawSyscall(syscall.SYS_CLOCK_GETTIME, 7, uintptr(unsafe.Pointer(&ts)), 0)
-	if errno != 0 {
-		return 0, errno
-	}
-	return ts.Sec*int64(time.Second) + ts.Nsec, nil
-}
-
-func readBootID() string {
-	b, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
-	if err != nil {
-		return ""
-	}
-	return strings.TrimSpace(string(b))
-}
-
-// clockBoottimeHook is replaceable in unit tests to simulate clock_gettime
-// failure. Production value is clockBoottime (CLOCK_BOOTTIME syscall).
-var clockBoottimeHook = clockBoottime
-
-// ErrClockBoottimeFailClosed is returned when CLOCK_BOOTTIME cannot be read.
-// Callers must NEVER fall back to wall-clock time.Now() on clock failure.
-var ErrClockBoottimeFailClosed = errors.New("CLOCK_BOOTTIME read failed: fail-closed")
-
-// currentMonoNS returns raw kernel CLOCK_BOOTTIME nanoseconds and current
-// boot_id. It never derives monotonic time from CLOCK_REALTIME / time.Now();
-// on syscall failure it returns (0, bootID) with an explicit error.
-func currentMonoNS() (int64, string, error) {
-	ns, err := clockBoottimeHook()
-	if err != nil {
-		return 0, readBootID(), fmt.Errorf("%w: %v", ErrClockBoottimeFailClosed, err)
-	}
-	return ns, readBootID(), nil
-}
-
-func vmFstatat(dirfd int, path string, st *syscall.Stat_t) error {
-	p, err := syscall.BytePtrFromString(path)
-	if err != nil {
-		return err
-	}
-	_, _, errno := syscall.RawSyscall6(sysFstatatTrap(), uintptr(dirfd), uintptr(unsafe.Pointer(p)), uintptr(unsafe.Pointer(st)), 0x100, 0, 0)
-	if errno != 0 {
-		return errno
-	}
-	return nil
-}
+// ErrClockBoottimeFailClosed is declared in system_linux.go (shared).
 
 func init() {
 	vaultDirPerm = func(st syscall.Stat_t) bool { return st.Uid == 0 && st.Mode&0022 == 0 }
@@ -164,10 +61,7 @@ func init() {
 	// Bind monoNowE directly to kernel CLOCK_BOOTTIME in nanoseconds. A single
 	// call performs exactly ONE clockBoottimeHook read; on syscall failure or
 	// non-positive nanosecond value (invalid CLOCK_BOOTTIME reading) it returns
-	// (time.Time{}, ErrMonoClockRead-wrapped error). monoNow delegates to
-	// monoNowE ONLY for non-lease legacy uses; all lease/recovery decisions go
-	// through clockLeaseGuard which samples once and rejects errors without
-	// writing any persistent state.
+	// (time.Time{}, ErrMonoClockRead-wrapped error).
 	monoNowE = func() (time.Time, error) {
 		ns, err := clockBoottimeHook()
 		if err != nil || ns <= 0 {
@@ -185,98 +79,6 @@ func init() {
 	clockBootID = readBootID
 	nowBootID = readBootID
 	monoOffset = func() time.Duration { return 0 }
-}
-
-func parseProcStat(raw string) (comm string, startTicks int64, err error) {
-	l := strings.IndexByte(raw, '(')
-	r := strings.LastIndexByte(raw, ')')
-	if l < 0 || r <= l+1 || r+2 >= len(raw) {
-		return "", 0, errors.New("malformed proc stat")
-	}
-	fields := strings.Fields(raw[r+2:])
-	// fields[0] is field 3 (state); starttime is field 22 -> index 19.
-	if len(fields) <= 19 {
-		return "", 0, errors.New("short proc stat")
-	}
-	ticks, err := strconv.ParseInt(fields[19], 10, 64)
-	return raw[l+1 : r], ticks, err
-}
-
-func procProcess(pid int) (process, error) {
-	b, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
-	if err != nil {
-		return process{}, err
-	}
-	_, ticks, err := parseProcStat(string(b))
-	if err != nil {
-		return process{}, err
-	}
-	return process{Boot: readBootID(), PID: int64(pid), Ticks: ticks}, nil
-}
-
-func procExePath(pid int) string {
-	p, err := os.Readlink(fmt.Sprintf("/proc/%d/exe", pid))
-	if err != nil {
-		return ""
-	}
-	return strings.TrimSuffix(p, " (deleted)")
-}
-
-// procTCPInodes returns socket inodes listening on port for IPv4 or IPv6 tcp.
-// Handles little-endian hex addresses on aarch64.
-func procTCPInodes(port int) []uint64 {
-	out := map[uint64]bool{}
-	for _, name := range []string{"/proc/net/tcp", "/proc/net/tcp6"} {
-		raw, err := os.ReadFile(name)
-		if err != nil {
-			continue
-		}
-		for _, line := range strings.Split(string(raw), "\n")[1:] {
-			f := strings.Fields(line)
-			if len(f) < 10 || f[3] != "0A" { // 0A == TCP_LISTEN
-				continue
-			}
-			parts := strings.Split(f[1], ":")
-			if len(parts) != 2 {
-				continue
-			}
-			p, err1 := strconv.ParseUint(parts[1], 16, 16)
-			ino, err2 := strconv.ParseUint(f[9], 10, 64)
-			if err1 == nil && err2 == nil && int(p) == port && ino != 0 {
-				out[ino] = true
-			}
-		}
-	}
-	res := make([]uint64, 0, len(out))
-	for ino := range out {
-		res = append(res, ino)
-	}
-	return res
-}
-
-// fdSocketsForPID returns socket inodes held by pid via /proc/<pid>/fd.
-func fdSocketsForPID(pid int) map[uint64]bool {
-	res := map[uint64]bool{}
-	entries, err := os.ReadDir(fmt.Sprintf("/proc/%d/fd", pid))
-	if err != nil {
-		return res
-	}
-	for _, e := range entries {
-		t, err := os.Readlink(fmt.Sprintf("/proc/%d/fd/%s", pid, e.Name()))
-		if err == nil && strings.HasPrefix(t, "socket:[") && strings.HasSuffix(t, "]") {
-			if ino, err := strconv.ParseUint(t[8:len(t)-1], 10, 64); err == nil {
-				res[ino] = true
-			}
-		}
-	}
-	return res
-}
-
-func fsyncFileAndParent(fileFD int, dir *os.File) error {
-	if err := syscall.Fsync(fileFD); err != nil {
-		return err
-	}
-	return dir.Sync()
 }
 
 func init() {
@@ -316,7 +118,7 @@ func VMStatfs(dirfd int) (free, total uint64, dev uint64, err error) {
 // nanoseconds (time.Unix(0, CLOCK_BOOTTIME_ns)) for this boot.
 func VMMonoNow() time.Time { return monoNow() }
 
-// ProcProcess inspects /proc/<pid>/stat using the last ')' for comm end.
+// VMProcProcess inspects /proc/<pid>/stat using shared procProcess.
 func VMProcProcess(pid int) (VMProcess, error) {
 	p, err := procProcess(pid)
 	return toProc(p), err
@@ -339,12 +141,4 @@ func VMRootDirFD(path string) (int, error) {
 	}
 	fd, err := syscall.Open(path, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
 	return fd, err
-}
-
-func sysFstatatTrap() uintptr {
-	// arm64: SYS_FSTATAT = 79 (newfstatat); amd64: SYS_NEWFSTATAT = 262.
-	if runtime.GOARCH == "arm64" {
-		return 79
-	}
-	return 262
 }

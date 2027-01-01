@@ -1,0 +1,67 @@
+#!/bin/sh /etc/rc.common
+
+# OpenWrt procd init script for the independent daepulse-upgrader worker.
+# STOP=11 runs before panel STOP=10 shutdown ordering on service stop.
+USE_PROCD=1
+START=95
+STOP=11
+
+UPGRADER_BIN="${DAEPULSE_UPGRADER_BIN:-/usr/libexec/daepulse-upgrader}"
+WRAPPER_BIN="${DAEPULSE_UPGRADER_WRAPPER:-/usr/libexec/daepulse-upgrader-wrapper}"
+VAULT_DIR="${DAEPULSE_VAULT_DIR:-/etc/daepulse/upgrade/vault}"
+JOB_FILE="${VAULT_DIR}/job"
+
+# boot() blocks synchronously during system boot with a bounded recovery run.
+# Never background this call: start_service() must not race boot recovery.
+boot() {
+	if [ ! -x "$UPGRADER_BIN" ]; then
+		logger -t daepulse-upgrader "boot-recover binary missing: $UPGRADER_BIN"
+		return 1
+	fi
+	"$UPGRADER_BIN" --mode=boot-recover --timeout=60s
+	rc=$?
+	if [ "$rc" -ne 0 ]; then
+		logger -t daepulse-upgrader "boot-recover failed rc=$rc; refusing background start"
+		return "$rc"
+	fi
+	return 0
+}
+
+# Read job/nonce from vault job file (format "<job> <nonce>") without evaluating it.
+read_job_nonce() {
+	local line job nonce
+	[ -f "$JOB_FILE" ] || return 1
+	IFS= read -r line < "$JOB_FILE" || return 1
+	job=${line%% *}
+	nonce=${line#* }
+	case "$job" in
+		*[!0-9a-f]*|"") return 1 ;;
+	esac
+	case "$nonce" in
+		*[!0-9a-f]*|"") return 1 ;;
+	esac
+	[ "${#job}" = "32" ] && [ "${#nonce}" = "32" ] || return 1
+	JOB="$job"
+	NONCE="$nonce"
+	return 0
+}
+
+start_service() {
+	if ! read_job_nonce; then
+		logger -t daepulse-upgrader "cannot determine valid vault job/nonce; refusing start"
+		return 1
+	fi
+	# Unique, procd-safe instance name (alphanumeric and hyphen, <64 chars).
+	INSTANCE_NAME="upgrader-${JOB:0:12}-${NONCE:0:12}"
+	if [ ! -x "$WRAPPER_BIN" ]; then
+		logger -t daepulse-upgrader "wrapper missing: $WRAPPER_BIN"
+		return 1
+	fi
+	procd_open_instance "$INSTANCE_NAME"
+	procd_set_param command "$WRAPPER_BIN" "$UPGRADER_BIN" "$VAULT_DIR" "$JOB" "$NONCE"
+	# Retry 300s window, 5s backoff, 3 crashes before giving up; terminal zero exit stops respawn.
+	procd_set_param respawn 300 5 3
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	procd_close_instance
+}

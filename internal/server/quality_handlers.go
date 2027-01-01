@@ -431,6 +431,12 @@ func (s *Server) handleQualityCancelRun(w http.ResponseWriter, r *http.Request) 
 
 // RequestManualEvaluation is for local operators only. It never changes policy.
 func (s *Server) RequestManualEvaluation() error {
+	s.writersMu.Lock()
+	drained := s.writersClosed
+	s.writersMu.Unlock()
+	if drained {
+		return fmt.Errorf("quality manual evaluation blocked: writers drained")
+	}
 	if s.quality == nil || s.quality.Store().Policy().PublishMode != "manual" {
 		return fmt.Errorf("manual management required")
 	}
