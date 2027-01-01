@@ -4,16 +4,22 @@ on:
     tags: ['v[0-9]+.[0-9]+.[0-9]+']
   workflow_dispatch:
     inputs:
+      operation: {required: true, type: choice, options: [prepare, finalize]}
       tag: {required: true, type: string}
       expected_commit: {required: true, type: string}
-      draft_release_id: {required: true, type: string}
-      expected_manifest_sha256: {required: true, type: string}
-      prepare_receipt: {required: true, type: string}
-      signature_receipt: {required: true, type: string}
-      expected_inventory_sha256: {required: true, type: string}
+      build_run_id: {required: false, type: string}
+      build_run_attempt: {required: false, type: string}
+      artifact_id: {required: false, type: string}
+      bundle_sha256: {required: false, type: string}
+      draft_release_id: {required: false, type: string}
+      expected_manifest_sha256: {required: false, type: string}
+      prepare_receipt: {required: false, type: string}
+      return_receipt: {required: false, type: string}
+      expected_inventory_sha256: {required: false, type: string}
+      receipt_sha256: {required: false, type: string}
 permissions: {}
 concurrency:
-  group: release-${{ inputs.tag || github.ref_name }}
+  group: release-${{ inputs.operation || 'build' }}-${{ inputs.tag || github.ref_name }}
   cancel-in-progress: false
 env:
   GOTOOLCHAIN: local
@@ -58,6 +64,17 @@ jobs:
             CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -buildvcs=true -trimpath -o "$out/daepulse-linux-$arch" ./cmd/daepulse
           done
           go run ./cmd/daepulse-release-tool assert-and-manifest "$out" "$GITHUB_REF_NAME" "$TARGET_SHA" "$KEY_ID"
+          for item in "daepulse-upgrader-linux-arm64:./cmd/daepulse-upgrader" "daepulse-first-install-linux-arm64:./cmd/daepulse-first-install"; do
+            name=${item%%:*}
+            pkg=${item#*:}
+            test -z "$(git status --porcelain)"
+            CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -buildvcs=true -trimpath -o "$out/$name" "$pkg"
+          done
+          cp packaging/openwrt/daepulse-upgrader.init "$out/daepulse-upgrader.init"
+          cp ops/mt6000-first-install "$out/mt6000-first-install"
+          test "$(git hash-object "$out/daepulse-upgrader.init")" = "$(git rev-parse "$TARGET_SHA:packaging/openwrt/daepulse-upgrader.init")"
+          test "$(git hash-object "$out/mt6000-first-install")" = "$(git rev-parse "$TARGET_SHA:ops/mt6000-first-install")"
+          test "$(find "$out" -maxdepth 1 -type f | wc -l)" -eq 8
       - id: upload
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
@@ -66,33 +83,63 @@ jobs:
           if-no-files-found: error
           overwrite: false
   prepare-draft:
-    needs: build
-    if: github.repository == 'sevenhi/daepulse' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/') && github.run_attempt == 1 && github.event.created && !github.event.deleted
+    if: github.repository == 'sevenhi/daepulse' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.run_attempt == 1 && inputs.operation == 'prepare' && inputs.build_run_id != '' && inputs.build_run_attempt != '' && inputs.artifact_id != '' && inputs.bundle_sha256 != ''
     runs-on: ubuntu-24.04
     permissions: {contents: write, actions: read}
+    concurrency:
+      group: release-write-window
+      cancel-in-progress: false
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with: {ref: refs/heads/main, fetch-depth: 0, persist-credentials: false}
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff
         with: {go-version: '1.24.13', cache: false}
-      - run: go build -o "$RUNNER_TEMP/tool" ./cmd/daepulse-release-tool
-      - run: '"$RUNNER_TEMP/tool" prepare "$RUNNER_TEMP/unsigned" "$GITHUB_REF_NAME" "$TARGET_SHA"'
+      - name: build reviewed main release tool
+        env:
+          TARGET_SHA: ${{ inputs.expected_commit }}
+        run: |
+          set -euo pipefail
+          test -z "$(git status --porcelain)"
+          git merge-base --is-ancestor "$TARGET_SHA" HEAD
+          git diff --exit-code "$TARGET_SHA" HEAD -- .github/workflows/release.yml cmd/daepulse-release-tool internal/upgrade
+          go build -o "$RUNNER_TEMP/tool" ./cmd/daepulse-release-tool
+      - run: '"$RUNNER_TEMP/tool" prepare-13 "$RUNNER_TEMP/unsigned" "$TAG" "$TARGET_SHA" "$RUNNER_TEMP/receipt.json"'
         env:
           GH_TOKEN: ${{ github.token }}
-          TARGET_SHA: ${{ needs.build.outputs.target }}
-          ARTIFACT_ID: ${{ needs.build.outputs.artifact_id }}
-          BUNDLE_SHA256: ${{ needs.build.outputs.bundle_sha256 }}
+          TAG: ${{ inputs.tag }}
+          TARGET_SHA: ${{ inputs.expected_commit }}
+          BUILD_RUN_ID: ${{ inputs.build_run_id }}
+          BUILD_RUN_ATTEMPT: ${{ inputs.build_run_attempt }}
+          ARTIFACT_ID: ${{ inputs.artifact_id }}
+          BUNDLE_SHA256: ${{ inputs.bundle_sha256 }}
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: release-receipt-${{ inputs.build_run_id }}-${{ inputs.artifact_id }}
+          path: ${{ runner.temp }}/receipt.json
+          if-no-files-found: error
+          overwrite: false
   finalize-publish:
-    if: github.repository == 'sevenhi/daepulse' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.run_attempt == 1
+    if: github.repository == 'sevenhi/daepulse' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.run_attempt == 1 && inputs.operation == 'finalize' && inputs.draft_release_id != '' && inputs.expected_manifest_sha256 != '' && inputs.prepare_receipt != '' && inputs.return_receipt != '' && inputs.expected_inventory_sha256 != '' && inputs.receipt_sha256 != ''
     runs-on: ubuntu-24.04
     permissions: {contents: write}
+    concurrency:
+      group: release-write-window
+      cancel-in-progress: false
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with: {ref: refs/heads/main, fetch-depth: 0, persist-credentials: false}
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff
         with: {go-version: '1.24.13', cache: false}
-      - run: go build -o "$RUNNER_TEMP/tool" ./cmd/daepulse-release-tool
-      - run: '"$RUNNER_TEMP/tool" finalize - "$TAG" "$TARGET_SHA"'
+      - name: build reviewed main release tool
+        env:
+          TARGET_SHA: ${{ inputs.expected_commit }}
+        run: |
+          set -euo pipefail
+          test -z "$(git status --porcelain)"
+          git merge-base --is-ancestor "$TARGET_SHA" HEAD
+          git diff --exit-code "$TARGET_SHA" HEAD -- .github/workflows/release.yml cmd/daepulse-release-tool internal/upgrade
+          go build -o "$RUNNER_TEMP/tool" ./cmd/daepulse-release-tool
+      - run: '"$RUNNER_TEMP/tool" finalize-13 - "$TAG" "$TARGET_SHA"'
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.tag }}
@@ -100,5 +147,6 @@ jobs:
           DRAFT_ID: ${{ inputs.draft_release_id }}
           EXPECTED_MANIFEST: ${{ inputs.expected_manifest_sha256 }}
           PREPARE_RECEIPT: ${{ inputs.prepare_receipt }}
-          SIGNATURE_RECEIPT: ${{ inputs.signature_receipt }}
+          RETURN_RECEIPT: ${{ inputs.return_receipt }}
           EXPECTED_INVENTORY: ${{ inputs.expected_inventory_sha256 }}
+          RECEIPT_SHA256: ${{ inputs.receipt_sha256 }}

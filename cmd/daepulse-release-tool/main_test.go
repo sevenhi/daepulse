@@ -48,7 +48,7 @@ func TestGates(t *testing.T) {
 	server := `const Version = "1.2.3"`
 	pkg := `{"version":"1.2.3"}`
 	versions(tag, server, pkg)
-	event("prepare", "push", "refs/tags/"+tag, repo, tag, "1")
+	event("prepare", "workflow_dispatch", "refs/heads/main", repo, tag, "1")
 	event("finalize", "workflow_dispatch", "refs/heads/main", repo, tag, "1")
 	targetOK("a", "a", "ahead")
 	r := release{ID: 12, Draft: true, Tag: tag, Target: "a"}
@@ -60,11 +60,12 @@ func TestGates(t *testing.T) {
 		"tag":             func() { versions("v1.2.4", server, pkg) },
 		"server":          func() { versions(tag, strings.ReplaceAll(server, "1.2", "2.2"), pkg) },
 		"package":         func() { versions(tag, server, `{"version":"1.2.4"}`) },
-		"old-run":         func() { event("prepare", "push", "refs/tags/"+tag, repo, tag, "2") },
+		"old-run":         func() { event("prepare", "workflow_dispatch", "refs/heads/main", repo, tag, "2") },
 		"cross-event":     func() { event("prepare", "workflow_dispatch", "refs/tags/"+tag, repo, tag, "1") },
-		"push-finalize":   func() { event("finalize", "push", "refs/heads/main", repo, tag, "1") },
+		"push-prepare":    func() { event("prepare", "push", "refs/tags/"+tag, repo, tag, "1") },
+		"push-finalize":   func() { event("finalize", "push", "refs/tags/"+tag, repo, tag, "1") },
 		"branch":          func() { event("finalize", "workflow_dispatch", "refs/heads/dev", repo, tag, "1") },
-		"fork":            func() { event("prepare", "push", "refs/tags/"+tag, "fork", tag, "1") },
+		"fork":            func() { event("prepare", "workflow_dispatch", "refs/heads/main", "fork", tag, "1") },
 		"ancestry":        func() { targetOK("a", "a", "diverged") },
 		"drift":           func() { targetOK("a", "b", "ahead") },
 		"old-draft":       func() { unique([]release{r}, tag, "a", 0) },
@@ -82,7 +83,7 @@ func TestGates(t *testing.T) {
 			want = "source versions"
 		case "old-run", "fork":
 			want = "repository/tag/rerun"
-		case "branch", "push-finalize", "cross-event":
+		case "branch", "push-prepare", "push-finalize", "cross-event":
 			want = "event/ref"
 		case "ancestry", "drift":
 			want = "tag drift or not main ancestor"
@@ -170,7 +171,6 @@ func TestOfflineRelease(t *testing.T) {
 		check(hash(k) == must(upgrade.ParseRelease(f[manifest], tag)).KeyID, "key id")
 		validate(f, tag, commit)
 	}
-	exerciseGH(t, tag, commit, raw, f, pub)
 	// Production trust anchor is embedded: test-key-signed manifests fail verification ("invalid release signature", never "upgrade disabled") with PATCH=0.
 	reject(t, "production-disabled", "invalid release signature", func() { verify(f, tag, commit) })
 	reject(t, "wrong-public", "test signature", func() { testVerify(make([]byte, 32)) })
@@ -199,183 +199,182 @@ func TestOfflineRelease(t *testing.T) {
 	reject(t, "dirty", "build provenance mismatch", func() { embedded(dirty, "amd64", settings["vcs.revision"]) })
 }
 
-// Fake only the gh process boundary. All Git reads, ZIP handling, asset
-// downloads, receipt checks and the decision to issue PATCH run in-process.
-func exerciseGH(t *testing.T, tag, commit string, raw []byte, f files, pub ed25519.PublicKey) {
-	old := gh
-	defer func() { gh = old }()
-	digest := hash(raw)
-	for k, v := range map[string]string{"GITHUB_RUN_ID": "11", "GITHUB_RUN_ATTEMPT": "1", "ARTIFACT_ID": "22", "BUNDLE_SHA256": digest, "DRAFT_ID": "42"} {
-		t.Setenv(k, v)
+// Legacy 5-file prepare/finalize write entrypoints are closed: reject before
+// any env/network/PATCH work.
+func TestLegacyWriteEntrypointsDisabled(t *testing.T) {
+	calls := 0
+	original := gh
+	defer func() { gh = original }()
+	gh = func(int64, ...string) []byte {
+		calls++
+		panic("unexpected gh in disabled write")
 	}
-	encode := func(v any) []byte { return must(json.Marshal(v)) }
-	var draft release
-	var mode, last string
-	var patches, reads int
-	makeAsset := func(k string, id int64) assetInfo {
-		return assetInfo{id, k, "sha256:" + hash(f[k]), "uploaded", int64(len(f[k]))}
-	}
-	gh = func(max int64, args ...string) []byte {
-		path := args[1]
-		prev := last
-		last = path
-		if slices.Contains(args, "PATCH") {
-			patches++
-			check(prev == api+"/releases/42" && path == prev && slices.Contains(args, "draft=false"), "PATCH order")
-			return nil
-		}
-		switch {
-		case path == api+"/actions/artifacts/22":
-			name := "release-11-1"
-			if mode == "attempt" {
-				name = "release-11-2"
-			}
-			return encode(map[string]any{"id": 22, "name": name, "digest": "sha256:" + digest, "workflow_run": map[string]any{"id": 11, "head_sha": commit}})
-		case path == api+"/actions/artifacts/22/zip":
-			if mode == "archive" {
-				return raw[1:]
-			}
-			return raw
-		case path == "--paginate":
-			if draft.ID == 0 {
-				return []byte("[[]]")
-			}
-			return encode([][]release{{draft}})
-		case path == api+"/releases":
-			check(draft.ID == 0 && slices.Contains(args, "draft=true") && slices.Contains(args, "tag_name="+tag) && slices.Contains(args, "target_commitish="+commit), "create")
-			draft = release{ID: 42, Tag: tag, Target: commit, Draft: true}
-			return encode(draft)
-		case strings.HasPrefix(path, "https://uploads.github.com/"+api+"/releases/42/assets?name="):
-			_, k, _ := strings.Cut(path, "?name=")
-			check(bytes.Equal(file(args[3], limit), f[k]), "upload bytes")
-			x := makeAsset(k, int64(len(draft.Assets)+1))
-			draft.Assets = append(draft.Assets, x)
-			if mode == "upload-swap" && x.ID == 4 {
-				draft.Assets[0].ID = 90
-			}
-			return encode(x)
-		case path == api+"/git/ref/tags/"+tag:
-			sha := commit
-			if mode == "drift" {
-				sha = strings.Repeat("b", 40)
-			}
-			return encode(map[string]any{"ref": "refs/tags/" + tag, "object": map[string]string{"type": "commit", "sha": sha}})
-		case path == api+"/compare/"+commit+"...main?per_page=1":
-			if mode == "ancestry" {
-				return []byte(`{"status":"diverged"}`)
-			}
-			return []byte(`{"status":"identical"}`)
-		case path == api+"/releases/42":
-			reads++
-			if mode == "race" && reads == 2 {
-				draft.Assets[4].ID = 99
-			}
-			return encode(draft)
-		case strings.HasPrefix(path, api+"/releases/assets/"):
-			for _, x := range draft.Assets {
-				if path == fmt.Sprintf("%s/releases/assets/%d", api, x.ID) {
-					b := f[x.Name]
-					if mode == "download" && x.Name == sums {
-						b = bytes.Clone(b)
-						b[0] ^= 1
-					}
-					return b
-				}
-			}
-		}
-		panic("unexpected gh " + path)
-	}
-	run := func(t *testing.T, want string, fn func()) {
-		patches, reads = 0, 0
-		defer func() {
-			e := recover()
-			n := 0
-			if want == "" {
-				n = 1
-			}
-			if patches != n || (want == "" && e != nil) || (want != "" && (e == nil || fmt.Sprint(e) != want)) {
-				t.Fatalf("want %q PATCH=%d got %v PATCH=%d", want, n, e, patches)
-			}
-			t.Logf("reason=%q PATCH=%d", want, patches)
-		}()
-		fn()
-	}
-	token := prepare(filepath.Join(t.TempDir(), "out"), tag, commit)
-	check(patches == 0, "prepare published")
-	unsigned := draft
-	for name, want := range map[string]string{"attempt": "artifact identity", "archive": "archive digest", "old-draft": "release conflict", "upload-swap": "upload changed"} {
-		t.Run("prepare-"+name, func(t *testing.T) {
-			mode = name
-			draft = release{}
-			if name == "old-draft" {
-				draft = unsigned
-			}
-			run(t, want, func() { prepare(filepath.Join(t.TempDir(), "out"), tag, commit) })
+	for _, cmd := range []string{"prepare", "finalize"} {
+		t.Run(cmd, func(t *testing.T) {
+			calls = 0
+			e := func() (e any) {
+				defer func() { e = recover() }()
+				dispatch([]string{cmd, t.TempDir(), "v1.2.3", strings.Repeat("a", 40)})
+				return nil
+			}()
+			check(fmt.Sprint(e) == "legacy release write disabled", "disabled write")
+			check(calls == 0, "network call in disabled write")
 		})
 	}
-	sig := makeAsset(signature, 5)
-	t.Setenv("EXPECTED_MANIFEST", hash(f[manifest]))
-	t.Setenv("EXPECTED_INVENTORY", inventoryHash(inventory(unsigned, false)))
-	t.Setenv("PREPARE_RECEIPT", token)
-	t.Setenv("SIGNATURE_RECEIPT", signatureReceipt(42, sig))
-	for name, want := range map[string]string{
-		"ok":               "",
-		"unsigned-id":      "cold asset identity",
-		"signature-id":     "signature receipt",
-		"signature-digest": "signature receipt",
-		"receipt-draft":    "signature receipt",
-		"refill":           "prepare receipt",
-		"manifest-refill":  "prepare receipt",
-		"race":             "draft changed",
-		"download":         "download digest",
-		"drift":            "tag drift or not main ancestor",
-		"ancestry":         "tag drift or not main ancestor",
-		"published":        "release conflict",
-		"extra":            "asset metadata",
-		// Test-key signature must be rejected by the configured production trust anchor with PATCH=0.
-		"empty-anchor": "invalid release signature",
-		"wrong-key":    "test signature",
+}
+
+// Legacy 4/5-file sign-offline write entrypoint is closed: reject before any
+// seed read, file write or network call.
+func TestLegacySignOfflineDisabled(t *testing.T) {
+	calls := 0
+	original := gh
+	defer func() { gh = original }()
+	gh = func(int64, ...string) []byte {
+		calls++
+		panic("unexpected gh in disabled sign-offline")
+	}
+	dir := t.TempDir()
+	seed := filepath.Join(t.TempDir(), "seed")
+	pub := filepath.Join(t.TempDir(), "pub")
+	e := func() (e any) {
+		defer func() { e = recover() }()
+		dispatch([]string{"sign-offline", dir, "v1.2.3", strings.Repeat("a", 40), seed, pub})
+		return nil
+	}()
+	check(fmt.Sprint(e) == "legacy sign-offline disabled", "disabled sign-offline")
+	check(calls == 0, "network call in disabled sign-offline")
+	entries, err := os.ReadDir(dir)
+	done(err)
+	check(len(entries) == 0, "sign-offline wrote output")
+}
+
+func TestFinalize13EventGate(t *testing.T) {
+	for k, v := range map[string]string{
+		"GITHUB_EVENT_NAME":  "push",
+		"GITHUB_REF":         "refs/tags/v1.2.3",
+		"GITHUB_REPOSITORY":  repo,
+		"GITHUB_RUN_ATTEMPT": "1",
 	} {
-		t.Run("finalize-"+name, func(t *testing.T) {
-			mode = name
-			draft = unsigned
-			draft.Assets = append(slices.Clone(unsigned.Assets), sig)
-			key := pub
-			switch name {
-			case "unsigned-id":
-				draft.Assets[0].ID = 99
-			case "signature-id":
-				draft.Assets[4].ID = 99
-			case "signature-digest":
-				draft.Assets[4].Digest = "sha256:" + hash(nil)
-			case "receipt-draft":
-				t.Setenv("SIGNATURE_RECEIPT", signatureReceipt(43, sig))
-			case "refill":
-				// Recompute the single approval input from a substituted inventory.
-				forged := inventory(unsigned, false)
-				x := forged[sums]
-				x.ID = 99
-				forged[sums] = x
-				t.Setenv("EXPECTED_INVENTORY", inventoryHash(forged))
-			case "manifest-refill":
-				t.Setenv("EXPECTED_MANIFEST", hash(nil))
-			case "published":
-				draft.Draft = false
-			case "extra":
-				draft.Assets = append(draft.Assets, makeAsset("other", 6))
-			case "wrong-key":
-				key = make([]byte, 32)
+		t.Setenv(k, v)
+	}
+	calls := 0
+	original := gh
+	defer func() { gh = original }()
+	gh = func(int64, ...string) []byte {
+		calls++
+		panic("unexpected gh before event gate")
+	}
+	reject(t, "finalize-13-push", "event/ref", func() {
+		dispatch([]string{"finalize-13", "-", "v1.2.3", strings.Repeat("a", 40)})
+	})
+	check(calls == 0, "network call before event gate")
+}
+
+func TestRootSymlinkRejected(t *testing.T) {
+	real := t.TempDir()
+	link := filepath.Join(t.TempDir(), "release")
+	done(os.Symlink(real, link))
+	reject(t, "load-root-symlink", "release directory", func() { load(link, false) })
+	reject(t, "load13-root-symlink", "release directory", func() { load13(link) })
+	reject(t, "verify-root-symlink", "release directory", func() {
+		dispatch([]string{"verify-release-13", link, "v1.2.3", strings.Repeat("a", 40)})
+	})
+}
+
+func TestPaginatedAssetsSingleEmptyPage(t *testing.T) {
+	old := gh
+	defer func() { gh = old }()
+	var path string
+	gh = func(_ int64, args ...string) []byte {
+		path = args[len(args)-1]
+		return []byte(`[[]]`)
+	}
+	if got := paginatedAssets(42); got != nil {
+		t.Fatalf("single empty asset page must return nil, got %#v", got)
+	}
+	check(path == api+"/releases/42/assets?per_page=100", "asset pagination path")
+}
+
+func TestSnapshotPaginatesAssets(t *testing.T) {
+	tag, commit := "v1.2.3", strings.Repeat("a", 40)
+	mkAsset := func(i int) assetInfo {
+		return assetInfo{ID: int64(i), Name: fmt.Sprintf("asset-%03d", i), Digest: "sha256:" + hash([]byte(fmt.Sprint(i))), State: "uploaded", Size: 1}
+	}
+	encode := func(v any) []byte { return must(json.Marshal(v)) }
+	old := gh
+	defer func() { gh = old }()
+	for name, tc := range map[string]struct {
+		pages [][]assetInfo
+		want  string
+	}{
+		"two-pages": {pages: [][]assetInfo{
+			func() []assetInfo {
+				var a []assetInfo
+				for i := 1; i <= 100; i++ {
+					a = append(a, mkAsset(i))
+				}
+				return a
+			}(),
+			{mkAsset(101), mkAsset(102), mkAsset(103)},
+		}},
+		"short-first": {pages: [][]assetInfo{[]assetInfo{mkAsset(1)}, []assetInfo{mkAsset(2)}}, want: "asset pages"},
+		"empty-page":  {pages: [][]assetInfo{[]assetInfo{}, []assetInfo{mkAsset(1)}}, want: "asset pages"},
+		"dup-id": {pages: [][]assetInfo{
+			func() []assetInfo {
+				var a []assetInfo
+				for i := 1; i <= 100; i++ {
+					a = append(a, mkAsset(i))
+				}
+				return a
+			}(),
+			[]assetInfo{{ID: 100, Name: "unique-name", Digest: "sha256:" + hash(nil), State: "uploaded", Size: 1}},
+		}, want: "asset pages duplicate"},
+		"dup-name": {pages: [][]assetInfo{
+			func() []assetInfo {
+				var a []assetInfo
+				for i := 1; i <= 100; i++ {
+					a = append(a, mkAsset(i))
+				}
+				return a
+			}(),
+			[]assetInfo{{ID: 101, Name: "asset-001", Digest: "sha256:" + hash(nil), State: "uploaded", Size: 1}},
+		}, want: "asset pages duplicate"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			gh = func(_ int64, args ...string) []byte {
+				path := args[len(args)-1]
+				if strings.Contains(path, "/assets?per_page=100") {
+					return encode(tc.pages)
+				}
+				switch {
+				case strings.HasPrefix(path, api+"/releases?"):
+					return encode([][]release{{}}) // list view only; snapshot replaces assets from pagination
+				case path == api+"/releases/42":
+					// Embedded assets are deliberately truncated; snapshot must replace them.
+					return encode(release{ID: 42, Draft: true, Tag: tag, Target: commit, Assets: []assetInfo{mkAsset(999)}})
+				}
+				panic("unexpected gh " + path + " " + strings.Join(args, " "))
 			}
-			verifier := func(b files, tag, commit string) {
-				check(ed25519.Verify(key, b[manifest], b[signature]), "test signature")
-				check(hash(key) == must(upgrade.ParseRelease(b[manifest], tag)).KeyID, "key id")
-				validate(b, tag, commit)
+			// list view must contain the matching release (encoded above as one page with release).
+			ghList := gh
+			gh = func(max int64, args ...string) []byte {
+				path := args[len(args)-1]
+				if strings.HasPrefix(path, api+"/releases?") {
+					return encode([][]release{{release{ID: 42, Draft: true, Tag: tag, Target: commit}}})
+				}
+				return ghList(max, args...)
 			}
-			// Production verify uses embedded productionKeys(), not the test keypair.
-			if name == "empty-anchor" {
-				verifier = verify
+			if tc.want == "" {
+				r := snapshot(tag, commit, 42)
+				check(len(r.Assets) == 103 && r.Assets[102].Name == "asset-103", "paginated asset count")
+				return
 			}
-			run(t, want, func() { finalize(tag, commit, verifier) })
+			var got any
+			func() {
+				defer func() { got = recover() }()
+				snapshot(tag, commit, 42)
+			}()
+			check(fmt.Sprint(got) == tc.want, "snapshot rejection")
 		})
 	}
 }
