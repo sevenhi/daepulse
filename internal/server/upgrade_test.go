@@ -132,11 +132,16 @@ func TestUpgradeContract(t *testing.T) {
 		mock.view = upgradeStatus{Phase: "idle"}
 	})
 	a.enabled = true
+	// Isolate platform enablement + credential paths so this test does not
+	// depend on host /etc/daepulse or run differently on linux/arm64 vs amd64.
+	savedCap, savedPaths := platformExecutionEnabled, localEnablementPaths
+	platformExecutionEnabled = false
+	defer func() { platformExecutionEnabled, localEnablementPaths = savedCap, savedPaths }()
 	dir := t.TempDir()
 	if e := os.WriteFile(filepath.Join(dir, "operations.json"), []byte(`{"Phases":{}}`), 0600); e != nil {
 		t.Fatal(e)
 	}
-	a.journal = &operationStore{dir}
+	a.journal = &operationStore{dir: dir}
 	sum := sha256.Sum256([]byte("binary"))
 	target := hex.EncodeToString(sum[:])
 	headers := func(op string) map[string]string {
@@ -276,7 +281,7 @@ func TestUpgradeContract(t *testing.T) {
 		want(send(mux, "upgrade", nil, first), 409)
 		mock.reject = false
 		fresh := http.NewServeMux()
-		s.mountUpgrade(fresh, &upgradeAPI{enabled: true, trusted: true, controller: mock, journal: &operationStore{dir}})
+		s.mountUpgrade(fresh, &upgradeAPI{enabled: true, trusted: true, controller: mock, journal: &operationStore{dir: dir}})
 		w := send(fresh, "status?job_id="+first["X-Operation-ID"], nil, first)
 		want(w, 200)
 		if !strings.Contains(w.Body.String(), "aborted_rejected") {
@@ -300,7 +305,7 @@ func TestUpgradeContract(t *testing.T) {
 		want(send(mux, "upgrade", nil, first), 202) // discard the response and reconstruct the API
 		want(send(mux, "upgrade", nil, second), 409)
 		want(send(mux, "upgrade", nil, first), 403)
-		again := &upgradeAPI{enabled: true, trusted: true, controller: mock, journal: &operationStore{dir}}
+		again := &upgradeAPI{enabled: true, trusted: true, controller: mock, journal: &operationStore{dir: dir}}
 		fresh := http.NewServeMux()
 		s.mountUpgrade(fresh, again)
 		mock.view = upgradeStatus{Phase: "idle"}

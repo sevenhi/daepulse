@@ -1,16 +1,19 @@
-//go:build !daepulse_vm_harness
+//go:build linux && !daepulse_vm_harness
 
 package main
 
 import (
 	"context"
 	"errors"
+	"sync"
 	"time"
 
 	"github.com/sevenhi/daepulse/internal/upgrade"
 )
 
 func init() {
+	// Production (non-test) binds CLOCK_BOOTTIME + boot_id monotonic hooks once.
+	upgrade.BindProductionMonotonicHooks()
 	newProdControllerFn = func() (controller, error) {
 		return &prodVaultController{mc: upgrade.NewProdMachineController(upgrade.DefaultProductionPaths())}, nil
 	}
@@ -22,25 +25,32 @@ func init() {
 // enter via the authenticated server admit path, never bare CLI apply).
 type prodVaultController struct {
 	mc *upgrade.ProdMachineController
+
+	mu    sync.Mutex
+	job   string
+	nonce string
+}
+
+func (p *prodVaultController) setBoundIdentity(job, nonce string) {
+	p.mu.Lock()
+	p.job, p.nonce = job, nonce
+	p.mu.Unlock()
+}
+
+func (p *prodVaultController) bound() (string, string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.job, p.nonce
 }
 
 func (p *prodVaultController) matchesInFlight(job, nonce string) (bool, error) {
-	// For --mode=run: an existing non-open phase counts as in-flight only when
-	// it is one of the active worker phases (armed/preparing/prepared/switching/
-	// verifying/rolling_back/rollback_verifying/boot_recovering). Idle, terminal
-	// and manual phases are NOT in-flight new work.
-	ok, st, err := p.mc.HasInFlightJob("", "")
-	if err != nil {
-		return false, err
-	}
-	if !ok {
-		return false, nil
-	}
-	// Match explicit job if provided via CLI arg.
-	if job != "" && st.Job != job {
-		return false, nil
-	}
-	return true, nil
+	p.setBoundIdentity(job, nonce)
+	// Strict identity check against on-disk armed/in-flight job:
+	// - if --job is supplied, it must equal on-disk Job exactly (mismatch -> false,
+	//   so the run is treated as fresh admission and cannot hijack recovery);
+	// - if --nonce is supplied, nonce must match too (HasInFlightJob checks it).
+	ok, _, err := p.mc.HasInFlightMatching("", job, nonce)
+	return ok, err
 }
 
 func (p *prodVaultController) Apply() error {
@@ -48,19 +58,26 @@ func (p *prodVaultController) Apply() error {
 }
 
 func (p *prodVaultController) Rollback() error {
-	// CLI --mode=rollback is a recovery of a verified backup for an existing
-	// failed/manual job; drive machine recovery which rolls back when owned.
-	_, _, err := p.mc.RecoverInFlight(context.Background(), "", "", 60*time.Second)
+	job, nonce := p.bound()
+	_, _, err := p.mc.RecoverInFlight(context.Background(), job, nonce, 60*time.Second)
 	return err
 }
 
 func (p *prodVaultController) Recover() error {
-	_, _, err := p.mc.RecoverInFlight(context.Background(), "", "", 60*time.Second)
+	job, nonce := p.bound()
+	// boot-recover: if --job or --nonce specified it must match the on-disk
+	// in-flight identity exactly; otherwise recover the single on-disk in-flight
+	// job (recovering the wrong job is refused by exact identity comparison).
+	_, _, err := p.mc.RecoverInFlight(context.Background(), job, nonce, 60*time.Second)
 	return err
 }
 
 func (p *prodVaultController) Run() error {
-	_, _, err := p.mc.RunJob(context.Background(), "", "", 60*time.Second)
+	job, nonce := p.bound()
+	// For --mode=run (called ONLY after enablement passed when fresh, or after
+	// matchesInFlight succeeded for in-flight recovery): recover the exact
+	// matching job. RunJob refuses when no matching in-flight job exists.
+	_, _, err := p.mc.RunJob(context.Background(), job, nonce, 60*time.Second)
 	return err
 }
 

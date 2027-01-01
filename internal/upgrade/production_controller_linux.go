@@ -3,16 +3,12 @@
 package upgrade
 
 import (
-	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"syscall"
@@ -48,19 +44,19 @@ var ErrInFlightMismatch = errors.New("job/nonce does not match an armed or in-fl
 type ProdStatus struct {
 	Phase     string
 	Job       string
+	Nonce     string
 	From      string
 	To        string
 	Attempts  int
-	VaultOpen bool // vault existed on disk (before any controller open)
+	VaultOpen bool
 }
 
 // ProdMachineController wraps the real upgrade state machine (vault + machine)
 // for non-harness production execution. New business admission is never
-// permitted without the caller's enablement gate passing first (enforced in
-// cmd/daepulse-upgrader and server). Recovery methods never consult enablement.
+// permitted without the caller's enablement gate passing first. Recovery
+// methods never consult enablement and strictly bind job/nonce identity.
 type ProdMachineController struct {
 	paths ProductionPaths
-	keys  []byte // optional panel metadata context (not used for trust)
 	mu    sync.Mutex
 }
 
@@ -68,146 +64,198 @@ func NewProdMachineController(paths ProductionPaths) *ProdMachineController {
 	return &ProdMachineController{paths: paths}
 }
 
-// openVaultRO opens an existing vault read-only (no O_CREAT, no dir creation)
-// and validates lock + state witness under LOCK_SH.
-func openExistingVaultReadOnly(vaultDir string) (*vault, error) {
+// verifyVaultDirChain walks from "/" with O_DIRECTORY|O_NOFOLLOW dirfds,
+// requiring every ancestor directory to be uid 0 (or current test euid for
+// non-root test roots) and NOT group/world writable (sticky /tmp allowed for
+// ancestors), and the leaf vault directory to be exact mode&07777==0700 owned
+// by euid. Returns a pinned *os.File to the verified vault directory.
+func verifyVaultDirChain(vaultDir string) (*os.File, error) {
 	clean := filepath.Clean(vaultDir)
-	fd, err := syscall.Open(clean, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
-	if err != nil {
-		return nil, err
-	}
-	dir := os.NewFile(uintptr(fd), clean)
-	var st syscall.Stat_t
-	if syscall.Fstat(fd, &st) != nil || st.Mode&0777 != 0700 {
-		dir.Close()
+	if !filepath.IsAbs(clean) || clean == "/" || clean != vaultDir {
 		return nil, denied
 	}
-	lfd, err := syscall.Openat(fd, lockName, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	euid := uint32(os.Geteuid())
+	rootFD, err := syscall.Open("/", syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
 	if err != nil {
-		dir.Close()
 		return nil, err
 	}
-	pin := os.NewFile(uintptr(lfd), filepath.Join(clean, lockName))
-	lst, ok := statFile(lfd)
-	if !ok || lst.Nlink != 1 || lst.Mode&0777 != 0600 {
-		pin.Close()
-		dir.Close()
-		return nil, denied
+	cur := os.NewFile(uintptr(rootFD), "/")
+	parts := strings.Split(strings.TrimPrefix(clean, "/"), "/")
+	for i, part := range parts {
+		if part == "" {
+			continue
+		}
+		nextFD, oerr := syscall.Openat(int(cur.Fd()), part, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+		_ = cur.Close()
+		if oerr != nil {
+			return nil, oerr
+		}
+		cur = os.NewFile(uintptr(nextFD), clean)
+		var st syscall.Stat_t
+		if syscall.Fstat(nextFD, &st) != nil || st.Mode&syscall.S_IFMT != syscall.S_IFDIR {
+			_ = cur.Close()
+			return nil, denied
+		}
+		isLeaf := i == len(parts)-1
+		if isLeaf {
+			if uint32(st.Uid) != euid || st.Mode&07777 != 0700 {
+				_ = cur.Close()
+				return nil, fmt.Errorf("vault dir mode/uid unsafe (mode=%o uid=%d): %w", st.Mode&07777, st.Uid, denied)
+			}
+		} else {
+			// Ancestors: root-owned (or test euid), never group/world writable
+			// unless sticky bit set (e.g. /tmp).
+			if (uint32(st.Uid) != 0 && uint32(st.Uid) != euid) ||
+				(st.Mode&0022 != 0 && st.Mode&syscall.S_ISVTX == 0) ||
+				(st.Mode&0700 != 0700) {
+				_ = cur.Close()
+				return nil, fmt.Errorf("untrusted ancestor dir %s (uid=%d mode=%o): %w", part, st.Uid, st.Mode, denied)
+			}
+		}
 	}
-	v := &vault{dir: dir, pin: pin, dev: st.Dev, lockID: fileID{lst.Dev, lst.Ino}}
-	lf, _, err := v.open(lockName, syscall.O_RDONLY, 0600)
-	if err != nil {
-		v.close()
-		return nil, err
-	}
-	if err := flockNbRO(lf); err != nil {
-		lf.Close()
-		v.close()
-		return nil, busy
-	}
-	lf.Close()
-	return v, nil
+	return cur, nil
 }
 
-func statFile(fd int) (syscall.Stat_t, bool) {
+// openPinnedVaultFile opens name inside a pinned vault dirfd with O_NONBLOCK and
+// validates regular file, nlink==1, uid, exact mode and dev+ino against fstatat.
+func openPinnedVaultFile(dir *os.File, name string, flags int, mode uint32) (*os.File, fileID, error) {
+	fullFlags := flags | syscall.O_NOFOLLOW | syscall.O_NONBLOCK | syscall.O_CLOEXEC
+	fd, err := syscall.Openat(int(dir.Fd()), name, fullFlags, mode)
+	if err != nil {
+		return nil, fileID{}, err
+	}
+	f := os.NewFile(uintptr(fd), name)
+	var fst, lst syscall.Stat_t
+	if syscall.Fstat(fd, &fst) != nil || fstatatNoFollow(int(dir.Fd()), name, &lst) != nil {
+		_ = f.Close()
+		return nil, fileID{}, denied
+	}
+	dfst, _ := fstatFD(int(dir.Fd()))
+	if fst.Mode&syscall.S_IFMT != syscall.S_IFREG || fst.Nlink != 1 ||
+		fst.Mode&07777 != mode || fst.Uid != dfst.Uid ||
+		fst.Dev != lst.Dev || fst.Ino != lst.Ino {
+		_ = f.Close()
+		return nil, fileID{}, denied
+	}
+	return f, fileID{fst.Dev, fst.Ino}, nil
+}
+
+// openVaultLocked opens the verified vault dir, pins upgrade.lock via O_NONBLOCK
+// read-write open (never O_CREAT for recovery/snapshot), acquires LOCK_EX or
+// LOCK_SH non-blocking and keeps it HELD until the returned release func runs.
+func (c *ProdMachineController) openVaultLocked(how int) (*vault, *os.File, error) {
+	dir, err := verifyVaultDirChain(c.paths.VaultDir)
+	if err != nil {
+		return nil, nil, err
+	}
 	var st syscall.Stat_t
-	if syscall.Fstat(fd, &st) != nil {
-		return st, false
+	if syscall.Fstat(int(dir.Fd()), &st) != nil {
+		_ = dir.Close()
+		return nil, nil, denied
 	}
-	return st, true
+	lf, lockID, err := openPinnedVaultFile(dir, lockName, syscall.O_RDWR, 0600)
+	if err != nil {
+		_ = dir.Close()
+		return nil, nil, err
+	}
+	if err := syscall.Flock(int(lf.Fd()), how|syscall.LOCK_NB); err != nil {
+		_ = lf.Close()
+		_ = dir.Close()
+		return nil, nil, busy
+	}
+	// Re-verify lock inode identity while holding flock.
+	var lst syscall.Stat_t
+	if syscall.Fstat(int(lf.Fd()), &lst) != nil || (fileID{lst.Dev, lst.Ino}) != lockID {
+		_ = syscall.Flock(int(lf.Fd()), syscall.LOCK_UN)
+		_ = lf.Close()
+		_ = dir.Close()
+		return nil, nil, denied
+	}
+	v := &vault{dir: dir, pin: lf, dev: uint64(st.Dev), lockID: lockID}
+	return v, lf, nil
 }
 
-func flockNbRO(f *os.File) error {
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_SH|syscall.LOCK_NB); err != nil {
-		return err
-	}
-	_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
-	return nil
+// loadLocked reads state under an already-held vault lock, never without lock.
+func (c *ProdMachineController) loadLocked(v *vault) (record, error) {
+	return v.load()
 }
 
 // SnapshotRO reads current phase/job without creating vault, files or locks.
 func (c *ProdMachineController) SnapshotRO() (ProdStatus, error) {
-	st, err := os.Lstat(c.paths.VaultDir)
-	if errors.Is(err, syscall.ENOENT) {
+	if _, err := os.Lstat(c.paths.VaultDir); errors.Is(err, syscall.ENOENT) {
 		return ProdStatus{Phase: string(idle)}, nil
 	}
-	if err != nil || !st.IsDir() {
-		return ProdStatus{}, denied
-	}
-	v, err := openExistingVaultReadOnly(c.paths.VaultDir)
+	v, lf, err := c.openVaultLocked(syscall.LOCK_SH)
 	if err != nil {
 		return ProdStatus{Phase: "unknown", VaultOpen: true}, err
 	}
-	defer v.close()
-	s, err := v.load()
+	defer func() {
+		_ = syscall.Flock(int(lf.Fd()), syscall.LOCK_UN)
+		v.close()
+	}()
+	s, err := c.loadLocked(v)
 	if err != nil {
 		return ProdStatus{Phase: "unknown", VaultOpen: true}, err
 	}
-	return ProdStatus{Phase: string(s.Phase), Job: s.Job, From: s.Old.Version, To: s.Next.Version, Attempts: s.Attempts, VaultOpen: true}, nil
+	return ProdStatus{Phase: string(s.Phase), Job: s.Job, Nonce: s.Nonce, From: s.Old.Version, To: s.Next.Version, Attempts: s.Attempts, VaultOpen: true}, nil
 }
 
-// HasInFlightJob reports whether an on-disk non-open (armed or in-flight) job
-// matches the given job/nonce (empty job/nonce matches ANY open non-idle job).
-func (c *ProdMachineController) HasInFlightJob(job, nonce string) (bool, ProdStatus, error) {
+func phaseIsActiveInFlight(p phase) bool {
+	switch p {
+	case preparing, prepared, armed, switching, verifying, rolling, restoring, boot:
+		return true
+	}
+	return false
+}
+
+// HasInFlightMatching checks (under LOCK_SH held across read) whether disk holds
+// an active armed/in-flight job. When wantJob != "" it must equal disk Job
+// EXACTLY (mismatch -> (false, st, nil)); when wantNonce != "" it must equal
+// disk Nonce EXACTLY (mismatch -> ErrInFlightMismatch when wantJob matched so
+// wrong-nonce run is refused rather than treated as a brand-new upgrade).
+func (c *ProdMachineController) HasInFlightMatching(_ string, wantJob, wantNonce string) (bool, ProdStatus, error) {
 	st, err := c.SnapshotRO()
 	if err != nil {
-		// An existing vault whose state is untrusted/unreadable must never be
-		// silently treated as idle, and never launches new business.
 		return false, st, err
 	}
-	if st.Phase == string(idle) || st.Phase == string(complete) || st.Phase == string(rolled) ||
-		strings.HasPrefix(st.Phase, "aborted_") || st.Phase == string(manual) {
+	if !phaseIsActiveInFlight(phase(st.Phase)) {
 		return false, st, nil
 	}
-	if job != "" && st.Job != job {
+	if wantJob != "" && st.Job != wantJob {
+		return false, st, nil
+	}
+	if wantNonce != "" && st.Nonce != wantNonce {
 		return false, st, ErrInFlightMismatch
 	}
 	return true, st, nil
 }
 
-// openRWVaultExisting opens an existing vault without creating files/dirs.
-// If the vault does not exist, create=false returns ENOENT (never creates it).
-func (c *ProdMachineController) openRWVaultExisting(create bool) (*vault, error) {
-	dirPath := c.paths.VaultDir
-	if create {
-		if err := os.Mkdir(dirPath, 0700); err != nil && !errors.Is(err, syscall.EEXIST) {
-			return nil, err
-		}
+// HasInFlightJob legacy-compatible wrapper (nonce-checked when supplied).
+func (c *ProdMachineController) HasInFlightJob(job, nonce string) (bool, ProdStatus, error) {
+	ok, st, err := c.HasInFlightMatching("", job, nonce)
+	if err == nil && job != "" && phaseIsActiveInFlight(phase(st.Phase)) && st.Job != job {
+		return false, st, ErrInFlightMismatch
 	}
-	fd, err := syscall.Open(dirPath, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	return ok, st, err
+}
+
+// openRWVaultExisting opens an existing vault WITHOUT creating files/dirs.
+func (c *ProdMachineController) openRWVaultExisting() (*vault, error) {
+	dir, err := verifyVaultDirChain(c.paths.VaultDir)
 	if err != nil {
 		return nil, err
 	}
-	dir := os.NewFile(uintptr(fd), dirPath)
 	var st syscall.Stat_t
-	if syscall.Fstat(fd, &st) != nil || st.Mode&0777 != 0700 {
-		dir.Close()
+	if syscall.Fstat(int(dir.Fd()), &st) != nil {
+		_ = dir.Close()
 		return nil, denied
 	}
-	lfd, err := syscall.Openat(fd, lockName, syscall.O_RDWR|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0600)
-	if errors.Is(err, syscall.ENOENT) && create {
-		lfd, err = syscall.Openat(fd, lockName, syscall.O_RDWR|syscall.O_CREAT|syscall.O_NOFOLLOW|syscall.O_CLOEXEC|syscall.O_EXCL, 0600)
-	}
+	pin, lockID, err := openPinnedVaultFile(dir, lockName, syscall.O_RDWR, 0600)
 	if err != nil {
-		dir.Close()
+		_ = dir.Close()
 		return nil, err
 	}
-	pin := os.NewFile(uintptr(lfd), lockName)
-	lst, ok := statFile(lfd)
-	if !ok || lst.Nlink != 1 || lst.Mode&0777 != 0600 {
-		pin.Close()
-		dir.Close()
-		return nil, denied
-	}
-	v := &vault{dir: dir, pin: pin, dev: st.Dev, lockID: fileID{lst.Dev, lst.Ino}}
-	// If state file is absent (fresh vault), initialise idle record once.
-	if _, _, err := v.read(stateName, 0600); errors.Is(err, syscall.ENOENT) {
-		if err := v.save(record{Phase: idle}); err != nil {
-			v.close()
-			return nil, err
-		}
-	}
-	return v, nil
+	return &vault{dir: dir, pin: pin, dev: uint64(st.Dev), lockID: lockID}, nil
 }
 
 func (c *ProdMachineController) newMachine(v *vault, env environment) *machine {
@@ -215,125 +263,175 @@ func (c *ProdMachineController) newMachine(v *vault, env environment) *machine {
 		v:            v,
 		keys:         productionKeys(),
 		recoveryKeys: productionRecoveryKeys(),
-		arch:         "arm64",
+		arch:         runtime.GOARCH,
 		env:          env,
 	}
-	m.dispatch = func(loc locator, a ack) error { return spawnWorkerProcess(c.paths.Upgrader, loc, a) }
+	// dispatch is never invoked by recover(); bare fresh worker spawn from
+	// recovery is refused so recovery cannot start an un-admitted business job.
+	m.dispatch = func(loc locator, a ack) error {
+		return errors.New("dispatch refused: fresh business admission required")
+	}
 	return m
 }
 
-// RecoverInFlight drives an existing armed/in-flight job through machine.recover
-// without ever starting a new business job. Untrusted state transitions to
-// failed_manual_required (via m.fail / m.recover), never blindly executes new
-// upgrade business. With no in-flight job on disk it returns (false, nil)
-// indicating "no recovery needed", and never creates a vault on disk.
+// RecoverInFlight drives an existing armed/in-flight job matching (job, nonce)
+// through machine.recover under per-transition vault locks. With no in-flight
+// job on disk and no explicit --job/--nonce, returns (false, st, nil) ("nothing
+// to recover") without creating any vault/files. If the caller explicitly
+// specified a job/nonce that mismatches disk (or matches an open/manual phase),
+// returns ErrInFlightMismatch (fail closed, never recover a different job).
 func (c *ProdMachineController) RecoverInFlight(ctx context.Context, job, nonce string, timeout time.Duration) (bool, ProdStatus, error) {
-	ok, st, err := c.HasInFlightJob(job, nonce)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	// Phase-1 decision under LOCK_SH held from read to lock release.
+	ok, st, err := c.HasInFlightMatching("", job, nonce)
 	if err != nil {
 		return false, st, err
 	}
 	if !ok {
+		if job != "" || nonce != "" {
+			// Explicit identity was requested: if a manual job exists with this
+			// job id, recovery is impossible and caller should see explicit error
+			// rather than silent "nothing to do".
+			if st.Phase == string(manual) && (job == "" || st.Job == job) && (nonce == "" || st.Nonce == nonce) {
+				return false, st, fmt.Errorf("target job is in failed_manual_required: %w", denied)
+			}
+			return false, st, ErrInFlightMismatch
+		}
 		return false, st, nil
 	}
-	// Before any recovery persist/mutation, verify the on-disk phase/job is
-	// still open; open machine with vault + production recovery env.
-	v, err := c.openRWVaultExisting(false)
+	targetJob := st.Job
+
+	v, err := c.openRWVaultExisting()
 	if err != nil {
 		return false, st, err
 	}
 	defer v.close()
 	m := c.newMachine(v, newProdRecoverEnv(c.paths))
-	// Probe current record; if already open/terminal after snapshot, nothing to do.
-	s, err := v.load()
-	if err != nil {
-		return true, ProdStatus{Phase: "unknown"}, err
-	}
-	if s.Phase.open() || s.Phase == manual {
-		return true, ProdStatus{Phase: string(s.Phase), Job: s.Job, VaultOpen: true}, nil
-	}
+
 	if timeout <= 0 || timeout > 120*time.Second {
 		timeout = 75 * time.Second
 	}
 	deadline := time.Now().Add(timeout)
 	var lastErr error
+	// Stable self-executor identity across retries: m.recover recognizes
+	// s.Phase == boot && s.Worker == x as resume; changing UUID would make
+	// subsequent iterations treat our own live process as an external worker
+	// and return busy forever.
+	x := prodSelfExecutor()
 	for {
-		select {
-		case <-ctx.Done():
-			return true, st, ctx.Err()
-		default:
+		doneNow, curPhase, cerr := c.stepRecoverOnce(m, targetJob, nonce, x, &lastErr)
+		if cerr != nil {
+			return true, st, cerr
 		}
-		cur, lerr := v.load()
-		if lerr == nil && (cur.Phase.open() || cur.Phase == manual) {
-			cst := ProdStatus{Phase: string(cur.Phase), Job: cur.Job, VaultOpen: true}
-			if cur.Phase == manual {
+		if doneNow {
+			cst := ProdStatus{Phase: curPhase, Job: targetJob, VaultOpen: true}
+			if curPhase == string(manual) {
 				return true, cst, errors.New("recovery transitioned to failed_manual_required")
 			}
 			return true, cst, nil
 		}
-		// Execute recovery once per loop iteration with current stored worker
-		// identity when valid (resume), else let recover adopt a bounded worker
-		// identity; worker validity is checked by machine.recover itself.
-		w := executor{Proc: process{Boot: readBootID(), PID: int64(os.Getpid()), Ticks: selfTicks()}, UUID: strings.ReplaceAll(randomID(), "-", "")[:32]}
-		_ = w
-		x := selfProdExecutor()
-		lastErr = m.recover(s.Job, x)
-		if errors.Is(lastErr, denied) {
-			// m.recover returns denied when phase==manual or mismatch; if untrusted
-			// transition occurred, surface manual state explicitly.
-		}
-		_ = m.watch()
 		if time.Now().After(deadline) {
 			return true, st, fmt.Errorf("in-flight recovery timeout (last=%v): %w", lastErr, lastErr)
 		}
 		select {
 		case <-ctx.Done():
 			return true, st, ctx.Err()
-		case <-time.After(250 * time.Millisecond):
+		case <-time.After(200 * time.Millisecond):
 		}
 	}
 }
 
-// RunJob matches --job/--nonce against an armed/in-flight vault job. When no
-// matching in-flight job exists, RunJob returns ErrInFlightMismatch so the CLI
-// can enforce the enablement gate before any fresh run/admission path.
+// stepRecoverOnce verifies phase/job/nonce under one LOCK_SH lock, then runs
+// ONE m.recover call (which internally holds LOCK_EX continuously for its full
+// read-modify-write) only if the identity still matches. The window between SH
+// release and EX acquire inside m.recover is bounded and m.recover itself
+// re-loads and checks s.Job == job && s.Phase != manual under its exclusive
+// lock before persisting anything, so stale identity can never be mutated.
+func (c *ProdMachineController) stepRecoverOnce(m *machine, job, nonce string, x executor, lastErr *error) (done bool, phaseStr string, err error) {
+	v, lf, lerr := c.openVaultLocked(syscall.LOCK_SH)
+	if errors.Is(lerr, syscall.ENOENT) {
+		return true, string(idle), nil
+	}
+	if lerr != nil {
+		return false, "", lerr
+	}
+	s, loadErr := v.load()
+	_ = syscall.Flock(int(lf.Fd()), syscall.LOCK_UN)
+	v.close()
+	if loadErr != nil {
+		*lastErr = loadErr
+		return false, "unknown", nil
+	}
+	if s.Job != job || (nonce != "" && s.Nonce != nonce) {
+		return true, "", ErrInFlightMismatch
+	}
+	if s.Phase.open() {
+		return true, string(s.Phase), nil
+	}
+	if s.Phase == manual {
+		return true, string(manual), nil
+	}
+	// m.recover checks s.Job != job and s.Phase == manual under its OWN held
+	// exclusive lock before any write; identity (job+nonce) was also verified
+	// above under LOCK_SH immediately before this call.
+	*lastErr = m.recover(job, x)
+	_ = m.watch()
+	return false, "", nil
+}
+
+// RunJob strictly binds (job, nonce): requires an existing active in-flight job
+// on disk with EXACTLY matching Job and (if non-empty) Nonce. Never starts a new
+// task from an open/idle/manual state.
 func (c *ProdMachineController) RunJob(ctx context.Context, job, nonce string, timeout time.Duration) (bool, ProdStatus, error) {
+	if job == "" || nonce == "" {
+		// If CLI omitted job/nonce for run, allow single-job resume ONLY when an
+		// active in-flight job exists; otherwise ErrInFlightMismatch.
+		ok, st, err := c.HasInFlightMatching("", job, nonce)
+		if err != nil {
+			return false, st, err
+		}
+		if !ok {
+			return false, st, ErrInFlightMismatch
+		}
+		return c.RecoverInFlight(ctx, st.Job, st.Nonce, timeout)
+	}
 	return c.RecoverInFlight(ctx, job, nonce, timeout)
 }
 
-func selfTicks() int64 {
-	if p, err := procProcess(os.Getpid()); err == nil {
-		return p.Ticks
-	}
-	return 1
-}
-
-// selfProdExecutor constructs the current process executor identity.
-func selfProdExecutor() executor {
-	bid := readBootID()
+func prodSelfExecutor() executor {
+	bid := readBootIDBounded()
 	if bid == "" {
-		bid = "unknown-boot"
+		bid = readBootID()
 	}
-	t := selfTicks()
-	if t <= 0 {
-		t = 1
+	t := int64(1)
+	if p, err := procProcess(os.Getpid()); err == nil && p.Ticks > 0 {
+		t = p.Ticks
 	}
-	id := sha256.Sum256([]byte(fmt.Sprintf("prod-%d-%d-%s", os.Getpid(), t, bid)))
-	return executor{Proc: process{Boot: bid, PID: int64(os.Getpid()), Ticks: t}, UUID: hex.EncodeToString(id[:])[:32]}
+	id := randomID()
+	return executor{Proc: process{Boot: bid, PID: int64(os.Getpid()), Ticks: t}, UUID: id}
 }
 
-// ClearManualFailure clears failed_manual_required ONLY when the worker is dead
-// and no failed seal file exists for a different nonce (human intervention path).
+// ClearManualFailure atomically (under ONE exclusive vault lock from read to
+// write-back) clears failed_manual_required ONLY when the recorded worker
+// process is dead. It removes the failed-<nonce> seal AND writes a canonical
+// zero-Job idle record (`Phase: idle, Job: ""`), satisfying protocol_linux.go
+// record.valid() (`if s.Phase == idle { return s.Job == "" }`) so a subsequent
+// close + reopen of the vault NEVER hits permanent load() denial.
 func (c *ProdMachineController) ClearManualFailure() error {
-	v, err := c.openRWVaultExisting(false)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	v, err := c.openRWVaultExisting()
 	if err != nil {
 		return err
 	}
 	defer v.close()
-	f, err := v.lock()
+	lf, err := v.lock() // LOCK_EX held across entire read-verify-write critical section
 	if err != nil {
 		return err
 	}
-	defer f.Close()
+	defer lf.Close()
 	s, err := v.load()
 	if err != nil {
 		return err
@@ -342,51 +440,32 @@ func (c *ProdMachineController) ClearManualFailure() error {
 		return errors.New("state is not failed_manual_required")
 	}
 	if s.Worker.Proc.valid() {
-		if q, e := procProcess(int(s.Worker.Proc.PID)); e == nil && q.Ticks == s.Worker.Proc.Ticks {
+		if q, e := procProcess(int(s.Worker.Proc.PID)); e == nil && q.Ticks == s.Worker.Proc.Ticks && q.Boot == s.Worker.Proc.Boot {
 			return errors.New("worker still alive")
 		}
 	}
-	// Remove failed seal marker only under exclusive vault lock; never clear if
-	// multiple veto seals belong to other jobs (sealed(s) would re-apply manual).
+	// Remove negative seal BEFORE publishing clean idle state, then write a
+	// fresh canonical idle record with Job/Nonce/Resume/Phase-clean fields so
+	// v.load() after reopen succeeds without denied().
 	name := "failed-" + s.Nonce
-	if _, _, e := v.read(name, 0600); e == nil {
-		_, id, _ := v.read(name, 0600)
+	if _, id, e := v.read(name, 0600); e == nil {
 		if err := v.remove(name, id, 0600); err != nil {
 			return err
 		}
 	}
-	s.Phase = idle
-	s.Resume = ""
-	s.BootUntil = m_nowPlusMinute()
-	return v.save(s)
-}
-
-func m_nowPlusMinute() time.Time { return time.Now().Add(60 * time.Second) }
-
-// spawnWorkerProcess starts the standalone upgrader worker binary with --mode=run
-// semantics for non-harness builds (separate process, unprivileged of HTTP handler).
-func spawnWorkerProcess(binPath string, loc locator, a ack) error {
-	_ = binPath
-	_ = loc
-	_ = a
-	return errors.New("fresh worker spawn requires enablement-verified admission context")
-}
-
-// ReadStateJSONStrict is a small helper to inspect stored upgrade-state.json
-// without any side effects (used by tests and status probes).
-func ReadStateJSONStrict(vaultDir string) (map[string]any, error) {
-	b, err := os.ReadFile(filepath.Join(vaultDir, stateName))
-	if err != nil {
-		return nil, err
+	// Use v.save with a record whose Phase == idle and Job == "" (invariant).
+	// Note: v.save's pending-marker unlink branch checks `s.Phase != idle` so
+	// idle publication never depends on BootUntil/clock lease expiry.
+	clean := record{Phase: idle}
+	if err := v.save(clean); err != nil {
+		return err
 	}
-	out := map[string]any{}
-	dec := json.NewDecoder(bytes.NewReader(b))
-	dec.UseNumber()
-	if err := dec.Decode(&out); err != nil {
-		return nil, err
+	// Read-back verification before releasing the same exclusive lock: confirm
+	// on-disk state reloads cleanly and is open+idle with empty Job.
+	back, err := v.load()
+	if err != nil || back.Phase != idle || back.Job != "" {
+		return fmt.Errorf("post-ClearManualFailure reload verification failed: phase=%s job=%q err=%v", back.Phase, back.Job, err)
 	}
-	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
-		return nil, errors.New("trailing data")
-	}
-	return out, nil
+	_ = v.dir.Sync()
+	return nil
 }

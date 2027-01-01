@@ -2,11 +2,9 @@
 package main
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"strings"
-	"time"
 
 	"github.com/sevenhi/daepulse/internal/upgrade"
 )
@@ -99,10 +97,42 @@ func parseProductionArgs(args []string) (mode, job, nonce string, err error) {
 	if !modeSeen {
 		return "", "", "", errMode
 	}
-	if (job != "" || nonce != "") && mode != "run" {
+	// Identity flags: optional on run/boot-recover, never on apply/rollback/
+	// clear-manual-failure. Any non-empty supplied job/nonce is exact-matched
+	// against on-disk state by the production controller.
+	if (job != "" || nonce != "") && mode != "run" && mode != "boot-recover" {
 		return "", "", "", errMode
 	}
 	return mode, job, nonce, nil
+}
+
+// boundJobController is optionally implemented by the production controller to
+// receive the exact CLI --job / --nonce for strict on-disk identity matching.
+type boundJobController interface {
+	setBoundIdentity(job, nonce string)
+}
+
+// runModeWithIdentity binds job/nonce on controllers that support it, then
+// dispatches the requested mode to its corresponding method (no args mutation).
+func runModeWithIdentity(mode, job, nonce string, sandbox controller) error {
+	if sandbox == nil {
+		return errDisabled
+	}
+	if bc, ok := sandbox.(boundJobController); ok {
+		bc.setBoundIdentity(job, nonce)
+	}
+	switch mode {
+	case "apply":
+		return sandbox.Apply()
+	case "rollback":
+		return sandbox.Rollback()
+	case "boot-recover":
+		return sandbox.Recover()
+	case "run":
+		return sandbox.Run()
+	default:
+		return sandbox.ClearManualFailure()
+	}
 }
 
 func dispatch(args []string, sandbox controller) error {
@@ -151,7 +181,7 @@ func production(args []string) error {
 		if err != nil {
 			return err
 		}
-		return dispatch([]string{"--mode=" + mode}, c)
+		return runModeWithIdentity(mode, job, nonce, c)
 	}
 
 	// In-flight --mode=run recovery: if disk already has an armed/in-flight job
@@ -169,13 +199,13 @@ func production(args []string) error {
 			}
 		}
 		if inFlight {
-			return dispatch([]string{"--mode=run"}, c)
+			return runModeWithIdentity(mode, job, nonce, c)
 		}
 		// Fresh run: fall through to strict enablement check.
 		if err := checkEnablementFn(); err != nil {
 			return fmt.Errorf("%w: %v", errLocalEn, err)
 		}
-		return dispatch([]string{"--mode=run"}, c)
+		return runModeWithIdentity(mode, job, nonce, c)
 	}
 
 	// Fresh business write (apply / rollback): enablement gate FIRST, zero
@@ -187,8 +217,5 @@ func production(args []string) error {
 	if err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-	defer cancel()
-	_ = ctx
-	return dispatch([]string{"--mode=" + mode}, c)
+	return runModeWithIdentity(mode, job, nonce, c)
 }

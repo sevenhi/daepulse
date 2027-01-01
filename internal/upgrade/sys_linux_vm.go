@@ -58,24 +58,11 @@ func init() {
 		}
 		return nil
 	}
-	// Bind monoNowE directly to kernel CLOCK_BOOTTIME in nanoseconds. A single
-	// call performs exactly ONE clockBoottimeHook read; on syscall failure or
-	// non-positive nanosecond value (invalid CLOCK_BOOTTIME reading) it returns
-	// (time.Time{}, ErrMonoClockRead-wrapped error).
-	monoNowE = func() (time.Time, error) {
-		ns, err := clockBoottimeHook()
-		if err != nil || ns <= 0 {
-			return time.Time{}, fmt.Errorf("%w: ns=%d err=%v", ErrMonoClockRead, ns, err)
-		}
-		return time.Unix(0, ns), nil
-	}
-	monoNow = func() time.Time {
-		t, err := monoNowE()
-		if err != nil {
-			return time.Time{}
-		}
-		return t
-	}
+	// Bind monoNowE directly to shared CLOCK_BOOTTIME helper (mono_clock_linux.go).
+	// Identical behavior to production BindProductionMonotonicHooks: one syscall
+	// sample, non-positive/errno returns ErrMonoClockRead, never wall clock.
+	monoNowE = func() (time.Time, error) { return sampleClockBoottime() }
+	monoNow = sampleMonoNowForHooks
 	clockBootID = readBootID
 	nowBootID = readBootID
 	monoOffset = func() time.Duration { return 0 }

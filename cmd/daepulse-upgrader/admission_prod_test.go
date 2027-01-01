@@ -1,4 +1,4 @@
-//go:build !daepulse_vm_harness
+//go:build linux && !daepulse_vm_harness
 
 package main
 

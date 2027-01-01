@@ -298,6 +298,11 @@ func hashRegularChecked(path string, wantUID, wantGID uint32) (string, error) {
 		uint32(st.Uid) != wantUID || uint32(st.Gid) != wantGID || st.Mode&07777 != 0755 {
 		return "", ErrUnsafeFS
 	}
+	var lst syscall.Stat_t
+	if fstatatNoFollow(int(dir.Fd()), filepath.Base(path), &lst) != nil ||
+		lst.Mode&syscall.S_IFMT != syscall.S_IFREG || lst.Dev != st.Dev || lst.Ino != st.Ino {
+		return "", ErrUnsafeFS
+	}
 	h := sha256.New()
 	n, err := io.Copy(h, io.LimitReader(f, 64<<20+1))
 	if err != nil || n != st.Size || n > 64<<20 {

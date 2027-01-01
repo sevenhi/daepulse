@@ -1,10 +1,26 @@
-//go:build !daepulse_vm_harness
+//go:build linux && !daepulse_vm_harness
 
 package server
 
 import (
+	"os"
+
 	"github.com/sevenhi/daepulse/internal/upgrade"
 )
+
+func syscallGeteuid() int { return os.Geteuid() }
+
+// productionJournalOpener opens an existing strict operations.json via
+// ProductionOpsStore (Load/SaveNext) without ever creating or initializing it
+// at startup. Tests override the directory/uid through productionOpsTestDir.
+var productionOpsTestDir string
+
+func openProductionOpsJournalStore() (*ProductionOpsStore, error) {
+	if productionOpsTestDir != "" {
+		return OpenOpsStoreAt(productionOpsTestDir, uint32(syscallGeteuid()))
+	}
+	return OpenProductionOpsStore()
+}
 
 // buildProductionUpgradeAPI wires the production upgrade API for non-harness
 // builds. On linux/arm64 (UpgradeExecutionEnabled=true) controller is non-nil so
@@ -17,6 +33,7 @@ func buildProductionUpgradeAPI() *upgradeAPI {
 		enabled:    platformExecutionEnabled,
 		trusted:    upgrade.TrustAnchorConfigured(),
 		controller: prodServerController{},
+		journal:    &operationStore{prodOpen: openProductionOpsJournalStore},
 	}
 }
 
@@ -31,9 +48,13 @@ func (prodServerController) status(string) upgradeStatus {
 	return upgradeStatus{Phase: st.Phase, Job: st.Job, From: st.From, To: st.To}
 }
 
+// accept is intentionally FALSE in A2-2 transitional wiring: fresh business
+// admission from the panel is NOT yet connected to machine.admit (which needs
+// signed proof + gate token). With production journal wired, upgrade.go records
+// the rejected attempt as `aborted_rejected` in operations.json (keeping the ID
+// in phases for anti-replay, marking phase finished so busy is released) and
+// returns HTTP 409 (zero 202). If journal persistence fails it returns 503 and
+// never leaves a stuck `preparing` placeholder.
 func (prodServerController) accept(job, action, target string, parts map[string][]byte) bool {
-	// Fresh admission requires the full signed panel proof + gate token bound to
-	// the live process (machine.admit); bare accept without those proof artifacts
-	// refuses safely so no unverified job is persisted or launched.
 	return false
 }

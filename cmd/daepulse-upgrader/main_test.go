@@ -208,6 +208,9 @@ func TestProductionLocalEnablementGate(t *testing.T) {
 	// (boot-recover / clear-manual-failure) are NOT blocked by enablement.
 	savedNewFn := newProdControllerFn
 	defer func() { newProdControllerFn = savedNewFn }()
+	// recFresh: inFlight=false so ALL of apply/rollback/run are non-admitted
+	// fresh business attempts: each MUST fail errLocalEn with ZERO dispatches
+	// to controller.Apply/Rollback/Run and ZERO Run() in-flight invocations.
 	rec := &recordingProdController{inFlight: false}
 	newProdControllerFn = func() (controller, error) { return rec, nil }
 	for _, mode := range []string{"apply", "rollback", "run"} {
@@ -215,6 +218,19 @@ func TestProductionLocalEnablementGate(t *testing.T) {
 			t.Fatalf("fresh mode %s without enablement must fail errLocalEn, got %v", mode, err)
 		}
 	}
+	if rec.applied != 0 || rec.ran != 0 || rec.recovered != 0 {
+		t.Fatalf("non-admitted fresh runs must not dispatch to controller methods: %+v", rec)
+	}
+	// In-flight --mode=run matching disk job bypasses enablement and reaches Run().
+	recInFlight := &recordingProdController{inFlight: true}
+	newProdControllerFn = func() (controller, error) { return recInFlight, nil }
+	if err := production([]string{"--mode=run", "--job=" + "11111111111111111111111111111111", "--nonce=" + "22222222222222222222222222222222"}); err != nil {
+		t.Fatalf("in-flight run matching disk identity must bypass enablement, got %v", err)
+	}
+	if recInFlight.ran != 1 || recInFlight.applied != 0 {
+		t.Fatalf("in-flight run must dispatch exactly Run() once: %+v", recInFlight)
+	}
+	newProdControllerFn = func() (controller, error) { return rec, nil }
 	// Recovery without in-flight tasks reaches controller.Recover/ClearManualFailure.
 	// Use explicit sandbox stubs to avoid touching real /etc/daepulse vault on host.
 	recRecover := &sandboxRecoverStub{}
@@ -253,12 +269,27 @@ func TestProductionLocalEnablementGate(t *testing.T) {
 		_ = os.WriteFile(credPath, raw, 0600)
 		_ = os.Chmod(credPath, 0600)
 	}
+	// Use an explicit fresh-path recording mock for admitted branch assertions:
+	// Apply() returning nil here counts dispatch so we verify exact call counts.
+	recAdmitted := &recordingProdController{inFlight: false}
+	newProdControllerFn = func() (controller, error) { return recAdmitted, nil }
 	writeValidCred()
-	if err := production([]string{"--mode=apply"}); err == nil || errors.Is(err, errLocalEn) {
-		t.Fatalf("valid enablement should pass enablement gate and reach production controller boundary, got %v", err)
+	if err := production([]string{"--mode=apply"}); err != nil {
+		t.Fatalf("valid enablement apply on recording controller should succeed, got %v", err)
+	}
+	if recAdmitted.applied != 1 || recAdmitted.ran != 0 {
+		t.Fatalf("admitted apply must increment Apply() once, got %+v", recAdmitted)
+	}
+	if err := production([]string{"--mode=run"}); err != nil {
+		t.Fatalf("valid enablement fresh run on recording controller should succeed, got %v", err)
+	}
+	if recAdmitted.ran != 1 || recAdmitted.applied != 1 {
+		t.Fatalf("admitted fresh run must increment Run() once, got %+v", recAdmitted)
 	}
 	// Tampered credential (sha mismatch) fails before dispatch.
 	_ = os.WriteFile(upgPath, []byte("TAMPERED-UPG"), 0755)
+	_ = os.Chmod(upgPath, 0755)
+	_ = upgPath
 	if err := production([]string{"--mode=apply"}); !errors.Is(err, errLocalEn) {
 		t.Fatalf("tampered upgrader binary sha must fail with errLocalEn, got %v", err)
 	}

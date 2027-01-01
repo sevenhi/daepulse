@@ -357,7 +357,10 @@ func (a *upgradeAPI) serve(w http.ResponseWriter, r *http.Request, action string
 		return
 	}
 	defer a.busy.Store(false)
-	if !a.journal.reserve(job) {
+	if ok, rerr := a.journal.reserveErr(job); rerr != nil {
+		upgradeError(w, 503, "ERR_OPERATION_UNKNOWN")
+		return
+	} else if !ok {
 		upgradeError(w, 409, "ERR_BUSY")
 		return
 	}
@@ -379,6 +382,9 @@ func (a *upgradeAPI) serve(w http.ResponseWriter, r *http.Request, action string
 	}
 	if !a.controller.accept(c.job, action, target, parts) {
 		if _, err := a.journal.observe(upgradeStatus{Job: job, Phase: "aborted_rejected"}); err != nil {
+			// Never leave a stuck `preparing` placeholder from reserve() blocking
+			// subsequent requests after a journal persistence failure.
+			a.journal.clearStuckPreparing(job)
 			upgradeError(w, 503, "ERR_OPERATION_UNKNOWN")
 			return
 		}

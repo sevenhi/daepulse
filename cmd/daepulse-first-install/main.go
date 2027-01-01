@@ -321,7 +321,8 @@ func runFull(mode, target, src, backupDir, expectedSHA, confirm, rootPrefix, dat
 	// Fchmod/Chmod, never create missing backup dirs, and fail closed on any
 	// non-ENOENT error.
 	var rootBdir, bdir *os.File
-	var act generationMarkerDoc
+	var act generationPointerDoc
+	rollbackPendingSameID := false
 	if mode == modeRollback {
 		rootBdir, err = upgrade.OpenDirAt(pdir, backupsRootName)
 		if err != nil {
@@ -342,26 +343,34 @@ func runFull(mode, target, src, backupDir, expectedSHA, confirm, rootPrefix, dat
 		if perr != nil || markerID != installID {
 			return 1, fmt.Errorf("generation.marker does not belong to install_id %s (cross-generation rollback refused)", installID)
 		}
-		// Cross-generation pending intent (unclean power-loss mid-install) blocks
-		// rollback because the generation state is indeterminate.
+		// Pending-generation handling (E.1 power-loss contract):
+		//  - pending belonging to a DIFFERENT install_id (or malformed) blocks
+		//    rollback (fail-closed, never touch another generation's intent);
+		//  - pending belonging to THIS SAME install_id (+ matching payload sha)
+		//    marks an interrupted install of THIS generation: rollback performs
+		//    E.1 reverse-order compensation instead of refusing outright.
 		if pexists, perr := pendingGenerationExists(rootBdir); perr != nil {
 			return 1, fmt.Errorf("rollback pending-generation check failed (fail-closed): %w", perr)
 		} else if pexists {
-			return 1, fmt.Errorf("%w: pending-generation.json present (unfinished cross-generation install intent); refusing rollback of indeterminate generation state", ErrFingerprint)
-		}
-		// active-generation.json is REQUIRED for rollback: missing (incl. ENOENT)
-		// or any read/parse error fails closed. Must match THIS install_id and
-		// generation.marker payload sha (same payload is not enough).
-		actRead, aok, aerr := readActiveGeneration(rootBdir)
-		act = actRead
-		if aerr != nil {
-			return 1, fmt.Errorf("active-generation.json invalid/unreadable: %w", aerr)
-		}
-		if !aok {
-			return 1, fmt.Errorf("%w: active-generation.json missing; refusing rollback of unknown generation state", ErrFingerprint)
-		}
-		if act.InstallID != installID || act.PayloadSHA != markerSHA {
-			return 1, fmt.Errorf("%w: target generation advanced to install_id=%s, refusing rollback of stale install_id=%s", ErrFingerprint, act.InstallID, installID)
+			pid, psha, pperr := readPendingGeneration(rootBdir)
+			if pperr != nil || pid != installID || psha != markerSHA {
+				return 1, fmt.Errorf("%w: pending-generation.json belongs to a different/unknown generation (cross-generation install intent); refusing rollback", ErrFingerprint)
+			}
+			rollbackPendingSameID = true
+		} else {
+			// Without pending intent, active-generation.json is REQUIRED for
+			// rollback: missing/unreadable/mismatched fails closed.
+			actRead, aok, aerr := readActiveGeneration(rootBdir)
+			act = actRead
+			if aerr != nil {
+				return 1, fmt.Errorf("active-generation.json invalid/unreadable: %w", aerr)
+			}
+			if !aok {
+				return 1, fmt.Errorf("%w: active-generation.json missing; refusing rollback of unknown generation state", ErrFingerprint)
+			}
+			if act.InstallID != installID || act.PayloadSHA != markerSHA {
+				return 1, fmt.Errorf("%w: target generation advanced to install_id=%s, refusing rollback of stale install_id=%s", ErrFingerprint, act.InstallID, installID)
+			}
 		}
 	} else {
 		rootBdir, err = upgrade.MkdirAtDir(pdir, backupsRootName, permBackup)
@@ -464,9 +473,15 @@ func runFull(mode, target, src, backupDir, expectedSHA, confirm, rootPrefix, dat
 		}
 
 		// 2. Persist pending-generation intent (install_id + payload sha) and fsync
-		// the backups root BEFORE replacing the target binary. A crash after this
-		// point leaves pending-generation.json so rollback fails closed on an
-		// indeterminate generation state rather than guessing old vs new.
+		// the backups root BEFORE replacing the target binary. NEVER overwrite an
+		// existing pending-generation.json: an existing pending file proves an
+		// earlier interrupted install that MUST be compensated via rollback
+		// (E.1) before any fresh install attempt.
+		if pexists, perr := pendingGenerationExists(rootBdir); perr != nil {
+			return 1, fmt.Errorf("install pending-generation check failed: %w", perr)
+		} else if pexists {
+			return 1, fmt.Errorf("%w: pending-generation.json already exists (unfinished install intent); refusing overwrite — run rollback for its install_id to compensate", ErrFingerprint)
+		}
 		pendRaw, _ := json.Marshal(generationMarkerDoc{InstallID: installID, PayloadSHA: sum})
 		if err := upgrade.AtomicInstallAt(rootBdir, pendingGenName, pendRaw, permState); err != nil {
 			return 1, fmt.Errorf("write pending generation intent: %w", err)
@@ -513,7 +528,7 @@ func runFull(mode, target, src, backupDir, expectedSHA, confirm, rootPrefix, dat
 		}
 		// Record active generation pointer so rollback of ANY older install_id
 		// (even with the SAME payload sha) is rejected while under maintenance lock.
-		actRaw, _ := json.Marshal(generationMarkerDoc{InstallID: installID, PayloadSHA: sum})
+		actRaw, _ := json.Marshal(generationPointerDoc{InstallID: installID, PayloadSHA: sum, State: stateActive})
 		if err := upgrade.AtomicInstallAt(rootBdir, activeGenName, actRaw, permState); err != nil {
 			return 1, fmt.Errorf("write active generation pointer: %w", err)
 		}
@@ -548,31 +563,73 @@ func runFull(mode, target, src, backupDir, expectedSHA, confirm, rootPrefix, dat
 	}
 	base := filepath.Base(effectiveTarget)
 	markerBForRollback, rerr := upgrade.ReadFileAtNoFollow(bdir, "generation.marker", 4096, uint32(os.Geteuid()), permState)
-	_, markerSHA, perrMarker := parseGenerationMarker(markerBForRollback)
-	if rerr != nil || perrMarker != nil || markerSHA != act.PayloadSHA {
+	mIDrb, markerSHA, perrMarker := parseGenerationMarker(markerBForRollback)
+	if rerr != nil || perrMarker != nil || mIDrb != installID || (!rollbackPendingSameID && markerSHA != act.PayloadSHA) {
 		return 1, fmt.Errorf("%w: rollback generation.marker cross-check failed", ErrFingerprint)
 	}
+	// Cross-check __installed_sha__ (when present) against generation.marker
+	// payload sha for BOTH present-original and absent-original targets.
+	installedSHA := origManifest["__installed_sha__"]
+	if installedSHA != "" && installedSHA != markerSHA {
+		return 1, fmt.Errorf("%w: generation.marker payload sha disagrees with __installed_sha__ (cross-generation mismatch)", ErrFingerprint)
+	}
+
+	// REPEAT ROLLBACK (explicit rolled_back pointer): ONLY read-only original
+	// verification, NEVER restorePrivateState (so private state files newly
+	// created by 0.3.1 after the first rollback — e.g. new quality/runs files —
+	// are NEVER overwritten or deleted by a repeat rollback), NEVER rewrite
+	// the already-restored original target.
+	if !rollbackPendingSameID && act.State == stateRolledBack {
+		// Read-only archive integrity + manifest cross-check still enforced so
+		// a tampered backup never silently reports success on repeat rollback.
+		if err := crossCheckOriginalManifest(bdir, origManifest); err != nil {
+			return 1, err
+		}
+		if err := verifyBackupArchiveIntegrity(bdir); err != nil {
+			return 1, err
+		}
+		if origTarget != targetAbsentMark {
+			bb, _, berr := upgrade.ReadFileAtNoFollowAnyUID(bdir, "target-"+origTarget, 64<<20)
+			if berr != nil || shaHex(bb) != origTarget {
+				return 1, fmt.Errorf("%w: rolled-back generation binary backup missing/tampered", ErrFingerprint)
+			}
+		}
+		if expectedSHA != origTarget && origTarget != targetAbsentMark {
+			return 1, fmt.Errorf("%w: expected sha %s != generation original %s", ErrFingerprint, expectedSHA, origTarget)
+		}
+		curSHA, _, _, serr := targetSHAOpenatNoFollow(pdir, base)
+		if origTarget == targetAbsentMark {
+			if serr != nil && !errors.Is(serr, syscall.ENOENT) {
+				return 1, fmt.Errorf("%w: rolled-back original-absent target re-verification failed: %v", ErrFingerprint, serr)
+			}
+		} else if serr != nil || curSHA != origTarget {
+			return 1, fmt.Errorf("%w: rolled-back target no longer matches original sha (cur=%s err=%v)", ErrFingerprint, curSHA, serr)
+		}
+		afterOps, afterOpsExists, opsAfterErr := readOpsFingerprint(opsPath)
+		if opsAfterErr != nil || afterOpsExists != opsBeforeExists || afterOps != beforeOps {
+			return 1, fmt.Errorf("%w: operations.json fingerprint mismatch during read-only repeat rollback", ErrOpsExcluded)
+		}
+		fmt.Printf("rolled_back_repeat=readonly install_id=%s verified_original=true private_state_untouched=true\n", installID)
+		return 0, nil
+	}
+
+	// FIRST ROLLBACK or E.1 SAME-install_id PENDING COMPENSATION:
+	// Compensate in reverse order of the interrupted install steps. Each step
+	// is fail-closed and idempotent (already-original state is skipped).
 	if origTarget == targetAbsentMark {
-		// Original target never existed before this generation: rollback removes
-		// the installed target rather than restoring bytes.
+		// Original target never existed: remove ONLY after verifying current
+		// sha == __installed_sha__ (64 lowercase hex AND cross-checked with
+		// generation.marker); missing/non-hex64/mismatch refuses deletion.
 		if expectedSHA != targetAbsentMark {
 			return 1, fmt.Errorf("%w: generation recorded absent original target; expected-sha256 must be %s", ErrFingerprint, targetAbsentMark)
 		}
 		wantInstalled := origManifest["__installed_sha__"]
-		if !isStrictHex64(wantInstalled) {
-			return 1, fmt.Errorf("%w: original.json missing __installed_sha__ for absent-original rollback", ErrFingerprint)
+		if !isStrictHex64(wantInstalled) || wantInstalled != markerSHA {
+			return 1, fmt.Errorf("%w: original.json missing/invalid __installed_sha__ for absent-original removal", ErrFingerprint)
 		}
-		// Cross-check generation.marker (bound to install_id payload sha) agrees
-		// with __installed_sha__ so cross-generation targets are never removed.
-		markerB, _ := upgrade.ReadFileAtNoFollow(bdir, "generation.marker", 4096, uint32(os.Geteuid()), permState)
-		_, mSHA, _ := parseGenerationMarker(markerB)
-		if mSHA != wantInstalled {
-			return 1, fmt.Errorf("%w: generation.marker payload sha disagrees with __installed_sha__ (cross-generation mismatch)", ErrFingerprint)
-		}
-		// PHASE 1 read-only precheck of current target sha before ANY mutation.
 		curSHA, _, _, serr := targetSHAOpenatNoFollow(pdir, base)
 		if errors.Is(serr, syscall.ENOENT) {
-			// Already absent: idempotent skip unlink, still proceed to state reconcile.
+			// Already removed by interrupted compensation: idempotent skip.
 		} else if serr != nil || curSHA != wantInstalled {
 			return 1, fmt.Errorf("%w: current target sha=%s (err=%v) != installed %s; refusing removal", ErrFingerprint, curSHA, serr, wantInstalled)
 		} else if err := removeTargetNoFollow(pdir, base, effectiveTarget, wantInstalled); err != nil {
@@ -586,33 +643,26 @@ func runFull(mode, target, src, backupDir, expectedSHA, confirm, rootPrefix, dat
 		if err != nil || shaHex(backupBytes) != origTarget {
 			return 1, fmt.Errorf("%w: backup content sha256 mismatch/missing", ErrFingerprint)
 		}
-		// Pre-replace check: in-place target must currently be EITHER the installed
-		// generation payload sha (markerSHA) or the original backup sha (origTarget,
-		// i.e. idempotent repeat rollback). Any third-party/external content is
-		// treated as externally modified / generation-unknown -> refuse overwrite.
-		installedSHA := origManifest["__installed_sha__"]
-		if isStrictHex64(installedSHA) {
-			curSHA, _, _, serr := targetSHAOpenatNoFollow(pdir, base)
-			if serr != nil {
-				return 1, fmt.Errorf("%w: current target unreadable before rollback restore: %v", ErrFingerprint, serr)
-			}
-			if curSHA != markerSHA && curSHA != origTarget {
-				return 1, fmt.Errorf("%w: in-place target sha=%s matches neither installed %s nor original %s (externally modified); refusing overwrite", ErrFingerprint, curSHA, markerSHA, origTarget)
-			}
+		curSHA, _, _, serr := targetSHAOpenatNoFollow(pdir, base)
+		if serr != nil {
+			return 1, fmt.Errorf("%w: current target unreadable before rollback restore: %v", ErrFingerprint, serr)
 		}
-		// PHASE 2: all archive verification passed -> restore binary then state.
-		if err := upgrade.AtomicInstallAt(pdir, base, backupBytes, wantPerm); err != nil {
-			return 1, fmt.Errorf("atomic restore: %w", err)
-		}
-		if got, _, _, err := reopenVerify(effectiveTarget, wantPerm); err != nil || shaHex(got) != expectedSHA {
-			return 1, fmt.Errorf("%w: reopen verify after rollback failed", ErrFingerprint)
+		if curSHA == origTarget {
+			// Already original: idempotent skip (do not rewrite target).
+		} else if curSHA != markerSHA && (installedSHA == "" || curSHA != installedSHA) {
+			return 1, fmt.Errorf("%w: in-place target sha=%s matches neither installed %s nor original %s (externally modified); refusing overwrite", ErrFingerprint, curSHA, markerSHA, origTarget)
+		} else {
+			if err := upgrade.AtomicInstallAt(pdir, base, backupBytes, wantPerm); err != nil {
+				return 1, fmt.Errorf("atomic restore: %w", err)
+			}
+			if got, _, _, err := reopenVerify(effectiveTarget, wantPerm); err != nil || shaHex(got) != expectedSHA {
+				return 1, fmt.Errorf("%w: reopen verify after rollback failed", ErrFingerprint)
+			}
 		}
 	}
 	if err := restorePrivateState(bdir, effectiveData); err != nil {
 		return 1, fmt.Errorf("restore private state: %w", err)
 	}
-	// Post-restore reconciliation: every backed-up state file must equal the
-	// restored on-disk fingerprint and operations.json must be unchanged.
 	if err := verifyBackedUpStateFingerprints(bdir, effectiveData); err != nil {
 		return 1, err
 	}
@@ -623,14 +673,23 @@ func runFull(mode, target, src, backupDir, expectedSHA, confirm, rootPrefix, dat
 	if afterOpsExists != opsBeforeExists || afterOps != beforeOps {
 		return 1, fmt.Errorf("%w: operations.json changed during rollback", ErrOpsExcluded)
 	}
-	// Repeat-rollback semantics: active-generation.json is intentionally KEPT
-	// pointing at this install_id (the rolled-back-from generation). A second
-	// rollback of the SAME install_id is idempotent: the in-place SHA precheck
-	// above accepts origTarget, re-verifies archive integrity, restores original
-	// state harmlessly and never deletes/overwrites the restored 0.3.1 original
-	// with new-generation content. Rollback of any OTHER install_id remains
-	// blocked by the active-generation cross-check. pending-generation.json is
-	// never left behind by rollback.
+	// Persist explicit rolled_back state in active-generation.json BEFORE
+	// removing pending-generation.json (if compensating), both fsynced. A
+	// subsequent repeat rollback enters the read-only branch above and never
+	// touches private state created after this point.
+	actRaw, _ := json.Marshal(generationPointerDoc{InstallID: installID, PayloadSHA: markerSHA, State: stateRolledBack})
+	if err := upgrade.AtomicInstallAt(rootBdir, activeGenName, actRaw, permState); err != nil {
+		return 1, fmt.Errorf("write rolled-back active generation pointer: %w", err)
+	}
+	if err := upgrade.FsyncDir(rootBdir); err != nil {
+		return 1, err
+	}
+	if err := upgrade.UnlinkAtDir(rootBdir, pendingGenName); err != nil && !errors.Is(err, syscall.ENOENT) {
+		return 1, fmt.Errorf("clear compensated pending generation intent: %w", err)
+	}
+	if err := upgrade.FsyncDir(rootBdir); err != nil {
+		return 1, err
+	}
 	if err := upgrade.FsyncDir(bdir); err != nil {
 		return 1, err
 	}
@@ -688,6 +747,59 @@ type generationMarkerDoc struct {
 	PayloadSHA string `json:"payload_sha256"`
 }
 
+const (
+	stateActive     = "active"
+	stateRolledBack = "rolled_back"
+)
+
+// generationPointerDoc is the on-disk schema of active-generation.json.
+// generation.marker and pending-generation.json keep the strict 2-key schema.
+type generationPointerDoc struct {
+	InstallID  string `json:"install_id"`
+	PayloadSHA string `json:"payload_sha256"`
+	State      string `json:"state,omitempty"`
+}
+
+// parseGenerationPointer parses active-generation.json strictly: 2 or 3 exact
+// keys, strict hex64 sha, valid install_id, state in {"", "active", "rolled_back"}
+// (empty state is legacy active pointer, canonicalized to "active"), zero
+// surrounding whitespace (raw bytes MUST equal canonical JSON bytes).
+func parseGenerationPointer(raw []byte) (generationPointerDoc, error) {
+	var d generationPointerDoc
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&d); err != nil {
+		return d, errors.New("active-generation.json decode failed")
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		return d, errors.New("active-generation.json trailing data")
+	}
+	if !validInstallID(d.InstallID) || !isStrictHex64(d.PayloadSHA) {
+		return d, errors.New("active-generation.json invalid install_id or payload_sha256")
+	}
+	if d.State != "" && d.State != stateActive && d.State != stateRolledBack {
+		return d, errors.New("active-generation.json invalid state")
+	}
+	var m map[string]json.RawMessage
+	if json.Unmarshal(raw, &m) != nil || (len(m) != 2 && len(m) != 3) {
+		return d, errors.New("active-generation.json invalid key count")
+	}
+	if len(m) == 3 && m["state"] == nil {
+		return d, errors.New("active-generation.json missing state value")
+	}
+	canonState := d.State
+	if canonState == "" {
+		canonState = stateActive
+	}
+	canon, _ := json.Marshal(generationPointerDoc{InstallID: d.InstallID, PayloadSHA: d.PayloadSHA, State: canonState})
+	if !bytes.Equal(raw, canon) {
+		return d, errors.New("active-generation.json is not canonical JSON or has surrounding whitespace")
+	}
+	d.State = canonState
+	return d, nil
+}
+
 // parseGenerationMarker strictly parses canonical {"install_id":...,"payload_sha256":...}
 // rejecting unknown/duplicate/null fields and trailing data, and re-marshals to
 // verify exact canonical byte encoding (no extra whitespace / formatting tricks).
@@ -715,8 +827,11 @@ func parseGenerationMarker(raw []byte) (string, string, error) {
 		return "", "", errors.New("generation.marker must have exact 2 keys")
 	}
 	canon, _ := json.Marshal(d)
-	if !bytes.Equal(bytes.TrimSpace(raw), canon) {
-		return "", "", errors.New("generation.marker is not canonical JSON")
+	// Whitespace policy (code + docs/MT6000-FIRST-INSTALL.md): STRICTLY forbid
+	// any surrounding whitespace (no trailing LF, spaces or tabs); bytes must
+	// equal the canonical encoding byte-for-byte.
+	if !bytes.Equal(raw, canon) {
+		return "", "", errors.New("generation.marker is not canonical JSON or has surrounding whitespace")
 	}
 	return d.InstallID, d.PayloadSHA, nil
 }
@@ -771,8 +886,16 @@ func pExistsMarker(raw []byte) bool {
 	return err == nil
 }
 
-func readActiveGeneration(rootBdir *os.File) (generationMarkerDoc, bool, error) {
-	var d generationMarkerDoc
+func readPendingGeneration(rootBdir *os.File) (string, string, error) {
+	raw, err := upgrade.ReadFileAtNoFollow(rootBdir, pendingGenName, 4096, uint32(os.Geteuid()), permState)
+	if err != nil {
+		return "", "", err
+	}
+	return parseGenerationMarker(raw)
+}
+
+func readActiveGeneration(rootBdir *os.File) (generationPointerDoc, bool, error) {
+	var d generationPointerDoc
 	raw, err := upgrade.ReadFileAtNoFollow(rootBdir, activeGenName, 4096, uint32(os.Geteuid()), permState)
 	if err != nil {
 		if errors.Is(err, syscall.ENOENT) {
@@ -780,11 +903,19 @@ func readActiveGeneration(rootBdir *os.File) (generationMarkerDoc, bool, error) 
 		}
 		return d, false, fmt.Errorf("read active-generation pointer: %w", err)
 	}
-	id, sum, perr := parseGenerationMarker(raw)
+	// Accept legacy 2-key active pointer (no state) by upgrading to state=active.
+	var m map[string]json.RawMessage
+	if json.Unmarshal(raw, &m) == nil && len(m) == 2 {
+		if id, sum, perr := parseGenerationMarker(raw); perr == nil {
+			d = generationPointerDoc{InstallID: id, PayloadSHA: sum, State: stateActive}
+			return d, true, nil
+		}
+	}
+	pd, perr := parseGenerationPointer(raw)
 	if perr != nil {
 		return d, false, fmt.Errorf("active-generation.json invalid: %w", perr)
 	}
-	return generationMarkerDoc{InstallID: id, PayloadSHA: sum}, true, nil
+	return pd, true, nil
 }
 
 // acquireMaintenanceLock obtains LOCK_EX|LOCK_NB on the FIXED lock path
@@ -813,9 +944,9 @@ func acquireMaintenanceLock(rootClean, effectiveData, mode string) (func(), erro
 	if err != nil {
 		return nil, err
 	}
-	flags := syscall.O_RDWR | syscall.O_NOFOLLOW | syscall.O_CLOEXEC
+	flags := syscall.O_RDWR | syscall.O_NOFOLLOW | syscall.O_NONBLOCK | syscall.O_CLOEXEC
 	if mode == modeRollback {
-		flags = syscall.O_RDONLY | syscall.O_NOFOLLOW | syscall.O_CLOEXEC
+		flags = syscall.O_RDONLY | syscall.O_NOFOLLOW | syscall.O_NONBLOCK | syscall.O_CLOEXEC
 	} else {
 		flags |= syscall.O_CREAT
 	}
