@@ -13,6 +13,14 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// The production directory policy forbids group/world write bits on every
+// ancestor and on the target leaf. Test temp directories are created with the
+// process umask, so pin umask 022 in the test binary to keep t.TempDir()
+// directories owner-only writable (never relax production checks).
+func init() {
+	syscall.Umask(022)
+}
+
 func testConfinedDir(t *testing.T) (*os.File, string) {
 	t.Helper()
 	dir := t.TempDir()
@@ -211,8 +219,27 @@ func TestPostFlockReopenIdentityRejectsReplace(t *testing.T) {
 	}
 	defer syscall.Flock(lfd, syscall.LOCK_UN)
 
-	if err := VerifyReopenedIdentityAt(dirFile, "upgrade.lock", locked); err != nil {
+	uid := uint32(os.Geteuid())
+	if err := VerifyReopenedIdentityAt(dirFile, "upgrade.lock", locked, uid, 0600); err != nil {
 		t.Fatalf("unchanged lock rejected: %v", err)
+	}
+	// Expected UID and mode mismatches are negative cases even before replacement.
+	if err := VerifyReopenedIdentityAt(dirFile, "upgrade.lock", locked, uid+1, 0600); !errors.Is(err, denied) {
+		t.Fatalf("UID mismatch error=%v want denied", err)
+	}
+	if err := VerifyReopenedIdentityAt(dirFile, "upgrade.lock", locked, uid, 0644); !errors.Is(err, denied) {
+		t.Fatalf("mode mismatch error=%v want denied", err)
+	}
+	// A second link changes nlink to 2 on both descriptors and must fail closed.
+	hard := lockPath + ".hard"
+	if err := os.Link(lockPath, hard); err != nil {
+		t.Fatal(err)
+	}
+	if err := VerifyReopenedIdentityAt(dirFile, "upgrade.lock", locked, uid, 0600); !errors.Is(err, denied) {
+		t.Fatalf("nlink mismatch error=%v want denied", err)
+	}
+	if err := os.Remove(hard); err != nil {
+		t.Fatal(err)
 	}
 	// Replace the directory entry after flock: rename old aside and create a
 	// new inode at the same name.
@@ -222,14 +249,14 @@ func TestPostFlockReopenIdentityRejectsReplace(t *testing.T) {
 	if err := os.WriteFile(lockPath, []byte("replacement"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := VerifyReopenedIdentityAt(dirFile, "upgrade.lock", locked); !errors.Is(err, denied) {
+	if err := VerifyReopenedIdentityAt(dirFile, "upgrade.lock", locked, uid, 0600); !errors.Is(err, denied) {
 		t.Fatalf("post-flock replacement error=%v want denied", err)
 	}
 	// Removing the entry entirely also fails closed.
 	if err := os.Remove(lockPath); err != nil {
 		t.Fatal(err)
 	}
-	if err := VerifyReopenedIdentityAt(dirFile, "upgrade.lock", locked); err == nil {
+	if err := VerifyReopenedIdentityAt(dirFile, "upgrade.lock", locked, uid, 0600); err == nil {
 		t.Fatal("post-flock missing entry must be rejected")
 	}
 }
@@ -342,8 +369,9 @@ func TestConfinedDirBoundaryAndTimeoutSafety(t *testing.T) {
 	}
 	locked := os.NewFile(uintptr(lfd), "upgrade.lock")
 	defer locked.Close()
+	uid := uint32(os.Geteuid())
 	done := make(chan error, 1)
-	go func() { done <- VerifyReopenedIdentityAt(dirFile, "upgrade.lock", locked) }()
+	go func() { done <- VerifyReopenedIdentityAt(dirFile, "upgrade.lock", locked, uid, 0600) }()
 	select {
 	case err := <-done:
 		if err == nil {
@@ -351,5 +379,139 @@ func TestConfinedDirBoundaryAndTimeoutSafety(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("VerifyReopenedIdentityAt blocked on FIFO")
+	}
+
+	// OpenConfinedLockAt must not block on a FIFO for either the non-creating
+	// read-only path or the create-then-reopen path; validation rejects it.
+	for _, tc := range []struct {
+		name     string
+		writable bool
+		create   bool
+	}{
+		{name: "ro-noncreate", writable: false, create: false},
+		{name: "rw-create", writable: true, create: true},
+	} {
+		got := make(chan error, 1)
+		go func() {
+			f, err := OpenConfinedLockAt(dirFile, "upgrade.lock", tc.writable, tc.create)
+			if err == nil {
+				err = ValidateConfinedLockFile(f, uid, 0600)
+				if err == nil {
+					err = errors.New("FIFO lock accepted")
+				}
+				_ = f.Close()
+			}
+			got <- err
+		}()
+		select {
+		case err := <-got:
+			if err == nil {
+				t.Fatalf("%s: FIFO lock open must fail", tc.name)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("%s: OpenConfinedLockAt blocked on FIFO", tc.name)
+		}
+	}
+}
+
+func TestConfinedDirStrictLeafAndAncestorPermissions(t *testing.T) {
+	base := t.TempDir()
+	leaf := filepath.Join(base, "leaf")
+	if err := os.Mkdir(leaf, 0700); err != nil {
+		t.Fatal(err)
+	}
+	// Direct parent leaf with group write (even owned by us and sticky) is
+	// rejected by the strict production leaf policy.
+	if err := os.Chmod(leaf, 0775); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := openConfinedDir(leaf); !errors.Is(err, ErrUnsafeFS) {
+		t.Fatalf("group-writable leaf err=%v want ErrUnsafeFS", err)
+	}
+	if err := os.Chmod(leaf, 01775); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := openConfinedDir(leaf); !errors.Is(err, ErrUnsafeFS) {
+		t.Fatalf("sticky group-writable leaf err=%v want ErrUnsafeFS", err)
+	}
+	if err := os.Chmod(leaf, 0755); err != nil {
+		t.Fatal(err)
+	}
+	f, err := openConfinedDir(leaf)
+	if err != nil {
+		t.Fatalf("strict 0755 leaf rejected: %v", err)
+	}
+	_ = f.Close()
+
+	// An ancestor with group write that is not sticky is rejected.
+	anc := filepath.Join(base, "anc")
+	sub := filepath.Join(anc, "sub")
+	if err := os.Mkdir(anc, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(sub, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(anc, 0775); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := openConfinedDir(sub); !errors.Is(err, ErrUnsafeFS) {
+		t.Fatalf("group-writable ancestor err=%v want ErrUnsafeFS", err)
+	}
+	if err := os.Chmod(anc, 0700); err != nil {
+		t.Fatal(err)
+	}
+	f, err = openConfinedDir(sub)
+	if err != nil {
+		t.Fatalf("strict ancestor rejected: %v", err)
+	}
+	_ = f.Close()
+}
+
+func TestOpenConfinedLockAtCreateAndReopen(t *testing.T) {
+	dirFile, dir := testConfinedDir(t)
+	uid := uint32(os.Geteuid())
+	f, err := OpenConfinedLockAt(dirFile, "operations.lock", true, true)
+	if err != nil {
+		t.Fatalf("create lock: %v", err)
+	}
+	if err := ValidateConfinedLockFile(f, uid, 0600); err != nil {
+		t.Fatalf("created lock validation: %v", err)
+	}
+	_ = f.Close()
+	// Existing file path must reopen non-creating (openat2 Mode=0).
+	orig := openat2Fn
+	defer func() { openat2Fn = orig }()
+	type openCall struct {
+		create bool
+		mode   uint64
+		flags  uint64
+	}
+	var calls []openCall
+	openat2Fn = func(dirfd int, path string, how *unix.OpenHow) (int, error) {
+		calls = append(calls, openCall{create: how.Flags&uint64(syscall.O_CREAT) != 0, mode: how.Mode, flags: how.Flags})
+		return orig(dirfd, path, how)
+	}
+	f2, err := OpenConfinedLockAt(dirFile, "operations.lock", true, true)
+	if err != nil {
+		t.Fatalf("reopen existing lock: %v", err)
+	}
+	_ = f2.Close()
+	if len(calls) != 2 {
+		t.Fatalf("openat2 calls=%d want 2 (exclusive create then non-create reopen): %+v", len(calls), calls)
+	}
+	if !calls[0].create || calls[0].flags&uint64(syscall.O_EXCL) == 0 || calls[0].mode != 0600 {
+		t.Fatalf("first open want O_CREAT|O_EXCL mode 0600: %+v", calls[0])
+	}
+	if calls[1].create || calls[1].mode != 0 {
+		t.Fatalf("second open want non-create Mode=0: %+v", calls[1])
+	}
+	for _, c := range calls {
+		if c.flags&uint64(syscall.O_NONBLOCK) == 0 {
+			t.Fatalf("open missing O_NONBLOCK: %+v", c)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(dir, "operations.lock")); err != nil {
+		t.Fatalf("lock file missing: %v", err)
 	}
 }

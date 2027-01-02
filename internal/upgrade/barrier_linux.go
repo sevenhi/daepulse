@@ -103,15 +103,16 @@ func inspectVaultReadOnlyWithKeys(dir *os.File, keys []ed25519.PublicKey) VaultP
 		return fail("", "vault ownership/mode mismatch")
 	}
 
-	// 1. Open existing lock file read-only (never O_CREAT, never O_WRONLY).
-	lfd, err := openConfinedEntryFD(int(dir.Fd()), lockName, syscall.O_RDONLY, 0)
+	// 1. Open existing lock file read-only (never O_CREAT, never O_WRONLY) via
+	// confined openat2 with O_NONBLOCK so a FIFO at the lock name cannot block.
+	lf, err := OpenConfinedLockAt(dir, lockName, false, false)
 	if err != nil {
 		return fail("", "lock open ro failed")
 	}
-	lf := os.NewFile(uintptr(lfd), lockName)
 	defer lf.Close()
+	lfd := int(lf.Fd())
 	var lst syscall.Stat_t
-	if syscall.Fstat(lfd, &lst) != nil || lst.Mode&syscall.S_IFMT != syscall.S_IFREG || lst.Nlink != 1 || uint32(lst.Uid) != uid || lst.Mode&0777 != 0600 {
+	if syscall.Fstat(lfd, &lst) != nil || lst.Mode&syscall.S_IFMT != syscall.S_IFREG || lst.Nlink != 1 || uint32(lst.Uid) != uid || lst.Mode&07777 != 0600 {
 		return fail("", "lock file unsafe")
 	}
 
@@ -128,7 +129,7 @@ func inspectVaultReadOnlyWithKeys(dir *os.File, keys []ed25519.PublicKey) VaultP
 			return fail("", "flock LOCK_SH failed non-contention")
 		}
 	}
-	if verr := VerifyReopenedIdentityAt(dir, lockName, lf); verr != nil {
+	if verr := VerifyReopenedIdentityAt(dir, lockName, lf, uid, 0600); verr != nil {
 		return fail("", "lock identity changed after flock")
 	}
 	if locked {

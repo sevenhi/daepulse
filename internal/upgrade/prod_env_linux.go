@@ -1767,6 +1767,7 @@ func verifyConfinedDirIdentity(dir *os.File, dirPath string, want *syscall.Stat_
 	}
 	var now syscall.Stat_t
 	if syscall.Fstat(int(dir.Fd()), &now) != nil || now.Mode&syscall.S_IFMT != syscall.S_IFDIR ||
+		!trustedLeafDirOK(now, uint32(os.Geteuid())) ||
 		now.Dev != want.Dev || now.Ino != want.Ino {
 		return ErrUnsafeFS
 	}
@@ -1775,7 +1776,8 @@ func verifyConfinedDirIdentity(dir *os.File, dirPath string, want *syscall.Stat_
 		return ErrUnsafeFS
 	}
 	lst, ok := li.Sys().(*syscall.Stat_t)
-	if !ok || !li.IsDir() || lst.Dev != want.Dev || lst.Ino != want.Ino {
+	if !ok || !li.IsDir() || !trustedLeafDirOK(*lst, uint32(os.Geteuid())) ||
+		lst.Dev != want.Dev || lst.Ino != want.Ino {
 		return ErrUnsafeFS
 	}
 	return nil
@@ -1791,14 +1793,14 @@ func installPanelBinary(target string, data []byte, mode uint32) error {
 	if err := ValidateName(base); err != nil {
 		return err
 	}
+	euid := uint32(os.Geteuid())
 	dir, err := openConfinedDir(dirPath)
 	if err != nil {
 		return err
 	}
 	defer dir.Close()
 	var dirSt syscall.Stat_t
-	if err := syscall.Fstat(int(dir.Fd()), &dirSt); err != nil || !trustedAncestorDirOK(dirSt, uint32(os.Geteuid()), true) ||
-		uint32(dirSt.Uid) != uint32(os.Geteuid()) {
+	if err := syscall.Fstat(int(dir.Fd()), &dirSt); err != nil || !trustedLeafDirOK(dirSt, euid) {
 		return ErrUnsafeFS
 	}
 	if err := verifyConfinedDirIdentity(dir, dirPath, &dirSt); err != nil {
@@ -1838,6 +1840,12 @@ func installPanelBinary(target string, data []byte, mode uint32) error {
 	if err := tmp.Sync(); err != nil {
 		return err
 	}
+	var tmpSt syscall.Stat_t
+	if err := syscall.Fstat(int(tmp.Fd()), &tmpSt); err != nil ||
+		tmpSt.Mode&syscall.S_IFMT != syscall.S_IFREG || tmpSt.Nlink != 1 ||
+		uint32(tmpSt.Uid) != euid || tmpSt.Mode&07777 != mode&07777 {
+		return ErrUnsafeFS
+	}
 	if err := tmp.Close(); err != nil {
 		return err
 	}
@@ -1845,18 +1853,36 @@ func installPanelBinary(target string, data []byte, mode uint32) error {
 		return err
 	}
 	renamed = true
-	serr := installDirFsyncHook(dir)
+	if installPanelAfterRenameHook != nil {
+		installPanelAfterRenameHook(dir)
+	}
+	rfd, rerr := openConfinedEntryFD(int(dir.Fd()), base, syscall.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if rerr != nil {
+		return rerr
+	}
+	var rSt syscall.Stat_t
+	ferr := syscall.Fstat(rfd, &rSt)
+	_ = syscall.Close(rfd)
+	if ferr != nil || rSt.Mode&syscall.S_IFMT != syscall.S_IFREG || rSt.Nlink != 1 ||
+		uint32(rSt.Uid) != euid || rSt.Mode&07777 != mode&07777 ||
+		rSt.Dev != tmpSt.Dev || rSt.Ino != tmpSt.Ino {
+		return ErrUnsafeFS
+	}
 	if err := verifyConfinedDirIdentity(dir, dirPath, &dirSt); err != nil {
 		return err
 	}
-	if serr != nil {
-		return serr
+	if err := installDirFsyncHook(dir); err != nil {
+		return err
 	}
 	return nil
 }
 
 // installDirFsyncHook wraps directory fsync after atomic rename (tests inject EIO).
 var installDirFsyncHook = func(d *os.File) error { return d.Sync() }
+
+// installPanelAfterRenameHook runs immediately after renameat and before the
+// post-rename confined reopen identity check (tests inject replacement races).
+var installPanelAfterRenameHook func(*os.File)
 
 func listenPort(listen string) int {
 	_, ps, err := net.SplitHostPort(listen)

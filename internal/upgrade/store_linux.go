@@ -131,7 +131,7 @@ func (v *vault) acquire(mode int) (*os.File, error) {
 		}
 		return nil, ferr
 	}
-	if e := VerifyReopenedIdentityAt(v.dir, lockName, f); e != nil {
+	if e := VerifyReopenedIdentityAt(v.dir, lockName, f, uint32(os.Geteuid()), 0600); e != nil {
 		f.Close()
 		return nil, denied
 	}

@@ -4,8 +4,10 @@ package upgrade
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 )
 
@@ -63,6 +65,61 @@ func TestInstallPanelBinaryPinnedParentAndIdentity(t *testing.T) {
 	}
 	if ents, _ := os.ReadDir(badDir); len(ents) != 0 {
 		t.Fatalf("rejected install left files: %v", ents)
+	}
+
+	// Owned direct parent with group write (or sticky group write) is rejected.
+	for _, mode := range []os.FileMode{0775, 01775} {
+		groupDir := filepath.Join(t.TempDir(), "group")
+		if err := os.Mkdir(groupDir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(groupDir, mode); err != nil {
+			t.Fatal(err)
+		}
+		if err := installPanelBinary(filepath.Join(groupDir, "daepulse"), []byte("x"), 0755); !errors.Is(err, ErrUnsafeFS) {
+			t.Fatalf("direct parent mode %#o err=%v want ErrUnsafeFS", mode, err)
+		}
+		if ents, _ := os.ReadDir(groupDir); len(ents) != 0 {
+			t.Fatalf("rejected install mode %#o left files: %v", mode, ents)
+		}
+	}
+}
+
+func TestInstallPanelBinaryRejectsPostRenameReplacement(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "bin")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(dir, "daepulse")
+	origHook := installPanelAfterRenameHook
+	t.Cleanup(func() { installPanelAfterRenameHook = origHook })
+	hookCalled := false
+	installPanelAfterRenameHook = func(d *os.File) {
+		hookCalled = true
+		name := "daepulse"
+		_ = syscall.Unlinkat(int(d.Fd()), name)
+		fd, err := syscall.Openat(int(d.Fd()), name, syscall.O_WRONLY|syscall.O_CREAT|syscall.O_EXCL|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0755)
+		if err != nil {
+			t.Errorf("inject replacement: %v", err)
+			return
+		}
+		_, _ = syscall.Write(fd, []byte("attacker-replacement"))
+		_ = syscall.Close(fd)
+	}
+	if err := installPanelBinary(target, []byte("panel-bytes"), 0755); !errors.Is(err, ErrUnsafeFS) {
+		t.Fatalf("post-rename replacement err=%v want ErrUnsafeFS", err)
+	}
+	if !hookCalled {
+		t.Fatal("replacement hook was not invoked")
+	}
+	// The injected replacement must not be reported as a successful install;
+	// it remains at target only because the hook deliberately swapped it.
+	got, err := os.ReadFile(target)
+	if err != nil || string(got) != "attacker-replacement" {
+		t.Fatalf("replacement fixture not exercised: content=%q err=%v", got, err)
 	}
 }
 

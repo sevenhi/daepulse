@@ -189,7 +189,7 @@ func (c *ProdMachineController) openVaultLocked(how int) (*vault, *os.File, erro
 		_ = dir.Close()
 		return nil, nil, denied
 	}
-	if err := VerifyReopenedIdentityAt(dir, lockName, lf); err != nil {
+	if err := VerifyReopenedIdentityAt(dir, lockName, lf, uint32(os.Geteuid()), 0600); err != nil {
 		_ = syscall.Flock(int(lf.Fd()), syscall.LOCK_UN)
 		_ = lf.Close()
 		_ = dir.Close()

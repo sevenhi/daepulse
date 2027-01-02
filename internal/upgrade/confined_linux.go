@@ -80,7 +80,11 @@ func openConfinedEntryFD(dirfd int, name string, flags int, mode uint32) (int, e
 	return openat2Confined(dirfd, name, flags, mode, confinedResolveBeneath)
 }
 
-func trustedAncestorDirOK(st syscall.Stat_t, wantUID uint32, allowOwnGroupWrite bool) bool {
+// trustedAncestorDirOK validates an ancestor directory component strictly:
+// directory type, owner (root or expected euid), owner rwx, and no group/world
+// write unless the component is sticky (e.g. /tmp). No test-only relaxation is
+// permitted here; production callers always use this strict policy.
+func trustedAncestorDirOK(st syscall.Stat_t, wantUID uint32) bool {
 	if st.Mode&syscall.S_IFMT != syscall.S_IFDIR {
 		return false
 	}
@@ -88,25 +92,32 @@ func trustedAncestorDirOK(st syscall.Stat_t, wantUID uint32, allowOwnGroupWrite 
 	if uid != 0 && uid != wantUID {
 		return false
 	}
-	if st.Mode&0002 != 0 && st.Mode&syscall.S_ISVTX == 0 {
+	if st.Mode&0022 != 0 && st.Mode&syscall.S_ISVTX == 0 {
 		return false
 	}
-	if st.Mode&0020 != 0 && st.Mode&syscall.S_ISVTX == 0 {
-		// Go's testing.T.TempDir creates 0777 (masked by umask, commonly 0775)
-		// directories owned by the test euid. Permit own-group write only on a
-		// non-root directory owned by wantUID with that euid's primary gid;
-		// root-owned or foreign-group writable ancestors remain rejected.
-		if !allowOwnGroupWrite || wantUID == 0 || uid != wantUID || uint32(st.Gid) != uint32(os.Getegid()) {
-			return false
-		}
+	return st.Mode&0700 == 0700
+}
+
+// trustedLeafDirOK validates the target leaf/direct-parent directory strictly:
+// it must be owned by wantUID, have no group/world write bits (sticky does not
+// exempt a target directory), and grant the owner rwx.
+func trustedLeafDirOK(st syscall.Stat_t, wantUID uint32) bool {
+	if st.Mode&syscall.S_IFMT != syscall.S_IFDIR {
+		return false
+	}
+	if uint32(st.Uid) != wantUID {
+		return false
+	}
+	if st.Mode&0022 != 0 {
+		return false
 	}
 	return st.Mode&0700 == 0700
 }
 
 // openTrustedParentDir walks from "/" component-by-component with openat2
 // (RESOLVE_NO_SYMLINKS|RESOLVE_NO_MAGICLINKS, no NO_XDEV) and verifies owner and
-// permission trust for every ancestor directory.
-func openTrustedParentDir(path string, wantUID uint32, allowOwnGroupWrite bool) (*os.File, error) {
+// permission trust for "/" and every ancestor directory.
+func openTrustedParentDir(path string, wantUID uint32) (*os.File, error) {
 	clean := filepath.Clean(path)
 	if !filepath.IsAbs(clean) || clean != path {
 		return nil, ErrUnsafeFS
@@ -114,6 +125,11 @@ func openTrustedParentDir(path string, wantUID uint32, allowOwnGroupWrite bool) 
 	rootFD, err := unix.Open("/", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, err
+	}
+	var rootSt syscall.Stat_t
+	if syscall.Fstat(rootFD, &rootSt) != nil || !trustedAncestorDirOK(rootSt, wantUID) {
+		_ = unix.Close(rootFD)
+		return nil, ErrUnsafeFS
 	}
 	if clean == "/" {
 		return os.NewFile(uintptr(rootFD), "/"), nil
@@ -131,7 +147,7 @@ func openTrustedParentDir(path string, wantUID uint32, allowOwnGroupWrite bool) 
 		_ = unix.Close(curFD)
 		curFD = next
 		var st syscall.Stat_t
-		if syscall.Fstat(curFD, &st) != nil || !trustedAncestorDirOK(st, wantUID, allowOwnGroupWrite) {
+		if syscall.Fstat(curFD, &st) != nil || !trustedAncestorDirOK(st, wantUID) {
 			_ = unix.Close(curFD)
 			return nil, ErrUnsafeFS
 		}
@@ -140,13 +156,10 @@ func openTrustedParentDir(path string, wantUID uint32, allowOwnGroupWrite bool) 
 }
 
 // openConfinedDir opens an absolute directory as the leaf below its trusted
-// parent using the two-phase boundary walk. The leaf itself is opened with
-// RESOLVE_BENEATH|NO_SYMLINKS|NO_MAGICLINKS|NO_XDEV.
+// parent using the two-phase boundary walk. The root "/", all ancestors, and
+// the leaf itself are validated with the strict production policy. The leaf is
+// opened with RESOLVE_BENEATH|NO_SYMLINKS|NO_MAGICLINKS|NO_XDEV.
 func openConfinedDir(path string) (*os.File, error) {
-	return openConfinedDirWithPolicy(path, true)
-}
-
-func openConfinedDirWithPolicy(path string, allowOwnGroupWrite bool) (*os.File, error) {
 	clean := filepath.Clean(path)
 	if path == "" || !filepath.IsAbs(path) || clean != path || clean == "/" {
 		return nil, ErrUnsafeFS
@@ -155,7 +168,8 @@ func openConfinedDirWithPolicy(path string, allowOwnGroupWrite bool) (*os.File, 
 	if err := ValidateName(base); err != nil {
 		return nil, err
 	}
-	parent, err := openTrustedParentDir(filepath.Dir(clean), uint32(os.Geteuid()), allowOwnGroupWrite)
+	wantUID := uint32(os.Geteuid())
+	parent, err := openTrustedParentDir(filepath.Dir(clean), wantUID)
 	if err != nil {
 		return nil, err
 	}
@@ -165,17 +179,17 @@ func openConfinedDirWithPolicy(path string, allowOwnGroupWrite bool) (*os.File, 
 		return nil, oerr
 	}
 	var st syscall.Stat_t
-	if syscall.Fstat(fd, &st) != nil || st.Mode&syscall.S_IFMT != syscall.S_IFDIR {
+	if syscall.Fstat(fd, &st) != nil || !trustedLeafDirOK(st, wantUID) {
 		_ = unix.Close(fd)
 		return nil, ErrUnsafeFS
 	}
 	return os.NewFile(uintptr(fd), clean), nil
 }
 
-// openConfinedDirStrict opens a directory with strict ancestor permission
-// checks (no group/world write even for euid-owned test directories).
+// openConfinedDirStrict is retained for existing callers; both entry points
+// enforce the same strict production policy.
 func openConfinedDirStrict(path string) (*os.File, error) {
-	return openConfinedDirWithPolicy(path, false)
+	return openConfinedDir(path)
 }
 
 // openConfinedPathEntry opens the final component of an absolute path after
@@ -193,7 +207,7 @@ func openConfinedPathEntry(path string, flags int, mode uint32) (*os.File, error
 	var dir *os.File
 	var err error
 	if dirPath == "/" {
-		dir, err = openTrustedParentDir("/", uint32(os.Geteuid()), true)
+		dir, err = openTrustedParentDir("/", uint32(os.Geteuid()))
 	} else {
 		dir, err = openConfinedDir(dirPath)
 	}
@@ -206,6 +220,67 @@ func openConfinedPathEntry(path string, flags int, mode uint32) (*os.File, error
 		return nil, oerr
 	}
 	return os.NewFile(uintptr(fd), clean), nil
+}
+
+// OpenConfinedLockAt opens or creates a single-component lock file relative to
+// a trusted directory fd using the confined openat2 primitive and O_NONBLOCK
+// (so a FIFO at the lock name never blocks the open). Creation is strictly
+// O_CREAT|O_EXCL; EEXIST is followed by a non-creating reopen with Mode=0.
+func OpenConfinedLockAt(dir *os.File, name string, writable, create bool) (*os.File, error) {
+	if dir == nil {
+		return nil, ErrUnsafeFS
+	}
+	if err := ValidateName(name); err != nil {
+		return nil, err
+	}
+	baseFlags := syscall.O_RDONLY
+	if writable {
+		baseFlags = syscall.O_RDWR
+	}
+	baseFlags |= syscall.O_NONBLOCK
+	if !create {
+		fd, err := openConfinedEntryFD(int(dir.Fd()), name, baseFlags, 0)
+		if err != nil {
+			return nil, err
+		}
+		return os.NewFile(uintptr(fd), name), nil
+	}
+	for attempt := 0; attempt < 4; attempt++ {
+		fd, err := openConfinedEntryFD(int(dir.Fd()), name, baseFlags|syscall.O_CREAT|syscall.O_EXCL, 0600)
+		if err == nil {
+			return os.NewFile(uintptr(fd), name), nil
+		}
+		if !errors.Is(err, syscall.EEXIST) {
+			return nil, err
+		}
+		// File already exists: reopen without O_CREAT so Mode is forced to 0.
+		fd, err = openConfinedEntryFD(int(dir.Fd()), name, baseFlags, 0)
+		if err == nil {
+			return os.NewFile(uintptr(fd), name), nil
+		}
+		if !errors.Is(err, syscall.ENOENT) {
+			return nil, err
+		}
+		// EEXIST raced with unlink: retry exclusive creation.
+	}
+	return nil, syscall.EAGAIN
+}
+
+// ValidateConfinedLockFile verifies that an opened lock FD is a regular
+// single-link file with the expected UID and exact mode (including special
+// bits). It never blocks or reads the file.
+func ValidateConfinedLockFile(f *os.File, wantUID, wantMode uint32) error {
+	if f == nil {
+		return ErrUnsafeFS
+	}
+	var st syscall.Stat_t
+	if syscall.Fstat(int(f.Fd()), &st) != nil ||
+		st.Mode&syscall.S_IFMT != syscall.S_IFREG ||
+		st.Nlink != 1 || uint32(st.Uid) != wantUID ||
+		st.Mode&07777 != wantMode {
+		return ErrUnsafeFS
+	}
+	return nil
 }
 
 type mountIdentity struct {
@@ -264,10 +339,12 @@ func verifySameMount(dirSt, fileSt syscall.Stat_t, dirFD, fileFD int) error {
 }
 
 // VerifyReopenedIdentityAt reopens name by (dirfd, name) after flock has been
-// acquired and verifies the locked descriptor's live fstat still matches the
-// reopened O_RDONLY descriptor by dev+ino. Reopening through dirfd with
-// O_NOFOLLOW and confined resolution rejects rename/replace/symlink races.
-func VerifyReopenedIdentityAt(dir *os.File, name string, locked *os.File) error {
+// acquired and verifies the locked and reopened descriptors are regular
+// single-link files, the reopened FD matches the expected UID and exact mode,
+// and its (dev, ino) matches the locked FD. Reopening through dirfd with
+// O_NOFOLLOW, O_NONBLOCK and confined resolution rejects rename/replace/symlink
+// races without blocking on FIFO entries.
+func VerifyReopenedIdentityAt(dir *os.File, name string, locked *os.File, wantUID, wantMode uint32) error {
 	if dir == nil || locked == nil {
 		return ErrUnsafeFS
 	}
@@ -282,6 +359,7 @@ func VerifyReopenedIdentityAt(dir *os.File, name string, locked *os.File) error 
 	}
 	if lockedSt.Mode&syscall.S_IFMT != syscall.S_IFREG || reopenedSt.Mode&syscall.S_IFMT != syscall.S_IFREG ||
 		lockedSt.Nlink != 1 || reopenedSt.Nlink != 1 ||
+		uint32(reopenedSt.Uid) != wantUID || reopenedSt.Mode&07777 != wantMode ||
 		lockedSt.Dev != reopenedSt.Dev || lockedSt.Ino != reopenedSt.Ino {
 		return denied
 	}
