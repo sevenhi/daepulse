@@ -3,7 +3,6 @@ package upgrade
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"net/http/httptest"
 	"os"
 	"os/exec"
@@ -62,9 +61,14 @@ func TestAckProcess(t *testing.T) {
 		os.Stdin.Read(b[:])
 		return
 	}
-	if _, e := v.lock(); !errors.Is(e, busy) {
-		t.Fatal("parent must own lock")
+	// The parent MUST release upgrade.lock while waiting for the child ACK;
+	// the child can therefore acquire the lock itself and acknowledge without
+	// deadlocking against the panel.
+	lock, e := v.lock()
+	if e != nil {
+		t.Fatal("parent must release vault lock before waiting for child ACK:", e)
 	}
+	defer lock.Close()
 	if _, e = m.acknowledge(req.Ack); e != nil {
 		t.Fatal(e)
 	}

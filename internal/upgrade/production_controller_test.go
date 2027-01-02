@@ -3,6 +3,7 @@
 package upgrade
 
 import (
+	"encoding/json"
 	"errors"
 	"os"
 	"os/exec"
@@ -74,32 +75,22 @@ func validManualRecord() record {
 // ClearManualFailure under one lock removes seal AND writes Phase=idle with
 // Job=="" (record.valid() invariant) -> close vault -> reopen vault loads cleanly.
 func TestClearManualFailureReopenLoadsCleanly(t *testing.T) {
-	vaultDir := filepath.Join(t.TempDir(), "vault")
-	_ = os.Chmod(filepath.Dir(vaultDir), 0700)
-	v, err := makeTestVaultAt(t, vaultDir)
-	if err != nil {
-		t.Fatalf("create test vault: %v", err)
-	}
-	s := validManualRecord()
-	// Use live process (self) ticks so worker-alive check is meaningful first,
-	// then persist with a dead worker PID so ClearManualFailure can clear it.
-	s.Worker = executor{Proc: process{Boot: readBootID(), PID: 99999999, Ticks: 1}, UUID: randomID()}
-	if err := v.save(s); err != nil {
-		v.close()
-		t.Fatalf("save manual record: %v", err)
-	}
-	if _, err := v.create("failed-"+s.Nonce, []byte(manual), 0600); err != nil {
-		v.close()
-		t.Fatalf("create failed seal: %v", err)
-	}
-	loaded, err := v.load()
+	setup, s := g2SeedManualVault(t)
+
+	// Precondition: reload from disk shows manual state with failed seal.
+	loaded, err := func() (record, error) {
+		v, err := makeTestVaultAt(t, setup.vaultDir)
+		if err != nil {
+			return record{}, err
+		}
+		defer v.close()
+		return v.load()
+	}()
 	if err != nil || loaded.Phase != manual || loaded.Job != s.Job {
-		v.close()
 		t.Fatalf("precondition load manual: %+v err=%v", loaded, err)
 	}
-	v.close() // close vault BEFORE ClearManualFailure to prove cross-open behavior
 
-	c := NewProdMachineController(ProductionPaths{VaultDir: vaultDir, PanelBin: filepath.Join(vaultDir, "panel-bin")})
+	c := NewProdMachineController(setup.paths)
 	if err := c.ClearManualFailure(); err != nil {
 		t.Fatalf("ClearManualFailure returned error: %v", err)
 	}
@@ -392,36 +383,24 @@ func TestProdControllerGenerationRaceAndProbeFailClosed(t *testing.T) {
 		t.Fatalf("competing generation B was mutated by mismatched step: %+v", after)
 	}
 
-	// ClearManualFailure fail-closed on process probe I/O error:
-	// write manual state with valid worker identity.
-	vm, _ := makeTestVaultAt(t, vaultDir)
-	sMan := validManualRecord()
-	sMan.Worker = executor{Proc: process{Boot: readBootID(), PID: 99999999, Ticks: 123}, UUID: randomID()}
-	if err := vm.save(sMan); err != nil {
-		vm.close()
-		t.Fatal(err)
-	}
-	if _, err := vm.create("failed-"+sMan.Nonce, []byte(manual), 0600); err != nil {
-		vm.close()
-		t.Fatal(err)
-	}
-	vm.close()
-
+	// ClearManualFailure fail-closed on process probe I/O error using a real
+	// signed-panel manual fixture.
+	setup, sMan := g2SeedManualVault(t)
+	cClear := NewProdMachineController(setup.paths)
 	savedProbe := prodProcessProbe
 	prodProcessProbe = func(pid int) (process, error) { return process{}, syscall.EIO }
 	defer func() { prodProcessProbe = savedProbe }()
-	if err := c.ClearManualFailure(); err == nil {
+	if err := cClear.ClearManualFailureForJob(sMan.Job); err == nil {
 		t.Fatal("process probe EIO must fail-closed in ClearManualFailure")
 	}
-	st, _ := c.SnapshotRO()
+	st, _ := cClear.SnapshotRO()
 	if st.Phase != string(manual) {
 		t.Fatalf("EIO probe must keep manual lock, got %+v", st)
 	}
 	prodProcessProbe = savedProbe
 
 	// Corrupt seal content -> fail-closed refuse clear.
-	vraw, _ := makeTestVaultAt(t, vaultDir)
-	// Manually overwrite seal via v.remove + create wrong bytes.
+	vraw, _ := makeTestVaultAt(t, setup.vaultDir)
 	_, sid, _ := vraw.read("failed-"+sMan.Nonce, 0600)
 	_ = vraw.remove("failed-"+sMan.Nonce, sid, 0600)
 	if _, err := vraw.create("failed-"+sMan.Nonce, []byte("CORRUPTED-SEAL"), 0600); err != nil {
@@ -429,16 +408,16 @@ func TestProdControllerGenerationRaceAndProbeFailClosed(t *testing.T) {
 		t.Fatal(err)
 	}
 	vraw.close()
-	if err := c.ClearManualFailure(); err == nil {
+	if err := cClear.ClearManualFailureForJob(sMan.Job); err == nil {
 		t.Fatal("corrupt seal content must fail-closed in ClearManualFailure")
 	}
 	// Restore valid seal and verify normal clear works.
-	vfix, _ := makeTestVaultAt(t, vaultDir)
+	vfix, _ := makeTestVaultAt(t, setup.vaultDir)
 	_, sid, _ = vfix.read("failed-"+sMan.Nonce, 0600)
 	_ = vfix.remove("failed-"+sMan.Nonce, sid, 0600)
 	_, _ = vfix.create("failed-"+sMan.Nonce, []byte(manual), 0600)
 	vfix.close()
-	if err := c.ClearManualFailure(); err != nil {
+	if err := cClear.ClearManualFailureForJob(sMan.Job); err != nil {
 		t.Fatalf("normal clear with valid seal and dead worker must succeed: %v", err)
 	}
 }
@@ -448,25 +427,8 @@ func TestProdControllerGenerationRaceAndProbeFailClosed(t *testing.T) {
 // (hook error), the surviving seal keeps manual failure lock (SnapshotRO and
 // HasInFlightMatching report manual), and a subsequent clean retry succeeds.
 func TestClearManualFailurePowerCutBetweenSaveAndUnlink(t *testing.T) {
-	vaultDir := filepath.Join(t.TempDir(), "vault")
-	_ = os.Chmod(filepath.Dir(vaultDir), 0700)
-	v, err := makeTestVaultAt(t, vaultDir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	s := validManualRecord()
-	s.Worker = executor{Proc: process{Boot: readBootID(), PID: 99999999, Ticks: 1}, UUID: randomID()}
-	if err := v.save(s); err != nil {
-		v.close()
-		t.Fatal(err)
-	}
-	if _, err := v.create("failed-"+s.Nonce, []byte(manual), 0600); err != nil {
-		v.close()
-		t.Fatal(err)
-	}
-	v.close()
-
-	c := NewProdMachineController(ProductionPaths{VaultDir: vaultDir})
+	setup, s := g2SeedManualVault(t)
+	c := NewProdMachineController(setup.paths)
 	// Inject simulated power loss right after save(idle) fsync, before unlink(seal).
 	powerLoss := errors.New("simulated power loss before unlink seal")
 	if err := c.clearManualFailureWithHook(func() error { return powerLoss }); !errors.Is(err, powerLoss) {
@@ -474,15 +436,44 @@ func TestClearManualFailurePowerCutBetweenSaveAndUnlink(t *testing.T) {
 	}
 	// Seal MUST still exist on disk; SnapshotRO must report manual lock (not idle).
 	st, serr := c.SnapshotRO()
-	if serr != nil || st.Phase != string(manual) {
-		t.Fatalf("idle+seal after power cut must remain locked (manual), got st=%+v err=%v", st, serr)
+	if serr != nil || st.Phase != string(manual) || st.Job != s.Job {
+		t.Fatalf("idle+seal after power cut must remain locked (manual) with retained job, got st=%+v err=%v", st, serr)
 	}
-	if ok, _, herr := c.HasInFlightMatching("", "", ""); herr != nil && !errors.Is(herr, ErrInFlightMismatch) {
-		_ = ok
+	// The raw persisted state is idle while retaining verifiable job identity.
+	raw, rerr := os.ReadFile(filepath.Join(setup.vaultDir, stateName))
+	if rerr != nil {
+		t.Fatal(rerr)
 	}
-	// Retry WITHOUT power loss: resumes from interrupted (idle+seal) state and
-	// finishes removing the seal cleanly; subsequent reopen loads idle cleanly.
-	if err := c.ClearManualFailure(); err != nil {
+	var rawState struct {
+		Phase     string `json:"Phase"`
+		Job       string `json:"Job"`
+		ManualJob string `json:"manual_job"`
+	}
+	if err := json.Unmarshal(raw, &rawState); err != nil {
+		t.Fatal(err)
+	}
+	if rawState.Phase != string(idle) || rawState.Job != "" || rawState.ManualJob != s.Job {
+		t.Fatalf("intermediate idle+seal state missing retained job identity: %+v", rawState)
+	}
+	if _, _, err := func() ([]byte, fileID, error) {
+		v, err := makeTestVaultAt(t, setup.vaultDir)
+		if err != nil {
+			return nil, fileID{}, err
+		}
+		defer v.close()
+		return v.read("failed-"+s.Nonce, 0600)
+	}(); err != nil {
+		t.Fatalf("failed seal must survive power cut: %v", err)
+	}
+	// Wrong --job retry fails closed and keeps seal+lock.
+	if err := c.ClearManualFailureForJob(strings.Repeat("7", 32)); err == nil {
+		t.Fatal("wrong job retry on idle+seal must fail")
+	}
+	if stWrong, _ := c.SnapshotRO(); stWrong.Phase != string(manual) || stWrong.Job != s.Job {
+		t.Fatalf("wrong job retry mutated idle+seal lock: %+v", stWrong)
+	}
+	// Same --job retry resumes from interrupted idle+seal state and converges.
+	if err := c.ClearManualFailureForJob(s.Job); err != nil {
 		t.Fatalf("retry after power-loss window must complete clear: %v", err)
 	}
 	st2, err := c.SnapshotRO()

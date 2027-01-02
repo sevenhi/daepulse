@@ -180,6 +180,21 @@ func (s *Server) Close() {
 // DrainWriters blocks new business writes, cancels SSE streams and drains all
 // background writers. Concurrent and repeated callers all block on the shared
 // drainDone channel and ALL receive the SAME drain error (or nil on clean exit).
+// CloseWriterGate immediately closes writerGateMiddleware to new business
+// writes after executor takeover/ACK. It never waits for in-flight writers and
+// is safe to call from the upgrade admission path (which must not deadlock on
+// drain while holding the vault lock). Status GETs remain readable.
+func (s *Server) CloseWriterGate() {
+	s.writersMu.Lock()
+	if !s.writersClosed {
+		s.writersClosed = true
+		if s.sseCancel != nil {
+			s.sseCancel()
+		}
+	}
+	s.writersMu.Unlock()
+}
+
 func (s *Server) DrainWriters(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -190,6 +205,8 @@ func (s *Server) DrainWriters(ctx context.Context) error {
 		if s.sseCancel != nil {
 			s.sseCancel()
 		}
+	}
+	if s.drainDone == nil {
 		s.drainDone = make(chan struct{})
 		done := s.drainDone
 		go s.runDrain(done)
@@ -389,7 +406,9 @@ func (s *Server) routes() {
 
 	// Read-only system/core version diagnostics (Slice 1)
 	m.HandleFunc("GET /api/system/updates", s.requireAdmin(s.handleSystemUpdates))
-	s.mountUpgrade(m, buildProductionUpgradeAPI())
+	upa := buildProductionUpgradeAPI()
+	wireUpgradeWriterGate(upa, s.CloseWriterGate)
+	s.mountUpgrade(m, upa)
 
 	// Overview & SSE & History
 	m.HandleFunc("GET /api/overview", s.requireRead(s.handleOverview))

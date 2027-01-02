@@ -59,9 +59,22 @@ boot() {
 
 # Read job/nonce from vault job file (format "<job> <nonce>") without evaluating it.
 read_job_nonce() {
-	local line job nonce
+	local line job nonce extra rc
+	[ ! -L "$JOB_FILE" ] || return 1
 	[ -f "$JOB_FILE" ] || return 1
-	IFS= read -r line < "$JOB_FILE" || return 1
+	{
+		IFS= read -r line || return 1
+		IFS= read -r extra
+		rc=$?
+		if [ "$rc" -ne 1 ] || [ -n "$extra" ]; then
+			return 1
+		fi
+	} < "$JOB_FILE"
+	case "$line" in
+		*" "*" "*) return 1 ;;
+		*" "*) ;;
+		*) return 1 ;;
+	esac
 	job=${line%% *}
 	nonce=${line#* }
 	case "$job" in
@@ -97,7 +110,11 @@ start_service() {
 	# Inline /bin/sh -c script: $1=binary, $2=instance, $3=service name.
 	# Passed as positional args after "sh" so no shell interpolation occurs.
 	procd_open_instance "$INSTANCE_NAME"
-	procd_set_param command /bin/sh -c '"$1" --mode=run
+	procd_set_param command /bin/sh -c 'if [ -n "$4" ] && [ -n "$5" ]; then
+	"$1" --mode=run --job "$4" --nonce "$5"
+else
+	"$1" --mode=run
+fi
 rc=$?
 sync
 if [ "$rc" -eq 0 ]; then
@@ -112,7 +129,7 @@ if [ "$rc" -eq 0 ]; then
 	done
 	exit 70
 fi
-exit "$rc"' sh "$UPGRADER_BIN" "$INSTANCE_NAME" "$SERVICE_NAME"
+exit "$rc"' sh "$UPGRADER_BIN" "$INSTANCE_NAME" "$SERVICE_NAME" "$JOB" "$NONCE"
 	# Retry 300s window, 5s backoff, 3 crashes before giving up; exit 0 stops respawn.
 	procd_set_param respawn 300 5 3
 	procd_set_param stdout 1

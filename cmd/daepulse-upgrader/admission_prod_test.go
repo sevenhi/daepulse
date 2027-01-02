@@ -30,7 +30,7 @@ func TestProductionAdmissionVsRecoverySeparation(t *testing.T) {
 	if err := production([]string{"--mode=boot-recover"}); err != nil {
 		t.Fatalf("boot-recover without enablement must not fail: %v", err)
 	}
-	if err := production([]string{"--mode=clear-manual-failure"}); err != nil {
+	if err := production([]string{"--mode=clear-manual-failure", "--job=11111111111111111111111111111111"}); err != nil {
 		t.Fatalf("clear-manual-failure without enablement must not fail: %v", err)
 	}
 	if rec.recovered != 1 || rec.cleared != 1 || enableChecks.Load() != 0 {

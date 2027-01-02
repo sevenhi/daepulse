@@ -4,9 +4,11 @@ import (
 	"context"
 	"crypto/ed25519"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
+	"os"
 	"regexp"
 	"sync"
 	"syscall"
@@ -107,11 +109,14 @@ type ack struct {
 	Worker     executor
 }
 type record struct {
-	Started                            process
-	Restore                            fileID
-	Checksum                           string
-	Phase, Resume                      phase
-	Job, Nonce, Action                 string
+	Started            process
+	Restore            fileID
+	Checksum           string
+	Phase, Resume      phase
+	Job, Nonce, Action string
+	// ManualJob retains the failed job identity across the power-loss window
+	// between persisting clean idle and unlinking failed-<nonce>.
+	ManualJob                          string `json:"manual_job,omitempty"`
 	Worker                             executor
 	History                            []string
 	Attempts                           int
@@ -124,7 +129,13 @@ type record struct {
 
 func (s record) valid() bool {
 	if s.Phase == idle {
-		return s.Job == ""
+		if s.Job != "" {
+			return false
+		}
+		if s.ManualJob != "" {
+			return identifier.MatchString(s.ManualJob) && identifier.MatchString(s.Nonce)
+		}
+		return true
 	}
 	if !identifier.MatchString(s.Job) || !identifier.MatchString(s.Nonce) || s.Attempts < 0 || s.Attempts > 3 || !s.Parent.valid() || !s.Base.valid() || !managed(s.Old.Version) || !managed(s.Next.Version) || s.Original.Ino == 0 || !hex64.MatchString(s.Old.SHA) || !hex64.MatchString(s.Next.SHA) {
 		return false
@@ -250,6 +261,21 @@ type environment interface {
 	observe() sample
 	baseline() (baseline, bool)
 }
+
+// productionAdmitHook supplies the production admission checks and callbacks
+// (D6 re-read, rollback-floor verification, material/job persistence, writer
+// gate close, post-flush grace). VM/test machines leave it nil.
+type productionAdmitHook interface {
+	preLock(v *vault) int
+	ensureVaultReady(v *vault) int
+	afterPrepared(v *vault, s *record) error
+	spaceOK(old, next int) bool
+	onArmed(v *vault, s *record)
+	afterFlush(v *vault, s *record) error
+	unknownStartup(v *vault, s *record) bool
+	grace() time.Duration
+}
+
 type machine struct {
 	recoveryKeys []ed25519.PublicKey // independently provisioned historical signers
 	dispatch     func(locator, ack) error
@@ -260,6 +286,18 @@ type machine struct {
 	gate         gate
 	fault        func(string) error
 	space        func() (uint64, uint64)
+	prod         productionAdmitHook
+}
+
+// releaseKeys returns the trust anchor for P-signed release manifests
+// (Old/Next/current/staged/backup). Production configures m.keys=P and
+// m.recoveryKeys=R as disjoint anchors; legacy VM/test machines with no
+// separate release keys fall back to recoveryKeys for compatibility.
+func (m *machine) releaseKeys() []ed25519.PublicKey {
+	if len(m.keys) > 0 {
+		return m.keys
+	}
+	return m.recoveryKeys
 }
 
 func (m *machine) point(name string) error {
@@ -320,7 +358,7 @@ func (m *machine) access(method, sha, path string, local, auth bool) int {
 	if e != nil || id != s.Live || sha != p.SHA {
 		return 423
 	}
-	web, e := p.check(m.recoveryKeys, data, "0.0.0", m.arch)
+	web, e := p.check(m.releaseKeys(), data, "0.0.0", m.arch)
 	if e != nil {
 		return 423
 	}
@@ -349,11 +387,39 @@ type request struct {
 	Base            baseline
 }
 
+// relock reacquires the exclusive vault lock with a bounded retry after the
+// parent deliberately releases it during a cross-process ACK handshake. Pure
+// lock contention (brief peer LOCK_SH in HasInFlightMatching) is retried; any
+// other error or deadline failure is returned. Never waits while holding lock.
+func (m *machine) relock(ctx context.Context, timeout time.Duration) (*os.File, error) {
+	deadline := time.Now().Add(timeout)
+	for {
+		l, err := m.v.lock()
+		if err == nil {
+			return l, nil
+		}
+		if !errors.Is(err, busy) && !errors.Is(err, vaultLockBusy) {
+			return nil, err
+		}
+		if !time.Now().Before(deadline) {
+			return nil, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+}
+
 const origin = "http://127.0.0.1:8765"
 
 func (m *machine) admit(ctx context.Context, r request, w http.ResponseWriter) int {
 	b := r.Bind
-	if !m.gate.consume(r.Token, b, m.env.now()) || !r.Authenticated || r.Origin != origin || b.Current != r.Current.Version {
+	if m.prod == nil && !m.gate.consume(r.Token, b, m.env.now()) {
+		return 403
+	}
+	if !r.Authenticated || r.Origin == "" || (m.prod == nil && r.Origin != origin) || b.Current != r.Current.Version {
 		return 403
 	}
 	if len(m.keys) == 0 {
@@ -372,16 +438,43 @@ func (m *machine) admit(ctx context.Context, r request, w http.ResponseWriter) i
 	if e != nil {
 		return 409
 	}
-	defer l.Close()
+	locked := true
+	closeLock := func() {
+		if locked && l != nil {
+			_ = l.Close()
+			l = nil
+			locked = false
+		}
+	}
+	defer closeLock()
 	prev, e := m.v.load()
 	if e != nil || !prev.Phase.open() || prev.Job == b.Job {
 		return 423
+	}
+	// Production admission: re-read D6 and verify the signed rollback floor
+	// inside the exclusive vault lock BEFORE consuming the one-time ticket or
+	// writing any state/job/material file.
+	if m.prod != nil {
+		if code := m.prod.preLock(m.v); code != 0 {
+			return code
+		}
+	}
+	// Production one-time ticket consumption happens inside the lock after D6
+	// preLock so two concurrent requests can never both observe a valid ticket,
+	// even across processes; legacy test machines consume at entry above.
+	if m.prod != nil {
+		if !m.gate.consume(r.Token, b, m.env.now()) {
+			return 403
+		}
+		if code := m.prod.ensureVaultReady(m.v); code != 0 {
+			return code
+		}
 	}
 	old, id, e := m.v.read("panel", 0555)
 	if e != nil || !r.Base.valid() || !r.Parent.valid() || !managed(b.Current) || b.Action == "upgrade" && !managed(r.Target.Version) {
 		return 400
 	}
-	if _, e = r.Current.check(m.recoveryKeys, old, "0.0.0", m.arch); e != nil {
+	if _, e = r.Current.check(m.releaseKeys(), old, "0.0.0", m.arch); e != nil {
 		return 400
 	}
 	obs := m.env.observe()
@@ -404,7 +497,11 @@ func (m *machine) admit(ctx context.Context, r request, w http.ResponseWriter) i
 	default:
 		return 403
 	}
-	if !m.room(len(old), len(r.Binary)) {
+	if m.prod != nil {
+		if !m.prod.spaceOK(len(old), len(r.Binary)) {
+			return 507
+		}
+	} else if !m.room(len(old), len(r.Binary)) {
 		return 507
 	}
 	s := record{BootUntil: m.env.now().Add(60 * time.Second), Job: b.Job, Nonce: randomID(), Action: b.Action, Parent: r.Parent, Base: r.Base, Old: r.Current, Next: r.Target, Original: id, Live: id}
@@ -418,7 +515,7 @@ func (m *machine) admit(ctx context.Context, r request, w http.ResponseWriter) i
 		}
 		return status
 	}
-	if _, e = r.Target.check(m.keys, r.Binary, s.floor(), m.arch); e != nil || r.Target.SHA == r.Current.SHA {
+	if _, e = r.Target.check(m.releaseKeys(), r.Binary, s.floor(), m.arch); e != nil || r.Target.SHA == r.Current.SHA {
 		return abort(recovered, 400)
 	}
 	if e = m.backup(&s, old); e != nil {
@@ -435,32 +532,105 @@ func (m *machine) admit(ctx context.Context, r request, w http.ResponseWriter) i
 	if m.persist(&s, prepared) != nil {
 		return abort(armFailed, 500)
 	}
-	a := m.env.launch(s.Job, s.Nonce)
-	if a.Job != s.Job || a.Nonce != s.Nonce || !a.Worker.valid() {
-		return abort(dead, 500)
+	if m.prod != nil {
+		if err := m.prod.afterPrepared(m.v, &s); err != nil {
+			return abort(recovered, 500)
+		}
 	}
-	if m.dispatch == nil || m.dispatch(m.v.locate(s.Job), a) != nil {
+	// The prepared state is now durable and non-open (mutual exclusion).
+	// Release the exclusive vault lock BEFORE spawning/waiting for the peer
+	// worker ACK: the worker's RunJob/HasInFlightMatching takes LOCK_SH on the
+	// same upgrade.lock, so holding LOCK_EX here would self-deadlock.
+	closeLock()
+	a := m.env.launch(s.Job, s.Nonce)
+	launchOK := a.Job == s.Job && a.Nonce == s.Nonce && a.Worker.valid()
+	var dispatchErr error
+	if launchOK {
+		if m.dispatch == nil {
+			dispatchErr = denied
+		} else {
+			dispatchErr = m.dispatch(m.v.locate(s.Job), a)
+		}
+	}
+	// Reacquire LOCK_EX (bounded retry for brief peer LOCK_SH) before verifying
+	// the ACK and committing the armed transition.
+	l, e = m.relock(ctx, 5*time.Second)
+	if e != nil {
+		if m.prod != nil {
+			return 503
+		}
+		return 500
+	}
+	locked = true
+	// Re-load and verify the persisted prepared snapshot was not mutated while
+	// the lock was released (another admission cannot dispatch because prepared
+	// is non-open, but fail closed if disk state changed).
+	cur, lerr := m.v.load()
+	if lerr != nil || cur.Phase != prepared || cur.Job != s.Job || cur.Nonce != s.Nonce ||
+		cur.Action != s.Action || cur.Stage != s.Stage || cur.Backup != s.Backup || cur.Original != s.Original || cur.Live != s.Live {
+		if m.prod != nil && m.prod.unknownStartup(m.v, &s) {
+			return 503
+		}
+		return 500
+	}
+	if !launchOK || dispatchErr != nil {
+		if m.prod != nil && m.prod.unknownStartup(m.v, &s) {
+			return 503
+		}
 		return abort(dead, 500)
 	}
 	_, s.Ack, e = m.v.read(s.ackName(), 0600)
 	if e != nil || !m.ackOK(s, a.Worker) || !m.env.upgrader(a.Worker) {
+		// Production: ACK timeout/disconnect is UNKNOWN. Never re-dispatch,
+		// delete locks or blindly roll back; leave the prepared job persisted.
+		if m.prod != nil && m.prod.unknownStartup(m.v, &s) {
+			return 503
+		}
 		return abort(dead, 500)
 	}
 	s.Worker = a.Worker
 	s.History = []string{s.Worker.id()}
 	if !m.env.now().Before(s.Until) {
+		if m.prod != nil && m.prod.unknownStartup(m.v, &s) {
+			return 503
+		}
 		return abort(timeout, 500)
 	}
-	s.StopAfter = m.env.now().Add(time.Second)
+	grace := time.Second
+	if m.prod != nil {
+		grace = m.prod.grace()
+		if grace <= 0 {
+			grace = time.Second
+		}
+		// Hold a conservative stop deadline until the 202 is fully flushed;
+		// afterFlush tightens it to now+grace under the same lock.
+		s.StopAfter = m.env.now().Add(2 * grace)
+	} else {
+		s.StopAfter = m.env.now().Add(grace)
+	}
 	if m.persist(&s, armed) != nil {
 		return abort(armFailed, 500)
 	}
+	// After ACK/takeover and armed persistence, production immediately closes
+	// the writer gate middleware (non-blocking; never waits for in-flight writes
+	// while holding the vault lock).
+	if m.prod != nil {
+		m.prod.onArmed(m.v, &s)
+	}
+	body, _ := json.Marshal(map[string]string{"job_id": s.Job, "executor_id": s.Worker.id()})
 	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Content-Length", fmt.Sprintf("%d", len(body)))
 	w.WriteHeader(202)
-	writeErr := json.NewEncoder(w).Encode(map[string]string{"job_id": s.Job, "executor_id": s.Worker.id()})
+	_, writeErr := w.Write(body)
+	flushErr := http.NewResponseController(w).Flush()
 	// Once armed, only the executor may proceed, even on a lost response.
-	if writeErr != nil || http.NewResponseController(w).Flush() != nil {
+	if writeErr != nil || flushErr != nil {
 		return 502
+	}
+	if m.prod != nil {
+		if err := m.prod.afterFlush(m.v, &s); err != nil {
+			return 502
+		}
 	}
 	return 202
 }
@@ -480,7 +650,7 @@ func (m *machine) staged(s record) bool {
 	if e != nil || id != s.Stage {
 		return false
 	}
-	_, e = s.Next.check(m.recoveryKeys, b, s.floor(), m.arch)
+	_, e = s.Next.check(m.releaseKeys(), b, s.floor(), m.arch)
 	return e == nil
 }
 
@@ -513,7 +683,7 @@ func (m *machine) readBackup(job string) (proof, []byte, error) {
 	if e != nil || id != meta.Copy {
 		return proof{}, nil, denied
 	}
-	_, e = meta.Old.check(m.recoveryKeys, data, "0.0.0", m.arch)
+	_, e = meta.Old.check(m.releaseKeys(), data, "0.0.0", m.arch)
 	return meta.Old, data, e
 }
 func (m *machine) finish(s *record, p phase) error {

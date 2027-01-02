@@ -8,3 +8,6 @@ package server
 func buildProductionUpgradeAPI() *upgradeAPI {
 	return &upgradeAPI{enabled: false}
 }
+
+// wireUpgradeWriterGate is a no-op on non-Linux builds.
+func wireUpgradeWriterGate(*upgradeAPI, func()) {}

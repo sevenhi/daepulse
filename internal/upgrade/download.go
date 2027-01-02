@@ -14,12 +14,17 @@ import (
 )
 
 func allowed(u *url.URL) bool {
-	if u.Scheme != "https" || u.User != nil || u.Opaque != "" {
+	if u == nil || u.Scheme != "https" || u.User != nil || u.Opaque != "" {
 		return false
 	}
-	switch u.Hostname() {
+	// Never accept literal IP addresses as an official release host.
+	host := u.Hostname()
+	if net.ParseIP(host) != nil || strings.ContainsAny(host, "/\\@") {
+		return false
+	}
+	switch host {
 	case "api.github.com", "github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com":
-		return u.Host == u.Hostname() || u.Host == u.Hostname()+":443"
+		return u.Host == host || u.Host == host+":443"
 	}
 	return false
 }

@@ -166,10 +166,10 @@ func TestOpsStoreCrossHandleMonotonicAndStrictJSON(t *testing.T) {
 
 	// A advances to seq=5; B still holds lastSeq=1 in memory from Open — B.Save(2)
 	// MUST re-read disk under flock and refuse overwriting A's seq=5.
-	if err := a.Save(OpsDocument{Seq: 5, Phases: map[string]string{"a": "verifying"}}); err != nil {
+	if err := a.Save(OpsDocument{Seq: 5, Phases: map[string]string{"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": "verifying"}}); err != nil {
 		t.Fatal(err)
 	}
-	if err := b.Save(OpsDocument{Seq: 2, Phases: map[string]string{"b": "armed"}}); !errors.Is(err, ErrOpsRollback) {
+	if err := b.Save(OpsDocument{Seq: 2, Phases: map[string]string{"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb": "armed"}}); !errors.Is(err, ErrOpsRollback) {
 		t.Fatalf("stale handle B must be rejected with ErrOpsRollback, got %v", err)
 	}
 	// Load updates B's in-memory high-water to max (5).
@@ -178,10 +178,10 @@ func TestOpsStoreCrossHandleMonotonicAndStrictJSON(t *testing.T) {
 		t.Fatalf("Load must observe seq=5: %+v %v", doc, err)
 	}
 	// B can now write seq=6; A.Save(4) must also fail; concurrent A/B writers never regress seq.
-	if err := b.Save(OpsDocument{Seq: 6, Phases: map[string]string{"b": "done"}}); err != nil {
+	if err := b.Save(OpsDocument{Seq: 6, Phases: map[string]string{"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb": "done"}}); err != nil {
 		t.Fatal(err)
 	}
-	if err := a.Save(OpsDocument{Seq: 4, Phases: map[string]string{"a": "x"}}); !errors.Is(err, ErrOpsRollback) {
+	if err := a.Save(OpsDocument{Seq: 4, Phases: map[string]string{"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": "x"}}); !errors.Is(err, ErrOpsRollback) {
 		t.Fatalf("A stale Save(4) after B seq=6 must ErrOpsRollback, got %v", err)
 	}
 	// Real dual-handle concurrent writers WITHOUT any external serialization mutex:
@@ -201,7 +201,7 @@ func TestOpsStoreCrossHandleMonotonicAndStrictJSON(t *testing.T) {
 			defer wg.Done()
 			<-startGate
 			for k := 0; k < 4; k++ {
-				n, serr := st.SaveNext(map[string]string{"w": "ok"})
+				n, serr := st.SaveNext(map[string]string{"cccccccccccccccccccccccccccccccc": "ok"})
 				mu.Lock()
 				if serr != nil {
 					errs = append(errs, serr)
@@ -234,14 +234,14 @@ func TestOpsStoreCrossHandleMonotonicAndStrictJSON(t *testing.T) {
 	// Low-seq disk rollback: external actor writes seq=2 while handle lastSeq=70.
 	// Both Load() and Save() must reject it without updating in-memory high-water.
 	p := filepath.Join(dirPath, productionOpsFileName)
-	lowDisk := []byte(`{"seq":2,"phases":{"w":"rollback"}}`)
+	lowDisk := []byte(`{"seq":2,"phases":{"cccccccccccccccccccccccccccccccc":"rollback"}}`)
 	if err := os.WriteFile(p, lowDisk, 0600); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := a.Load(); !errors.Is(err, ErrOpsRollback) {
 		t.Fatalf("Load() must reject lowered on-disk seq=2 below lastSeq=70 with ErrOpsRollback, got %v", err)
 	}
-	if err := a.Save(OpsDocument{Seq: 80, Phases: map[string]string{"w": "ok"}}); !errors.Is(err, ErrOpsRollback) {
+	if err := a.Save(OpsDocument{Seq: 80, Phases: map[string]string{"cccccccccccccccccccccccccccccccc": "ok"}}); !errors.Is(err, ErrOpsRollback) {
 		t.Fatalf("Save() must reject anomalous cur.Seq=2 < lastSeq=70, got %v", err)
 	}
 	// Restore a sane higher disk doc so remaining tests run cleanly.
@@ -322,7 +322,7 @@ func TestProductionOpsStoreStrictFailClosed(t *testing.T) {
 	if err := st.Save(OpsDocument{Seq: 1, Phases: map[string]string{}}); err != ErrOpsSeqStale {
 		t.Fatalf("equal seq must be ErrOpsSeqStale, got %v", err)
 	}
-	if err := st.Save(OpsDocument{Seq: 2, Phases: map[string]string{"op1": "verifying"}}); err != nil {
+	if err := st.Save(OpsDocument{Seq: 2, Phases: map[string]string{"dddddddddddddddddddddddddddddddd": "verifying"}}); err != nil {
 		t.Fatal(err)
 	}
 	// Deleting file after open -> Load and Save fail closed (never recreate).
@@ -798,7 +798,7 @@ func TestOpsSaveNextMaxUint64OverflowGuard(t *testing.T) {
 	}
 	defer st.Close()
 
-	maxRaw := []byte(`{"seq":18446744073709551615,"phases":{"a":"x"}}`)
+	maxRaw := []byte(`{"seq":18446744073709551615,"phases":{"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa":"x"}}`)
 	p := filepath.Join(dirPath, productionOpsFileName)
 	if err := os.WriteFile(p, maxRaw, 0600); err != nil {
 		t.Fatal(err)

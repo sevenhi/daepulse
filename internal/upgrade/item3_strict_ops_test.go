@@ -64,7 +64,7 @@ func TestClearOpsManualFailureStrictSchemaAndOverflow(t *testing.T) {
 
 	// Corrupt JSON refused (not silently rebuilt).
 	d1, u1 := setupDir(t, "{broken")
-	if err := ClearOpsManualFailureAt(d1, u1); err == nil {
+	if err := ClearOpsManualFailureAt(d1, u1, id); err == nil {
 		t.Fatal("corrupt JSON must fail closed")
 	}
 	if b, _ := os.ReadFile(filepath.Join(d1, "operations.json")); string(b) != "{broken" {
@@ -81,14 +81,14 @@ func TestClearOpsManualFailureStrictSchemaAndOverflow(t *testing.T) {
 		`{"seq":1,"phases":null}`,
 	} {
 		d, u := setupDir(t, bad)
-		if err := ClearOpsManualFailureAt(d, u); err == nil {
+		if err := ClearOpsManualFailureAt(d, u, id); err == nil {
 			t.Fatalf("strict parser must reject %s", bad)
 		}
 	}
 
 	// MaxUint64 seq overflow rejected without write.
 	dMax, uMax := setupDir(t, `{"seq":18446744073709551615,"phases":{"`+id+`":"failed_manual_required"}}`)
-	if err := ClearOpsManualFailureAt(dMax, uMax); err == nil {
+	if err := ClearOpsManualFailureAt(dMax, uMax, id); err == nil {
 		t.Fatal("seq == MaxUint64 must be rejected on increment")
 	}
 	bb, _ := os.ReadFile(filepath.Join(dMax, "operations.json"))
@@ -98,7 +98,7 @@ func TestClearOpsManualFailureStrictSchemaAndOverflow(t *testing.T) {
 
 	// Valid manual lock converts to aborted_recovered keeping ID and seq+1.
 	dOK, uOK := setupDir(t, `{"seq":5,"phases":{"`+id+`":"failed_manual_required"}}`)
-	if err := ClearOpsManualFailureAt(dOK, uOK); err != nil {
+	if err := ClearOpsManualFailureAt(dOK, uOK, id); err != nil {
 		t.Fatalf("valid clear must succeed: %v", err)
 	}
 	var out struct {
@@ -111,18 +111,19 @@ func TestClearOpsManualFailureStrictSchemaAndOverflow(t *testing.T) {
 		t.Fatalf("expected seq=6 and aborted_recovered, got %+v", out)
 	}
 
-	// Missing operations.json or missing dir -> nil (no-op, never created).
+	// Missing operations.json or missing dir -> reject (no failed phase to match;
+	// never created).
 	dMiss, uMiss := setupDir(t, "")
-	if err := ClearOpsManualFailureAt(dMiss, uMiss); err != nil {
-		t.Fatalf("missing operations.json must be a successful no-op, got %v", err)
+	if err := ClearOpsManualFailureAt(dMiss, uMiss, id); err == nil {
+		t.Fatal("missing operations.json must reject missing expected failed phase")
 	}
 	if _, err := os.Stat(filepath.Join(dMiss, "operations.json")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("missing operations.json must NOT be created by clear")
 	}
 	missingBase := t.TempDir()
 	_ = os.Chmod(missingBase, 0700)
-	if err := ClearOpsManualFailureAt(filepath.Join(missingBase, "no-such-dir"), uint32(os.Geteuid())); err != nil {
-		t.Fatalf("missing ops dir must be a no-op, got %v", err)
+	if err := ClearOpsManualFailureAt(filepath.Join(missingBase, "no-such-dir"), uint32(os.Geteuid()), id); err == nil {
+		t.Fatal("missing ops dir must reject missing expected failed phase")
 	}
 }
 
@@ -144,7 +145,7 @@ func TestClearOpsManualFailureSpecialPermFIFOSizeLimits(t *testing.T) {
 		if err := os.Chmod(d, mode); err != nil {
 			t.Skipf("filesystem does not support chmod %v: %v", mode, err)
 		}
-		if err := ClearOpsManualFailureAt(d, u); err == nil {
+		if err := ClearOpsManualFailureAt(d, u, id); err == nil {
 			t.Fatalf("special bits %v on ops dir must be rejected", mode)
 		}
 		_ = os.Chmod(d, 0700)
@@ -156,7 +157,7 @@ func TestClearOpsManualFailureSpecialPermFIFOSizeLimits(t *testing.T) {
 	os.WriteFile(lfp, nil, 0600)
 	if err := os.Chmod(lfp, 0600|os.ModeSetuid); err == nil {
 		if fi, _ := os.Stat(lfp); fi != nil && fi.Mode()&os.ModeSetuid != 0 {
-			if err := ClearOpsManualFailureAt(dLock, uLock); err == nil {
+			if err := ClearOpsManualFailureAt(dLock, uLock, id); err == nil {
 				t.Fatal("operations.lock with setuid bit must be rejected")
 			}
 		}
@@ -170,7 +171,7 @@ func TestClearOpsManualFailureSpecialPermFIFOSizeLimits(t *testing.T) {
 		t.Fatal(err)
 	}
 	done := make(chan error, 1)
-	go func() { done <- ClearOpsManualFailureAt(dFIFO, uFIFO) }()
+	go func() { done <- ClearOpsManualFailureAt(dFIFO, uFIFO, id) }()
 	select {
 	case err := <-done:
 		if err == nil {
@@ -184,7 +185,7 @@ func TestClearOpsManualFailureSpecialPermFIFOSizeLimits(t *testing.T) {
 	dFIFO2, uFIFO2 := mkOps(t, "")
 	syscall.Mkfifo(filepath.Join(dFIFO2, "operations.lock"), 0600)
 	done2 := make(chan error, 1)
-	go func() { done2 <- ClearOpsManualFailureAt(dFIFO2, uFIFO2) }()
+	go func() { done2 <- ClearOpsManualFailureAt(dFIFO2, uFIFO2, id) }()
 	select {
 	case err := <-done2:
 		if err == nil {
@@ -217,7 +218,7 @@ func TestClearOpsManualFailureSpecialPermFIFOSizeLimits(t *testing.T) {
 	}
 	dBig, uBig := mkOps(t, rawBig)
 	before, _ := os.ReadFile(filepath.Join(dBig, "operations.json"))
-	if err := ClearOpsManualFailureAt(dBig, uBig); err == nil {
+	if err := ClearOpsManualFailureAt(dBig, uBig, id); err == nil {
 		t.Fatalf("re-encoded JSON exceeding 64KiB (raw=%d) must be refused", len(before))
 	}
 	after, _ := os.ReadFile(filepath.Join(dBig, "operations.json"))

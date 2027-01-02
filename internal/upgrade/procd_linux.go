@@ -235,7 +235,11 @@ func (p *ProcdService) DeleteInstance(ctx context.Context, instance string, atte
 // syncs terminal state, and on exit 0 deletes ONLY this instance via ubus
 // name+instance with 3 retries 1s apart (exit 70 on delete failure). Non-zero
 // exits propagate rc so procd `respawn 300 5 3` governs retries.
-const WorkerInstanceScript = `"$1" --mode=run
+const WorkerInstanceScript = `if [ -n "$4" ] && [ -n "$5" ]; then
+	"$1" --mode=run --job "$4" --nonce "$5"
+else
+	"$1" --mode=run
+fi
 rc=$?
 sync
 if [ "$rc" -eq 0 ]; then

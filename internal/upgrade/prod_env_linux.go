@@ -15,7 +15,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -188,6 +187,7 @@ func prodTCPInodesStrict(port int) ([]uint64, error) {
 type prodRecoverEnv struct {
 	paths          ProductionPaths
 	svc            *ProcdService
+	upgraderSvc    *ProcdService
 	daeSvc         *ProcdService
 	initScript     string
 	panelBin       string
@@ -384,16 +384,17 @@ func newProdRecoverEnv(paths ProductionPaths) *prodRecoverEnv {
 		panelBin = prodDefaultPanelBin
 	}
 	e := &prodRecoverEnv{
-		paths:      paths,
-		svc:        NewProcdService("daepulse", prodDefaultInitPath),
-		daeSvc:     NewProcdService("dae", "/etc/init.d/dae"),
-		initScript: prodDefaultInitPath,
-		panelBin:   panelBin,
-		daeBin:     prodDefaultDaeBin,
-		dataDir:    prodDefaultPanelData,
-		configPath: prodDefaultPanelCfg,
-		daeCfgPath: prodDefaultDaeCfg,
-		daeAPIURL:  prodDefaultDaeAPI,
+		paths:       paths,
+		svc:         NewProcdService("daepulse", prodDefaultInitPath),
+		upgraderSvc: NewProcdService("daepulse-upgrader", upgraderInitPath(paths)),
+		daeSvc:      NewProcdService("dae", "/etc/init.d/dae"),
+		initScript:  prodDefaultInitPath,
+		panelBin:    panelBin,
+		daeBin:      prodDefaultDaeBin,
+		dataDir:     prodDefaultPanelData,
+		configPath:  prodDefaultPanelCfg,
+		daeCfgPath:  prodDefaultDaeCfg,
+		daeAPIURL:   prodDefaultDaeAPI,
 	}
 	if err := e.loadEffectiveConfig(); err != nil {
 		e.cfgLoadErr = err
@@ -502,47 +503,174 @@ func (e *prodRecoverEnv) ackExecutorInodeOK() bool {
 	return exeInodeMatches(os.Getpid(), e.paths.Upgrader)
 }
 
-// launch starts the upgrader worker (--mode=run) detached in a new session with
-// no request-scoped cancel killing it on return. Worker process lifetime is
-// reaped by a single background Wait goroutine with a long timeout kill.
-func (e *prodRecoverEnv) launch(job, nonce string) ack {
-	cmd := exec.Command(e.paths.Upgrader, "--mode=run", "--job="+job, "--nonce="+nonce)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-	if err := cmd.Start(); err != nil {
-		return ack{job, nonce, executor{}}
+// workerUUIDFor deterministically binds the panel launch expectation and the
+// worker's pre-ACK self identity to the same job/nonce pair. This lets the
+// worker write the ACK while the parent still holds the exclusive vault lock
+// (acknowledge is lock-free by contract) without trusting any PID-only token.
+func workerUUIDFor(job, nonce string) string {
+	h := sha256.New()
+	_, _ = h.Write([]byte("daepulse-worker-uuid-v1\n"))
+	_, _ = h.Write([]byte(job))
+	_, _ = h.Write([]byte("\n"))
+	_, _ = h.Write([]byte(nonce))
+	return hex.EncodeToString(h.Sum(nil)[:16])
+}
+
+// upgraderInitPath is the S95 procd init script path.
+func upgraderInitPath(paths ProductionPaths) string {
+	if paths.InitScript != "" {
+		return paths.InitScript
 	}
-	pid := cmd.Process.Pid
-	go func() {
-		timer := time.NewTimer(prodManagedLaunchGrace)
-		defer timer.Stop()
-		done := make(chan struct{})
-		go func() {
-			_ = cmd.Wait()
-			close(done)
-		}()
-		select {
-		case <-done:
-			return
-		case <-timer.C:
-			_ = cmd.Process.Kill()
-			<-done
+	return EnablementTargetInitPath
+}
+
+// readVaultJobFileStrict re-reads the task file <32hex> <32hex> written under
+// the vault lock by admission, rejecting unsafe or drifted contents before
+// starting the unique S95 procd instance.
+func readVaultJobFileStrict(vaultDir string) (string, string, error) {
+	dir, err := verifyVaultDirChain(vaultDir)
+	if err != nil {
+		return "", "", err
+	}
+	defer dir.Close()
+	f, _, err := openPinnedVaultFile(dir, "job", syscall.O_RDONLY, 0600)
+	if err != nil {
+		return "", "", err
+	}
+	defer f.Close()
+	b, err := io.ReadAll(io.LimitReader(f, 67))
+	if err != nil || len(b) > 66 {
+		return "", "", denied
+	}
+	var line string
+	if len(b) == 66 && b[65] == '\n' {
+		line = string(b[:65])
+	} else if len(b) == 65 {
+		line = string(b)
+	} else {
+		return "", "", denied
+	}
+	parts := strings.Split(line, " ")
+	if len(parts) != 2 || !identifier.MatchString(parts[0]) || !identifier.MatchString(parts[1]) {
+		return "", "", denied
+	}
+	return parts[0], parts[1], nil
+}
+
+// findUpgraderWorker scans /proc for the live worker process whose executable
+// inode matches the installed upgrader AND whose argv carries the exact
+// --mode=run --job <job> --nonce <nonce> identity.
+func findUpgraderWorker(upgraderPath, job, nonce string) (process, bool) {
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return process{}, false
+	}
+	var found process
+	count := 0
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
 		}
-	}()
-	var p process
-	for i := 0; i < 20; i++ {
-		if pr, err := procProcess(pid); err == nil {
-			p = pr
-			if exeInodeMatches(pid, e.paths.Upgrader) {
+		pid := 0
+		for _, c := range e.Name() {
+			if c < '0' || c > '9' {
+				pid = 0
 				break
 			}
+			pid = pid*10 + int(c-'0')
+		}
+		if pid <= 0 || pid == os.Getpid() {
+			continue
+		}
+		if !exeInodeMatches(pid, upgraderPath) {
+			continue
+		}
+		raw, rerr := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid))
+		if rerr != nil || len(raw) == 0 {
+			continue
+		}
+		args := strings.Split(strings.TrimRight(string(raw), "\x00"), "\x00")
+		hasRun, hasJob, hasNonce := false, false, false
+		for i, a := range args {
+			switch {
+			case a == "--mode=run":
+				hasRun = true
+			case a == "--job" && i+1 < len(args) && args[i+1] == job:
+				hasJob = true
+			case strings.HasPrefix(a, "--job=") && strings.TrimPrefix(a, "--job=") == job:
+				hasJob = true
+			case a == "--nonce" && i+1 < len(args) && args[i+1] == nonce:
+				hasNonce = true
+			case strings.HasPrefix(a, "--nonce=") && strings.TrimPrefix(a, "--nonce=") == nonce:
+				hasNonce = true
+			}
+		}
+		if hasRun && hasJob && hasNonce {
+			p, perr := procProcess(pid)
+			if perr == nil && p.valid() {
+				found = p
+				count++
+			}
+		}
+	}
+	if count != 1 {
+		return process{}, false
+	}
+	return found, true
+}
+
+// launch starts the unique S95 procd worker instance. It verifies the exact
+// vault task file, rejects procd instance short-name collisions, starts via the
+// init script (which reads the same task file and passes explicit --job/--nonce
+// positional args), finds the exact worker process, and waits until the worker
+// has written its pre-ACK handoff file while the parent still holds the lock.
+func (e *prodRecoverEnv) launch(job, nonce string) ack {
+	if !identifier.MatchString(job) || !identifier.MatchString(nonce) {
+		return ack{job, nonce, executor{}}
+	}
+	if j, n, err := readVaultJobFileStrict(e.paths.VaultDir); err != nil || j != job || n != nonce {
+		return ack{job, nonce, executor{}}
+	}
+	svc := e.upgraderSvc
+	if svc == nil {
+		svc = NewProcdService("daepulse-upgrader", upgraderInitPath(e.paths))
+	}
+	inst := workerInstanceName(job, nonce)
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	defer cancel()
+	instances, err := svc.listInstances(ctx)
+	if err != nil {
+		return ack{job, nonce, executor{}}
+	}
+	if _, exists := instances[inst]; exists {
+		return ack{job, nonce, executor{}} // short-name instance collision
+	}
+	if _, exists := findUpgraderWorker(e.paths.Upgrader, job, nonce); exists {
+		return ack{job, nonce, executor{}}
+	}
+	if err := svc.Start(ctx, 10*time.Second); err != nil {
+		return ack{job, nonce, executor{}}
+	}
+	var p process
+	deadline := time.Now().Add(8 * time.Second)
+	for time.Now().Before(deadline) {
+		if pr, ok := findUpgraderWorker(e.paths.Upgrader, job, nonce); ok {
+			p = pr
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if !p.valid() || !exeInodeMatches(int(p.PID), e.paths.Upgrader) {
+		return ack{job, nonce, executor{}}
+	}
+	ackPath := filepath.Join(e.paths.VaultDir, "handoff."+job+".ack")
+	for time.Now().Before(deadline) {
+		if _, serr := os.Lstat(ackPath); serr == nil {
+			return ack{job, nonce, executor{Proc: p, UUID: workerUUIDFor(job, nonce)}}
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
-	if !p.valid() || !exeInodeMatches(pid, e.paths.Upgrader) {
-		_ = cmd.Process.Kill()
-		return ack{job, nonce, executor{}}
-	}
-	return ack{job, nonce, executor{Proc: p, UUID: randomID()}}
+	return ack{job, nonce, executor{}}
 }
 
 func exeInodeMatches(pid int, path string) bool {
@@ -690,8 +818,11 @@ func hasOddSingleQuotes(line string) bool {
 	return n%2 != 0
 }
 
-// hasSecondAssignmentOnLine detects NAME=value appearing after whitespace or a
-// shell ';' on the same line (e.g. `CONF=/a CONF=/b` or `CONF=/a FOO=b`).
+// hasSecondAssignmentOnLine detects another NAME=value after shell command
+// separators/operators on the same line (e.g. `CONF=/a CONF=/b`,
+// `X=1&&CONF=/other`, `X=1;CONF=/other`). It is deliberately conservative:
+// OPERATORS are rejected even without whitespace because shell parsing would
+// execute them as separate commands, not as part of the assignment value.
 func hasSecondAssignmentOnLine(line string) bool {
 	for i := 0; i < len(line); i++ {
 		if line[i] != '=' {
@@ -708,7 +839,31 @@ func hasSecondAssignmentOnLine(line string) bool {
 			continue
 		}
 		prev := line[start-1]
-		if prev == ' ' || prev == '\t' || prev == ';' {
+		if prev == ' ' || prev == '\t' || prev == ';' || prev == '&' || prev == '|' ||
+			prev == '(' || prev == ')' || prev == '<' || prev == '>' {
+			return true
+		}
+	}
+	return false
+}
+
+// hasShellControlOperator rejects unquoted shell command/compound operators in
+// assignment lines so `X=1&&CONF=/other` cannot slip through as one assignment
+// whose value is never inspected.
+func hasShellControlOperator(line string) bool {
+	var quote byte
+	for i := 0; i < len(line); i++ {
+		c := line[i]
+		if quote != 0 {
+			if c == quote {
+				quote = 0
+			}
+			continue
+		}
+		switch c {
+		case '\'', '"':
+			quote = c
+		case ';', '|', '&', '(', ')', '<', '>', '`':
 			return true
 		}
 	}
@@ -770,6 +925,13 @@ func splitInitCommandWords(line string) ([]string, error) {
 				}
 				if quote == '"' && ch == '$' && i < len(line) && line[i] == '(' {
 					return nil, fmt.Errorf("command substitution not allowed")
+				}
+				// Single quotes disable shell expansion. A literal '$' inside
+				// single quotes is not a variable reference, so reject it for
+				// Form B command validation instead of treating it like
+				// "$CONF" after quote stripping.
+				if quote == '\'' && ch == '$' {
+					return nil, fmt.Errorf("single-quoted dollar is literal, not variable expansion")
 				}
 				b.WriteByte(ch)
 			}
@@ -837,8 +999,8 @@ func (e *prodRecoverEnv) validateInitCommandForm() error {
 			continue
 		}
 		if name, value, ok := splitInitAssignmentLine(line); ok {
-			if hasSecondAssignmentOnLine(line) {
-				return fmt.Errorf("%w: multiple assignments on one line", ErrInitCommandForm)
+			if hasSecondAssignmentOnLine(line) || hasShellControlOperator(line) {
+				return fmt.Errorf("%w: multiple assignments or shell operators on one line", ErrInitCommandForm)
 			}
 			if name == "CONF" {
 				confValues = append(confValues, value)

@@ -49,7 +49,7 @@ func (f *fakeUpgrade) accept(job, action, target string, parts map[string][]byte
 	if !f.hold {
 		f.view = upgradeStatus{Job: job, Phase: "completed"}
 	}
-	return action != "offline" || len(parts) == 3
+	return action != "offline" || len(parts) == 5
 }
 func TestUpgradeContract(t *testing.T) {
 	// Isolate platform execution capability AND enablement credential paths
@@ -235,12 +235,18 @@ func TestUpgradeContract(t *testing.T) {
 		h := prepare("offline")
 		h["Content-Type"] = mw.FormDataContentType()
 		want(send(mux, "offline", io.MultiReader(&prefix, io.LimitReader(zeros{}, (64<<20)+1), strings.NewReader("\r\n--"+mw.Boundary()+"--\r\n")), h), 413)
-		for _, mode := range []string{"ok", "missing", "duplicate", "malformed", "overhead", "manifest", "signature", "binary", "encoding", "digest"} {
+		for _, mode := range []string{"ok", "missing", "missing_recovery_auth", "missing_recovery_sig", "duplicate", "malformed", "overhead", "manifest", "signature", "binary", "encoding", "digest"} {
 			h := prepare("offline")
 			var buf bytes.Buffer
 			mw := multipart.NewWriter(&buf)
-			for _, k := range []string{"binary", "manifest", "signature"} {
+			for _, k := range []string{"binary", "manifest", "signature", "recovery_auth", "recovery_auth_sig"} {
 				if mode == "missing" && k == "signature" {
+					continue
+				}
+				if mode == "missing_recovery_auth" && k == "recovery_auth" {
+					continue
+				}
+				if mode == "missing_recovery_sig" && k == "recovery_auth_sig" {
 					continue
 				}
 				part, _ := mw.CreateFormFile(k, "../../ignored")

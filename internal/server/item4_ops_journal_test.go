@@ -160,7 +160,10 @@ func (m *manualClearController) accept(job, action, target string, parts map[str
 	m.job = job
 	return true
 }
-func (m *manualClearController) ClearManualFailure() error {
+func (m *manualClearController) ClearManualFailureForJob(expectedJob string) error {
+	if expectedJob != m.job {
+		return errors.New("expected job mismatch")
+	}
 	m.manualClear.Add(1)
 	m.phase = "idle"
 	m.job = ""
@@ -229,7 +232,7 @@ func TestManualClearJournalUnlockAndRestartConsistency(t *testing.T) {
 	if w := sendPrep("dddddddddddddddddddddddddddddddd"); w.Code != 423 && w.Code != 409 {
 		t.Fatalf("before clear request must be blocked (423/409), got %d %s", w.Code, w.Body.String())
 	}
-	if err := a.clearManualFailure(); err != nil {
+	if err := a.clearManualFailure(manualJob); err != nil {
 		t.Fatalf("clearManualFailure: %v", err)
 	}
 	if ctrl.manualClear.Load() != 1 {

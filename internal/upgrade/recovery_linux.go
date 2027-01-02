@@ -119,7 +119,7 @@ func (m *machine) healthy(s record, p proof, original bool) bool {
 		if ml, ok := m.env.(managedPanelLifecycle); ok && !ml.managedDiskSHAOK(p.SHA) {
 			return false
 		}
-		web, e := p.check(m.recoveryKeys, data, "0.0.0", m.arch)
+		web, e := p.check(m.releaseKeys(), data, "0.0.0", m.arch)
 		if e != nil {
 			return false
 		}
@@ -168,7 +168,7 @@ func (m *machine) oldDisk(s record) bool {
 	if e != nil || id != s.Original {
 		return false
 	}
-	_, e = s.Old.check(m.recoveryKeys, data, "0.0.0", m.arch)
+	_, e = s.Old.check(m.releaseKeys(), data, "0.0.0", m.arch)
 	return e == nil
 }
 func (m *machine) fail(s *record) error {
@@ -402,7 +402,7 @@ func (m *machine) verifyLive(s *record, old bool, end phase) error {
 		if _, err := checkLeaseExpired(m.env.now, m.v.leaseBoot(*s), s.BootUntil); err != nil {
 			return err
 		}
-		if _, e = p.check(m.recoveryKeys, data, "0.0.0", m.arch); e == nil && m.startChecked(s, p, id) {
+		if _, e = p.check(m.releaseKeys(), data, "0.0.0", m.arch); e == nil && m.startChecked(s, p, id) {
 			if managed {
 				// Managed only: record installed target inode in s.Live.
 				// Non-managed path performs ZERO extra save here (PR #12 order).
@@ -531,7 +531,7 @@ func (m *machine) restoreOK(s record, name string) bool {
 	if e != nil || id != s.Restore {
 		return false
 	}
-	_, e = s.Old.check(m.recoveryKeys, raw, "0.0.0", m.arch)
+	_, e = s.Old.check(m.releaseKeys(), raw, "0.0.0", m.arch)
 	return e == nil
 }
 
@@ -825,7 +825,7 @@ func (m *machine) startup(expected proof, deadline time.Time) error {
 	if e != nil {
 		return denied
 	}
-	if _, e = expected.check(m.recoveryKeys, data, "0.0.0", m.arch); e != nil {
+	if _, e = expected.check(m.releaseKeys(), data, "0.0.0", m.arch); e != nil {
 		return denied
 	}
 	if !m.env.quiet() {
@@ -855,7 +855,7 @@ func (m *machine) boundBackup(s record) (proof, []byte, error) {
 	if e != nil || id != s.Backup {
 		return proof{}, nil, denied
 	}
-	_, e = s.Old.check(m.recoveryKeys, data, "0.0.0", m.arch)
+	_, e = s.Old.check(m.releaseKeys(), data, "0.0.0", m.arch)
 	return s.Old, data, e
 }
 func (m *machine) ownedDisk(s record) bool {

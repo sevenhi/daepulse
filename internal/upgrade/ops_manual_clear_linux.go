@@ -72,7 +72,7 @@ func strictOpsClearPhases(raw []byte) error {
 	for dec.More() {
 		kt, err := dec.Token()
 		ks, ok := kt.(string)
-		if err != nil || !ok || ks == "" {
+		if err != nil || !ok || ks == "" || !identifier.MatchString(ks) {
 			return errors.New("invalid phase key")
 		}
 		lower := strings.ToLower(ks)
@@ -98,20 +98,21 @@ func strictOpsClearPhases(raw []byte) error {
 	return nil
 }
 
-// ClearOpsManualFailureAt unlocks failed_manual_required entries in the strict
-// production operations.json at dirPath (0700, wantUID) by atomically mapping
-// them to aborted_recovered while KEEPING every operation ID in phases (so
-// anti-replay of the old ID stays blocked). It acquires the SAME sibling
-// operations.lock (0600, uid==wantUID, LOCK_EX with bounded 2s retry) used by
-// ProductionOpsStore. Missing operations.json (or missing dir ENOENT) is a no-op
-// (never created). Corrupt/duplicate-key/overflow-seq/unsafe-perm files FAIL CLOSED.
-func ClearOpsManualFailureAt(dirPath string, wantUID uint32) error {
+// ClearOpsManualFailureAt unlocks ONLY the expected job's
+// failed_manual_required entry in the strict production operations.json at
+// dirPath (0700, wantUID), atomically mapping it to aborted_recovered while
+// KEEPING every operation ID in phases (anti-replay preserved). `expectedJob`
+// is mandatory and must be a full 32-hex opaque ID whose current phase is
+// exactly failed_manual_required; missing/mismatched values are rejected so an
+// unrelated failure is never cleared. A redacted audit record (opaque job ID,
+// phases, timestamp; no tokens/nonces/secrets) is persisted beside it.
+func ClearOpsManualFailureAt(dirPath string, wantUID uint32, expectedJob ...string) error {
+	if len(expectedJob) != 1 || !identifier.MatchString(expectedJob[0]) {
+		return errors.New("clear-manual-failure requires one full 32-hex expected job id")
+	}
+	job := expectedJob[0]
 	dir, err := OpenChainDirUID(dirPath, 0700, wantUID)
 	if err != nil {
-		if errors.Is(err, syscall.ENOENT) {
-			// Directory does not exist -> no journal has ever been created.
-			return nil
-		}
 		return err
 	}
 	defer dir.Close()
@@ -146,9 +147,6 @@ func ClearOpsManualFailureAt(dirPath string, wantUID uint32) error {
 
 	raw, rerr := ReadFileAtNoFollow(dir, "operations.json", 64<<10, wantUID, 0600)
 	if rerr != nil {
-		if errors.Is(rerr, syscall.ENOENT) {
-			return nil
-		}
 		return rerr
 	}
 	fields, ok := strictOpsClearFields(raw)
@@ -169,16 +167,11 @@ func ClearOpsManualFailureAt(dirPath string, wantUID uint32) error {
 		return errors.New("operations.json trailing tokens")
 	}
 	_ = fields
-	changed := false
-	for k, v := range doc.Phases {
-		if v == "failed_manual_required" {
-			doc.Phases[k] = "aborted_recovered"
-			changed = true
-		}
+	// Condition validation: only the explicitly expected failed job may clear.
+	if doc.Phases[job] != "failed_manual_required" {
+		return fmt.Errorf("expected job %s is not in failed_manual_required phase", job)
 	}
-	if !changed {
-		return nil
-	}
+	doc.Phases[job] = "aborted_recovered"
 	if doc.Seq == math.MaxUint64 {
 		return errors.New("operations.json seq overflow (MaxUint64); refusing to wrap")
 	}
@@ -189,6 +182,24 @@ func ClearOpsManualFailureAt(dirPath string, wantUID uint32) error {
 	}
 	if len(out) == 0 || len(out) > 64<<10 {
 		return fmt.Errorf("re-encoded operations.json size %d exceeds 64KiB limit; refusing write", len(out))
+	}
+	// Persist the audit intent/record FIRST, while still holding the exclusive
+	// operations.lock and BEFORE rewriting operations.json (releasing the lock).
+	// Audit-write failure leaves operations.json in failed_manual_required so a
+	// retry is safe and no lock is released early.
+	audit, _ := json.Marshal(struct {
+		Schema        string `json:"schema"`
+		Action        string `json:"action"`
+		Job           string `json:"job_id"`
+		PreviousPhase string `json:"previous_phase"`
+		NewPhase      string `json:"new_phase"`
+		ClearedAt     string `json:"cleared_at"`
+	}{"manual-clear-audit-v1", "clear-manual-failure-ops", job, "failed_manual_required", "aborted_recovered", time.Now().UTC().Format(time.RFC3339Nano)})
+	if err := AtomicInstallAt(dir, "manual-clear-audit.json", audit, 0600); err != nil {
+		return fmt.Errorf("operations manual-clear audit persist failed (lock retained): %w", err)
+	}
+	if err := FsyncDir(dir); err != nil {
+		return fmt.Errorf("operations manual-clear audit sync failed (lock retained): %w", err)
 	}
 	if err := AtomicInstallAt(dir, "operations.json", out, 0600); err != nil {
 		return err

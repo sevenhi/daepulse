@@ -49,7 +49,24 @@ type upgradeStatus struct {
 }
 type upgradeController interface {
 	status(job string) upgradeStatus
+}
+
+// legacyUpgradeController is the test/VM in-process admission seam.
+type legacyUpgradeController interface {
 	accept(job, action, target string, parts map[string][]byte) bool
+}
+
+// productionAdmissionController is implemented by prodServerController and
+// delegates to internal/upgrade machine.admit with full proof/gate/lock flow.
+type productionAdmissionController interface {
+	acceptProduction(w http.ResponseWriter, r *http.Request, job, action, target, session string, parts map[string][]byte, checkEnablement func() error) upgrade.ProdAdmitResult
+}
+
+// productionReserveController optionally lets production admission invoke the
+// operations.json reservation inside its exclusive vault lock after the in-lock
+// D6 check and before any vault write (zero-write D6 drift fail-closed).
+type productionReserveController interface {
+	acceptProductionWithReserve(w http.ResponseWriter, r *http.Request, job, action, target, session string, parts map[string][]byte, checkEnablement func() error, reserve func() (bool, error)) upgrade.ProdAdmitResult
 }
 type confirmation struct {
 	session                      [32]byte
@@ -145,6 +162,13 @@ func withUpgradeRouteDeadline(w http.ResponseWriter, r *http.Request, action str
 	fn(w, r.WithContext(ctx))
 }
 
+type upgradeAuthContextKey struct{}
+
+func upgradeRequestAuthenticated(r *http.Request) bool {
+	ok, _ := r.Context().Value(upgradeAuthContextKey{}).(bool)
+	return ok
+}
+
 func (s *Server) mountUpgrade(m *http.ServeMux, a *upgradeAPI) {
 	for _, action := range []string{"status", "prepare-token", "upgrade", "offline", "rollback"} {
 		method := "POST"
@@ -160,7 +184,11 @@ func (s *Server) mountUpgrade(m *http.ServeMux, a *upgradeAPI) {
 				return
 			}
 			actionCopy := action
-			withUpgradeRouteDeadline(w, r, actionCopy, func(w http.ResponseWriter, r *http.Request) {
+			// Record the successful panel authentication in the request context
+			// so production admission receives the truthful auth result instead
+			// of assuming it.
+			authCtx := context.WithValue(r.Context(), upgradeAuthContextKey{}, true)
+			withUpgradeRouteDeadline(w, r.WithContext(authCtx), actionCopy, func(w http.ResponseWriter, r *http.Request) {
 				a.serve(w, r, actionCopy)
 			})
 		})
@@ -181,11 +209,7 @@ func (a *upgradeAPI) snapshot(job string) upgradeStatus {
 	if a.controller != nil {
 		s = a.controller.status("")
 		if a.journal != nil {
-			serr := a.journal.syncManualLockWithVault()
 			o, err := a.journal.observe(s)
-			if serr != nil && err == nil {
-				err = serr
-			}
 			if err != nil {
 				s = upgradeStatus{Phase: "unknown"}
 			} else {
@@ -268,12 +292,9 @@ func (a *upgradeAPI) serve(w http.ResponseWriter, r *http.Request, action string
 		return
 	}
 	if action == "status" {
-		if a.journal != nil {
-			if serr := a.journal.syncManualLockWithVault(); serr != nil {
-				upgradeError(w, 503, "ERR_OPERATION_UNKNOWN")
-				return
-			}
-		}
+		// GET/status is strictly read-only with respect to manual locks: never
+		// automatically clears failed_manual_required locks. Only the local root
+		// CLI with an explicit expected --job may clear a targeted lock.
 		writeJSON(w, 200, a.snapshot(r.URL.Query().Get("job_id")))
 		return
 	}
@@ -310,18 +331,18 @@ func (a *upgradeAPI) serve(w http.ResponseWriter, r *http.Request, action string
 		upgradeError(w, 400, "ERR_OPERATION_ID")
 		return
 	}
-	// Attempt journal manual-lock reconciliation BEFORE evaluating 423: when
-	// vault is clean idle and clearManualLock persist fails (EIO), respond 503
-	// (ERR_OPERATION_UNKNOWN) — never mask the persist failure as 423/409.
-	if a.journal != nil {
-		if serr := a.journal.syncManualLockWithVault(); serr != nil {
-			upgradeError(w, 503, "ERR_OPERATION_UNKNOWN")
-			return
-		}
-	}
+	// Never auto-clear manual locks from web/authenticated HTTP paths; manual
+	// recovery locks stay sticky until a local root CLI targeted clear.
 	view := a.snapshot("")
 	if view.Phase == "failed_manual_required" || view.Phase == "unknown" || a.journal == nil {
-		upgradeError(w, 423, "ERR_MANUAL_REQUIRED")
+		// Production admission contract maps mutex conflict/manual lock to 409;
+		// legacy VM/in-process controllers keep their historical 423 seam.
+		_, isProdAdmission := a.controller.(productionAdmissionController)
+		if isProdAdmission && platformExecutionEnabled {
+			upgradeError(w, 409, "ERR_MANUAL_REQUIRED")
+		} else {
+			upgradeError(w, 423, "ERR_MANUAL_REQUIRED")
+		}
 		return
 	}
 	now := time.Now()
@@ -377,12 +398,27 @@ func (a *upgradeAPI) serve(w http.ResponseWriter, r *http.Request, action string
 		return
 	}
 	defer a.busy.Store(false)
-	if ok, rerr := a.journal.reserveErr(job); rerr != nil {
-		upgradeError(w, 503, "ERR_OPERATION_UNKNOWN")
-		return
-	} else if !ok {
-		upgradeError(w, 409, "ERR_BUSY")
-		return
+	_, isProdAdmission := a.controller.(productionAdmissionController)
+	// Production admission defers the operations.json preparing reservation
+	// into the seller's exclusive vault lock AFTER the in-lock D6 recheck and
+	// before ANY persistent write; non-production paths reserve immediately.
+	deferProdReserve := isProdAdmission && platformExecutionEnabled
+	var reserveJournal func() (bool, error)
+	if deferProdReserve {
+		reserveJournal = func() (bool, error) {
+			if a.journal == nil {
+				return false, errors.New("upgrade journal unavailable")
+			}
+			return a.journal.reserveErr(job)
+		}
+	} else {
+		if ok, rerr := a.journal.reserveErr(job); rerr != nil {
+			upgradeError(w, 503, "ERR_OPERATION_UNKNOWN")
+			return
+		} else if !ok {
+			upgradeError(w, 409, "ERR_BUSY")
+			return
+		}
 	}
 	// abortPreparing unifies cleanup of `preparing` reserved placeholders on
 	// reject / failure paths in a SINGLE WithOpsLock transaction (including
@@ -404,7 +440,8 @@ func (a *upgradeAPI) serve(w http.ResponseWriter, r *http.Request, action string
 			upgradeError(w, status, "ERR_BUNDLE")
 			return
 		}
-		if hex.EncodeToString(parts["binary"]) != target {
+		digestBytes := sha256.Sum256(parts["binary"])
+		if hex.EncodeToString(digestBytes[:]) != target {
 			if cerr := abortPreparing("aborted_recovered"); cerr != nil {
 				upgradeError(w, 503, "ERR_OPERATION_UNKNOWN")
 				return
@@ -413,7 +450,49 @@ func (a *upgradeAPI) serve(w http.ResponseWriter, r *http.Request, action string
 			return
 		}
 	}
-	if !a.controller.accept(c.job, action, target, parts) {
+	if pc, ok := a.controller.(productionAdmissionController); ok {
+		// Production admission owns the 202 response (including full body
+		// write/flush and post-flush grace tightening). Never write a second
+		// response here.
+		if platformExecutionEnabled {
+			var res upgrade.ProdAdmitResult
+			if rc, ok := a.controller.(productionReserveController); ok && reserveJournal != nil {
+				res = rc.acceptProductionWithReserve(w, r, c.job, action, target, hex.EncodeToString(session[:]), parts, a.verifyLocalEnablement, reserveJournal)
+			} else {
+				if reserveJournal != nil {
+					if ok, rerr := reserveJournal(); rerr != nil {
+						upgradeError(w, 503, "ERR_OPERATION_UNKNOWN")
+						return
+					} else if !ok {
+						upgradeError(w, 409, "ERR_BUSY")
+						return
+					}
+				}
+				res = pc.acceptProduction(w, r, c.job, action, target, hex.EncodeToString(session[:]), parts, a.verifyLocalEnablement)
+			}
+			if res.Status == 202 || res.Committed {
+				return
+			}
+			if res.LeavePreparing {
+				if cerr := abortPreparing("failed_manual_required"); cerr != nil {
+					upgradeError(w, 503, "ERR_OPERATION_UNKNOWN")
+					return
+				}
+			} else {
+				if cerr := abortPreparing("aborted_rejected"); cerr != nil {
+					upgradeError(w, 503, "ERR_OPERATION_UNKNOWN")
+					return
+				}
+			}
+			if res.ErrorCode == "" {
+				res.ErrorCode = "ERR_BUSY"
+			}
+			upgradeError(w, res.Status, res.ErrorCode)
+			return
+		}
+		// platformExecutionEnabled is false only on non-arm64/test builds; keep
+		// the admission seam disabled there so visible transitional tests can
+		// still exercise journal rejection.
 		if cerr := abortPreparing("aborted_rejected"); cerr != nil {
 			upgradeError(w, 503, "ERR_OPERATION_UNKNOWN")
 			return
@@ -421,20 +500,39 @@ func (a *upgradeAPI) serve(w http.ResponseWriter, r *http.Request, action string
 		upgradeError(w, 409, "ERR_BUSY")
 		return
 	}
-	writeJSON(w, 202, map[string]string{"job_id": c.job})
+	if lc, ok := a.controller.(legacyUpgradeController); ok {
+		if !lc.accept(c.job, action, target, parts) {
+			if cerr := abortPreparing("aborted_rejected"); cerr != nil {
+				upgradeError(w, 503, "ERR_OPERATION_UNKNOWN")
+				return
+			}
+			upgradeError(w, 409, "ERR_BUSY")
+			return
+		}
+		writeJSON(w, 202, map[string]string{"job_id": c.job})
+		return
+	}
+	if cerr := abortPreparing("aborted_rejected"); cerr != nil {
+		upgradeError(w, 503, "ERR_OPERATION_UNKNOWN")
+		return
+	}
+	upgradeError(w, 503, "ERR_UPGRADE_EXECUTION_DISABLED")
 }
 
 // manualFailureClearer is implemented by controllers that support local manual
 // failure clearing (e.g. ProdMachineController).
 type manualFailureClearer interface {
-	ClearManualFailure() error
+	ClearManualFailureForJob(expectedJob string) error
 }
 
 // clearManualFailure performs controller manual-failure clearing and then, in
 // the same logical operation, unlocks the persisted operations journal manual
 // lock (failed_manual_required -> aborted_recovered keeping ID anti-replay) so
 // new requests can enter acceptance after clear and stay aligned across restart.
-func (a *upgradeAPI) clearManualFailure() error {
+func (a *upgradeAPI) clearManualFailure(expectedJob ...string) error {
+	if len(expectedJob) != 1 || !opaqueID.MatchString(expectedJob[0]) {
+		return errors.New("manual failure clear requires exactly one explicit 32-hex expected job id")
+	}
 	if a.controller == nil || a.journal == nil {
 		return errors.New("manual failure clear unavailable")
 	}
@@ -442,17 +540,17 @@ func (a *upgradeAPI) clearManualFailure() error {
 	if !ok {
 		return errors.New("controller does not support ClearManualFailure")
 	}
-	if err := cl.ClearManualFailure(); err != nil {
+	if err := cl.ClearManualFailureForJob(expectedJob[0]); err != nil {
 		return err
 	}
-	if err := a.journal.clearManualLock(); err != nil {
+	if err := a.journal.clearManualLock(expectedJob...); err != nil {
 		return fmt.Errorf("controller manual failure cleared but journal unlock failed: %w", err)
 	}
 	return nil
 }
 
 const overhead = 256 << 10
-const bundleLimit = 64<<20 + 64<<10 + 4<<10 + overhead
+const bundleLimit = 64<<20 + 64<<10 + 4<<10 + 8<<10 + overhead
 
 type countedBody struct {
 	io.Reader
@@ -474,7 +572,10 @@ func readBundle(w http.ResponseWriter, r *http.Request) (map[string][]byte, int)
 	}
 	body := &countedBody{Reader: http.MaxBytesReader(w, r.Body, bundleLimit)}
 	reader := multipart.NewReader(body, params["boundary"])
-	limits := map[string]int64{"binary": 64 << 20, "manifest": 64 << 10, "signature": 4 << 10}
+	limits := map[string]int64{
+		"binary": 64 << 20, "manifest": 64 << 10, "signature": 4 << 10,
+		"recovery_auth": 64 << 10, "recovery_auth_sig": 4 << 10,
+	}
 	parts := map[string][]byte{}
 	var payload int64
 	failure := func(err error) (map[string][]byte, int) {
@@ -497,18 +598,8 @@ func readBundle(w http.ResponseWriter, r *http.Request) (map[string][]byte, int)
 		if limit == 0 || parts[name] != nil || part.Header.Get("Content-Encoding") != "" || part.Header.Get("Content-Transfer-Encoding") != "" {
 			return nil, 400
 		}
-		// The mock receives the ELF digest only. Never stage or retain executable bytes.
-		var data []byte
-		var size int64
-		limited := io.LimitReader(part, limit+1)
-		if name == "binary" {
-			h := sha256.New()
-			size, err = io.Copy(h, limited)
-			data = h.Sum(nil)
-		} else {
-			data, err = io.ReadAll(limited)
-			size = int64(len(data))
-		}
+		data, err := io.ReadAll(io.LimitReader(part, limit+1))
+		size := int64(len(data))
 		payload += size
 		if size > limit || body.n-payload > overhead+4096 {
 			return nil, 413
@@ -524,8 +615,16 @@ func readBundle(w http.ResponseWriter, r *http.Request) (map[string][]byte, int)
 	if body.n-payload > overhead {
 		return nil, 413
 	}
-	if len(parts) != 3 {
+	// Offline bundles MUST include the complete paired set: signed recovery
+	// authorization + its signature are required alongside binary/manifest/
+	// signature; missing either half (legacy 3-part bundle) is 400 ERR_BUNDLE.
+	if len(parts) != 5 {
 		return nil, 400
+	}
+	for _, req := range []string{"binary", "manifest", "signature", "recovery_auth", "recovery_auth_sig"} {
+		if len(parts[req]) == 0 {
+			return nil, 400
+		}
 	}
 	return parts, 0
 }

@@ -7,3 +7,6 @@ package server
 func buildProductionUpgradeAPI() *upgradeAPI {
 	return &upgradeAPI{enabled: UpgradeExecutionEnabled}
 }
+
+// wireUpgradeWriterGate is a no-op on VM harness builds.
+func wireUpgradeWriterGate(*upgradeAPI, func()) {}

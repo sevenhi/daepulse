@@ -88,14 +88,18 @@ func (p *prodVaultController) Run() error {
 var opsManualClearDir = "/etc/daepulse/upgrade"
 
 func (p *prodVaultController) ClearManualFailure() error {
-	if err := p.mc.ClearManualFailure(); err != nil {
+	job, _ := p.bound()
+	if job == "" {
+		return errors.New("clear-manual-failure requires explicit --job=<32hex>")
+	}
+	if err := p.mc.ClearManualFailureForJob(job); err != nil {
 		return err
 	}
 	// After vault manual failure is durably cleared, also release the persisted
-	// operations.json failed_manual_required lock (same operations.lock inode as
-	// the panel) so restarting the panel does NOT stay locked out of acceptance.
-	if err := upgrade.ClearOpsManualFailureAt(opsManualClearDir, uint32(os.Geteuid())); err != nil {
-		return fmt.Errorf("vault manual failure cleared, but operations.json unlock failed: %w", err)
+	// operations.json failed_manual_required lock for the SAME job only (same
+	// operations.lock inode as the panel); unrelated failures are never cleared.
+	if err := upgrade.ClearOpsManualFailureAt(opsManualClearDir, uint32(os.Geteuid()), job); err != nil {
+		return fmt.Errorf("vault manual failure cleared, but operations.json unlock failed for job %s: %w", job, err)
 	}
 	return nil
 }
