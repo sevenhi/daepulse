@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 )
@@ -68,13 +69,20 @@ func TestInstallPanelBinaryPinnedParentAndIdentity(t *testing.T) {
 	}
 
 	// Owned direct parent with group write (or sticky group write) is rejected.
-	for _, mode := range []os.FileMode{0775, 01775} {
+	for _, mode := range []os.FileMode{0775, os.ModeSticky | 0775} {
 		groupDir := filepath.Join(t.TempDir(), "group")
 		if err := os.Mkdir(groupDir, 0700); err != nil {
 			t.Fatal(err)
 		}
 		if err := os.Chmod(groupDir, mode); err != nil {
 			t.Fatal(err)
+		}
+		var st syscall.Stat_t
+		if err := syscall.Stat(groupDir, &st); err != nil {
+			t.Fatal(err)
+		}
+		if mode&os.ModeSticky != 0 && st.Mode&syscall.S_ISVTX == 0 {
+			t.Fatalf("sticky test setup failed mode=%v st=%+v", mode, st)
 		}
 		if err := installPanelBinary(filepath.Join(groupDir, "daepulse"), []byte("x"), 0755); !errors.Is(err, ErrUnsafeFS) {
 			t.Fatalf("direct parent mode %#o err=%v want ErrUnsafeFS", mode, err)
@@ -99,6 +107,23 @@ func TestInstallPanelBinaryRejectsPostRenameReplacement(t *testing.T) {
 	hookCalled := false
 	installPanelAfterRenameHook = func(d *os.File) {
 		hookCalled = true
+		// The temp FD must remain open across renameat and the post-rename
+		// identity verification (P2: tmp.Close is deferred until afterwards).
+		entries, err := os.ReadDir("/proc/self/fd")
+		if err != nil {
+			t.Errorf("read /proc/self/fd: %v", err)
+		} else {
+			tempOpen := false
+			for _, ent := range entries {
+				if link, err := os.Readlink(filepath.Join("/proc/self/fd", ent.Name())); err == nil && link == target {
+					tempOpen = true
+					break
+				}
+			}
+			if !tempOpen {
+				t.Errorf("temp fd closed before post-rename verification")
+			}
+		}
 		name := "daepulse"
 		_ = syscall.Unlinkat(int(d.Fd()), name)
 		fd, err := syscall.Openat(int(d.Fd()), name, syscall.O_WRONLY|syscall.O_CREAT|syscall.O_EXCL|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0755)
@@ -114,6 +139,16 @@ func TestInstallPanelBinaryRejectsPostRenameReplacement(t *testing.T) {
 	}
 	if !hookCalled {
 		t.Fatal("replacement hook was not invoked")
+	}
+	entries, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ent := range entries {
+		link, err := os.Readlink(filepath.Join("/proc/self/fd", ent.Name()))
+		if err == nil && (link == target || strings.HasPrefix(link, target+" ")) {
+			t.Fatalf("temp fd leaked after error path: %s -> %s", ent.Name(), link)
+		}
 	}
 	// The injected replacement must not be reported as a successful install;
 	// it remains at target only because the hook deliberately swapped it.

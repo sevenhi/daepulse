@@ -155,6 +155,17 @@ func openTrustedParentDir(path string, wantUID uint32) (*os.File, error) {
 	return os.NewFile(uintptr(curFD), clean), nil
 }
 
+// trustedRootDirectParentOK validates "/" when it is itself the direct parent
+// of a target entry (e.g. /file): root must be owned by uid 0, be a directory,
+// grant owner rwx, and have no group/world write bits (sticky does not exempt
+// the direct parent of the target from the strict policy).
+func trustedRootDirectParentOK(st syscall.Stat_t) bool {
+	if st.Mode&syscall.S_IFMT != syscall.S_IFDIR || uint32(st.Uid) != 0 || st.Mode&0022 != 0 {
+		return false
+	}
+	return st.Mode&0700 == 0700
+}
+
 // openConfinedDir opens an absolute directory as the leaf below its trusted
 // parent using the two-phase boundary walk. The root "/", all ancestors, and
 // the leaf itself are validated with the strict production policy. The leaf is
@@ -208,6 +219,13 @@ func openConfinedPathEntry(path string, flags int, mode uint32) (*os.File, error
 	var err error
 	if dirPath == "/" {
 		dir, err = openTrustedParentDir("/", uint32(os.Geteuid()))
+		if err == nil {
+			var st syscall.Stat_t
+			if syscall.Fstat(int(dir.Fd()), &st) != nil || !trustedRootDirectParentOK(st) {
+				_ = dir.Close()
+				err = ErrUnsafeFS
+			}
+		}
 	} else {
 		dir, err = openConfinedDir(dirPath)
 	}

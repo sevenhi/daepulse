@@ -1823,8 +1823,11 @@ func installPanelBinary(target string, data []byte, mode uint32) error {
 	}
 	tmp := os.NewFile(uintptr(fd), tmpName)
 	renamed := false
+	tmpClosed := false
 	defer func() {
-		_ = tmp.Close()
+		if !tmpClosed {
+			_ = tmp.Close()
+		}
 		if !renamed {
 			_ = syscall.Unlinkat(int(dir.Fd()), tmpName)
 		}
@@ -1845,9 +1848,6 @@ func installPanelBinary(target string, data []byte, mode uint32) error {
 		tmpSt.Mode&syscall.S_IFMT != syscall.S_IFREG || tmpSt.Nlink != 1 ||
 		uint32(tmpSt.Uid) != euid || tmpSt.Mode&07777 != mode&07777 {
 		return ErrUnsafeFS
-	}
-	if err := tmp.Close(); err != nil {
-		return err
 	}
 	if err := syscall.Renameat(int(dir.Fd()), tmpName, int(dir.Fd()), base); err != nil {
 		return err
@@ -1870,6 +1870,13 @@ func installPanelBinary(target string, data []byte, mode uint32) error {
 	}
 	if err := verifyConfinedDirIdentity(dir, dirPath, &dirSt); err != nil {
 		return err
+	}
+	// Keep the temp FD open across rename and the post-rename identity check;
+	// the deferred close above guarantees zero FD leaks on every error path.
+	cerr := tmp.Close()
+	tmpClosed = true
+	if cerr != nil {
+		return cerr
 	}
 	if err := installDirFsyncHook(dir); err != nil {
 		return err

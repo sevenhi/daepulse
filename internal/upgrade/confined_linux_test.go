@@ -391,22 +391,31 @@ func TestConfinedDirBoundaryAndTimeoutSafety(t *testing.T) {
 		{name: "ro-noncreate", writable: false, create: false},
 		{name: "rw-create", writable: true, create: true},
 	} {
-		got := make(chan error, 1)
+		type fifoResult struct {
+			openErr     error
+			validateErr error
+		}
+		got := make(chan fifoResult, 1)
 		go func() {
 			f, err := OpenConfinedLockAt(dirFile, "upgrade.lock", tc.writable, tc.create)
+			res := fifoResult{openErr: err}
 			if err == nil {
-				err = ValidateConfinedLockFile(f, uid, 0600)
-				if err == nil {
-					err = errors.New("FIFO lock accepted")
-				}
+				res.validateErr = ValidateConfinedLockFile(f, uid, 0600)
 				_ = f.Close()
 			}
-			got <- err
+			got <- res
 		}()
 		select {
-		case err := <-got:
+		case res := <-got:
+			if res.openErr == nil && res.validateErr == nil {
+				t.Fatalf("%s: FIFO lock accepted by open+validate", tc.name)
+			}
+			err := res.openErr
 			if err == nil {
-				t.Fatalf("%s: FIFO lock open must fail", tc.name)
+				err = res.validateErr
+			}
+			if !errors.Is(err, ErrUnsafeFS) && !errors.Is(err, syscall.ENXIO) && !errors.Is(err, syscall.EEXIST) {
+				t.Fatalf("%s: FIFO rejection err=%v want ErrUnsafeFS/ENXIO/EEXIST", tc.name, err)
 			}
 		case <-time.After(2 * time.Second):
 			t.Fatalf("%s: OpenConfinedLockAt blocked on FIFO", tc.name)
@@ -428,8 +437,12 @@ func TestConfinedDirStrictLeafAndAncestorPermissions(t *testing.T) {
 	if _, err := openConfinedDir(leaf); !errors.Is(err, ErrUnsafeFS) {
 		t.Fatalf("group-writable leaf err=%v want ErrUnsafeFS", err)
 	}
-	if err := os.Chmod(leaf, 01775); err != nil {
+	if err := os.Chmod(leaf, os.ModeSticky|0775); err != nil {
 		t.Fatal(err)
+	}
+	var stickySt syscall.Stat_t
+	if err := syscall.Stat(leaf, &stickySt); err != nil || stickySt.Mode&syscall.S_ISVTX == 0 {
+		t.Fatalf("sticky test setup failed: st=%+v err=%v", stickySt, err)
 	}
 	if _, err := openConfinedDir(leaf); !errors.Is(err, ErrUnsafeFS) {
 		t.Fatalf("sticky group-writable leaf err=%v want ErrUnsafeFS", err)
@@ -466,6 +479,27 @@ func TestConfinedDirStrictLeafAndAncestorPermissions(t *testing.T) {
 		t.Fatalf("strict ancestor rejected: %v", err)
 	}
 	_ = f.Close()
+}
+
+func TestTrustedRootDirectParentStrict(t *testing.T) {
+	cases := []struct {
+		name string
+		st   syscall.Stat_t
+		want bool
+	}{
+		{name: "root0755", st: syscall.Stat_t{Mode: syscall.S_IFDIR | 0755, Uid: 0}, want: true},
+		{name: "root0750", st: syscall.Stat_t{Mode: syscall.S_IFDIR | 0750, Uid: 0}, want: true},
+		{name: "rootgroupwrite", st: syscall.Stat_t{Mode: syscall.S_IFDIR | 0775, Uid: 0}, want: false},
+		{name: "rootstickyworldwrite", st: syscall.Stat_t{Mode: syscall.S_IFDIR | syscall.S_ISVTX | 0777, Uid: 0}, want: false},
+		{name: "rootnonrootowner", st: syscall.Stat_t{Mode: syscall.S_IFDIR | 0755, Uid: 1000}, want: false},
+		{name: "rootnoteecutexec", st: syscall.Stat_t{Mode: syscall.S_IFDIR | 0655, Uid: 0}, want: false},
+		{name: "rootnotdir", st: syscall.Stat_t{Mode: syscall.S_IFREG | 0755, Uid: 0}, want: false},
+	}
+	for _, tc := range cases {
+		if got := trustedRootDirectParentOK(tc.st); got != tc.want {
+			t.Fatalf("%s: trustedRootDirectParentOK=%v want %v (st=%+v)", tc.name, got, tc.want, tc.st)
+		}
+	}
 }
 
 func TestOpenConfinedLockAtCreateAndReopen(t *testing.T) {
