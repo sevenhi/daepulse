@@ -274,43 +274,33 @@ func (s *operationStore) clearStuckPreparing(id string) error {
 	return s.finishPreparing(id, "aborted_rejected")
 }
 
-// clearManualLock clears failed_manual_required in the persisted operations
-// journal (mapping it to terminal aborted_recovered while KEEPING the operation
-// ID key for anti-replay) so locked() becomes false and subsequent NEW requests
-// can enter acceptance. Verification of current phases AND write happen in ONE
-// lock (WithOpsLock via updateProd on production): idempotent no-op when already
-// unlocked; refuses with error if other non-terminal in-flight phases (e.g.
-// `preparing`) exist. Any persist failure is returned verbatim (never swallowed).
-func (s *operationStore) clearManualLock() error {
+// clearManualLock clears ONLY the explicitly expected operation ID's
+// failed_manual_required entry in the persisted operations journal (mapping it
+// to terminal aborted_recovered while KEEPING the ID key for anti-replay).
+// HTTP/GET/web paths never call this and no call may clear all manual locks:
+// only the local root CLI targeted clear supplies the expected job ID.
+func (s *operationStore) clearManualLock(expectedJob ...string) error {
+	if len(expectedJob) != 1 || !opaqueID.MatchString(expectedJob[0]) {
+		return errors.New("clearManualLock requires exactly one full 32-hex expected job id")
+	}
+	target := expectedJob[0]
 	var phaseGuardErr error
 	_, err := s.update(func(o *operations) bool {
-		hasManual := false
-		for _, ph := range o.Phases {
-			if ph == "failed_manual_required" {
-				hasManual = true
-				break
-			}
-		}
-		if !hasManual {
-			// No manual lock to clear: idempotent no-op even when a normal
-			// `preparing` or terminal entries exist (never touch `preparing`).
+		if o.Phases[target] != "failed_manual_required" {
+			phaseGuardErr = fmt.Errorf("refusing clearManualLock: expected job %s is not in failed_manual_required phase", target)
 			return false
 		}
 		for id, ph := range o.Phases {
-			if ph == "failed_manual_required" {
+			if id == target || ph == "failed_manual_required" || ph == "idle" {
 				continue
 			}
-			if !finished(ph) && ph != "idle" {
+			if !finished(ph) {
 				// Another non-terminal operation is in flight — never clobber.
 				phaseGuardErr = fmt.Errorf("refusing clearManualLock: operation %s in non-terminal phase %s", id, ph)
 				return false
 			}
 		}
-		for id, ph := range o.Phases {
-			if ph == "failed_manual_required" {
-				o.Phases[id] = "aborted_recovered"
-			}
-		}
+		o.Phases[target] = "aborted_recovered"
 		o.Last = deriveLast(o.Phases)
 		return true
 	})
@@ -333,19 +323,12 @@ func (s *operationStore) reserve(id string) bool {
 // clear-manual-failure), clears the journal's failed_manual_required lock via
 // clearManualLock (keeping old operation IDs in phases for anti-replay).
 func (s *operationStore) syncManualLockWithVault() error {
-	if s == nil || s.prodOpen == nil || prodVaultCleanIdleProbeFn == nil {
-		return nil
-	}
-	if prodVaultCleanIdleProbeFn() {
-		return s.clearManualLock()
-	}
+	// Deprecated: GET/Web paths must never automatically clear manual locks,
+	// even when the vault is idle. Only local root CLI targeted clear may clear.
 	return nil
 }
 
 func (s *operationStore) reserveErr(id string) (bool, error) {
-	if serr := s.syncManualLockWithVault(); serr != nil {
-		return false, serr
-	}
 	accepted := false
 	_, e := s.update(func(o *operations) bool {
 		if o.locked() || o.Phases[id] != "" {

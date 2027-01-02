@@ -3,7 +3,9 @@
 package upgrade
 
 import (
+	"bytes"
 	"context"
+	"crypto/ed25519"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,6 +18,12 @@ import (
 	"time"
 )
 
+// Test-overridable indirections defaulting to the real production behavior.
+var (
+	prodFetchTarget     = FetchProductionTarget
+	prodNewAdmissionEnv = func(paths ProductionPaths) environment { return newProdRecoverEnv(paths) }
+)
+
 // ProdAdmitRequest carries the already-authenticated panel admission request.
 type ProdAdmitRequest struct {
 	Job, Action, Target, Session string
@@ -23,25 +31,32 @@ type ProdAdmitRequest struct {
 	// authenticated origin check result and its enablement checker.
 	Origin          string
 	Authenticated   bool
+	OriginOK        bool
 	Parts           map[string][]byte // nil = online; non-nil = offline upload
 	OnArmed         func()            // non-blocking writerGateMiddleware close
 	CheckEnablement func() error
+	// ReserveJournal persists the operations.json preparing reservation inside
+	// the exclusive vault lock AFTER the in-lock D6 recheck and BEFORE any vault
+	// state/material write. Returns (false,nil) when busy and (false,err) on I/O.
+	ReserveJournal func() (bool, error)
 }
 
 type prodAdmissionHook struct {
-	paths      ProductionPaths
-	floor      ProductionReleaseMaterials
-	current    ProductionReleaseMaterials
-	target     ProductionReleaseMaterials
-	targetRawA []byte
-	targetSigA []byte
-	backupSHA  string
-	req        ProdAdmitRequest
-	armedCb    func()
-	checkD6    func() error
-	nowFn      func() time.Time
-	err        error
-	d6Fail     bool
+	paths       ProductionPaths
+	floor       ProductionReleaseMaterials
+	current     ProductionReleaseMaterials
+	target      ProductionReleaseMaterials
+	targetRawA  []byte
+	targetSigA  []byte
+	backupSHA   string
+	req         ProdAdmitRequest
+	armedCb     func()
+	checkD6     func() error
+	reserve     func() (bool, error)
+	nowFn       func() time.Time
+	err         error
+	d6Fail      bool
+	reserveFail bool
 }
 
 func (h *prodAdmissionHook) grace() time.Duration { return time.Second }
@@ -97,6 +112,21 @@ func (h *prodAdmissionHook) preLock(v *vault) int {
 		h.err = rerr
 		return 409
 	}
+	// In-lock D6 check passed and all read-only preconditions succeeded. Only
+	// NOW may the operations.json reservation (the first persistent write) run.
+	if h.reserve != nil {
+		ok, rerr := h.reserve()
+		h.reserve = nil
+		if rerr != nil {
+			h.err = rerr
+			h.reserveFail = true
+			return 503
+		}
+		if !ok {
+			h.err = errors.New("upgrade operation already in progress or replayed")
+			return 409
+		}
+	}
 	return 0
 }
 
@@ -112,6 +142,23 @@ func (h *prodAdmissionHook) ensureVaultReady(v *vault) int {
 	if _, err := VerifyPersistedRollbackFloor(v); err != nil {
 		h.err = err
 		return 409
+	}
+	// Persist per-version verified material sets (M/S/A/A.sig + original
+	// artifacts) so rollback to any previously verified >=0.4.0 version uses that
+	// version's own R credential, never the floor's credential.
+	if err := PersistVersionMaterials(v, h.floor, h.floor.Files[RecoveryAuthName], h.floor.Files[RecoveryAuthSignatureName]); err != nil {
+		h.err = err
+		return 500
+	}
+	if h.current.Version != "" {
+		if len(h.current.Files[RecoveryAuthName]) == 0 || len(h.current.Files[RecoveryAuthSignatureName]) == 0 {
+			h.err = errors.New("current release material missing recovery authorization")
+			return 409
+		}
+		if err := PersistVersionMaterials(v, h.current, h.current.Files[RecoveryAuthName], h.current.Files[RecoveryAuthSignatureName]); err != nil {
+			h.err = err
+			return 500
+		}
 	}
 	if b, _, rerr := v.read("panel", 0555); errors.Is(rerr, syscall.ENOENT) {
 		if _, cerr := v.create("panel", h.current.PanelBytes, 0555); cerr != nil {
@@ -282,6 +329,11 @@ func (h *prodAdmissionHook) afterPrepared(v *vault, s *record) error {
 		if err := PersistAdmissionMaterialSet(v, s.Job, h.target, rawA, rawASig); err != nil {
 			return err
 		}
+		if len(h.target.Files[ReleaseManifestName]) > 0 && len(h.target.Files[ReleaseManifestSignatureName]) > 0 && len(h.target.PanelBytes) > 0 {
+			if err := PersistVersionMaterials(v, h.target, rawA, rawASig); err != nil {
+				return err
+			}
+		}
 	} else if len(h.target.PanelProofRaw()) > 0 {
 		if err := PersistAdmissionMaterialSet(v, s.Job, h.target, rawA, rawASig); err != nil {
 			return err
@@ -366,7 +418,7 @@ func verifyOfflineTarget(parts map[string][]byte, targetSHA, current string) (Pr
 	if json.Unmarshal(rawM, &hint) != nil || hint.Tag != "v"+hint.Version || !hex40.MatchString(hint.Commit) {
 		return out, nil, nil, errors.New("invalid target manifest identity")
 	}
-	id, err := recheck(productionKeys(), Bundle{Manifest: rawM, Signature: sigM, Binary: binary}, hint.Tag, current, "linux", runtime.GOARCH)
+	id, err := recheck(prodReleaseKeys(), Bundle{Manifest: rawM, Signature: sigM, Binary: binary}, hint.Tag, current, "linux", runtime.GOARCH)
 	if err != nil {
 		return out, nil, nil, err
 	}
@@ -396,13 +448,45 @@ func verifyOfflineTarget(parts map[string][]byte, targetSHA, current string) (Pr
 	return out, rawA, rawASig, nil
 }
 
-func (c *ProdMachineController) readRollbackBinding(target, job string) (proof, []byte, error) {
+func (c *ProdMachineController) loadRollbackVersionMaterial(v *vault, version string) (ProductionReleaseMaterials, []byte, []byte, error) {
+	return c.loadRollbackVersionMaterialWithKeys(v, version, prodReleaseKeys(), prodRecoveryAnchorKeys())
+}
+
+func (c *ProdMachineController) loadRollbackVersionMaterialWithKeys(v *vault, version string, keys, recKeys []ed25519.PublicKey) (ProductionReleaseMaterials, []byte, []byte, error) {
+	if !atOrAboveFloor(version) || !managed(version) {
+		return ProductionReleaseMaterials{}, nil, nil, fmt.Errorf("%w: rollback target %s below signed 0.4.0 floor", denied, version)
+	}
+	mats, rawA, rawASig, err := loadPersistedVersionMaterialsWithKeys(v, version, keys, recKeys)
+	if err == nil {
+		return mats, rawA, rawASig, nil
+	}
+	// Legacy floor fallback ONLY when the floor's version material namespace is
+	// truly absent (not corrupt/partial): use the separately verified floor.
+	if version == rollbackFloorVersion {
+		prefix := versionMaterialPrefix(version)
+		if _, _, rerr := v.read(prefix+ReleaseManifestName, materialPerm); errors.Is(rerr, syscall.ENOENT) {
+			floor, ferr := VerifyPersistedRollbackFloor(v)
+			if ferr != nil {
+				return ProductionReleaseMaterials{}, nil, nil, ferr
+			}
+			rawA := floor.Files[RecoveryAuthName]
+			rawASig := floor.Files[RecoveryAuthSignatureName]
+			if len(rawA) == 0 || len(rawASig) == 0 {
+				return ProductionReleaseMaterials{}, nil, nil, denied
+			}
+			return floor, rawA, rawASig, nil
+		}
+	}
+	return ProductionReleaseMaterials{}, nil, nil, err
+}
+
+func (c *ProdMachineController) readRollbackBinding(target, job string) (proof, []byte, ProductionReleaseMaterials, []byte, []byte, error) {
 	if !identifier.MatchString(target) {
-		return proof{}, nil, denied
+		return proof{}, nil, ProductionReleaseMaterials{}, nil, nil, denied
 	}
 	v, lf, err := c.openVaultLocked(syscall.LOCK_SH)
 	if err != nil {
-		return proof{}, nil, err
+		return proof{}, nil, ProductionReleaseMaterials{}, nil, nil, err
 	}
 	defer func() {
 		_ = syscall.Flock(int(lf.Fd()), syscall.LOCK_UN)
@@ -410,23 +494,38 @@ func (c *ProdMachineController) readRollbackBinding(target, job string) (proof, 
 	}()
 	raw, _, err := v.read("backup-"+target+".json", 0600)
 	if err != nil {
-		return proof{}, nil, err
+		return proof{}, nil, ProductionReleaseMaterials{}, nil, nil, err
 	}
 	var md metadata
 	if json.Unmarshal(raw, &md) != nil || md.Job != target || md.Original.Ino == 0 {
-		return proof{}, nil, denied
+		return proof{}, nil, ProductionReleaseMaterials{}, nil, nil, denied
 	}
-	if _, _, err := verify(productionKeys(), md.Old.Raw, md.Old.Sig, "v"+md.Old.Version, "0.0.0", runtime.GOARCH); err != nil {
-		return proof{}, nil, err
+	if _, _, err := verify(prodReleaseKeys(), md.Old.Raw, md.Old.Sig, "v"+md.Old.Version, "0.0.0", runtime.GOARCH); err != nil {
+		return proof{}, nil, ProductionReleaseMaterials{}, nil, nil, err
 	}
 	data, id, err := v.read("backup-"+target, 0555)
 	if err != nil || id != md.Copy || digest(data) != md.Old.SHA {
-		return proof{}, nil, denied
+		return proof{}, nil, ProductionReleaseMaterials{}, nil, nil, denied
 	}
-	if _, err := md.Old.check(productionKeys(), data, "0.0.0", runtime.GOARCH); err != nil {
-		return proof{}, nil, denied
+	if _, err := md.Old.check(prodReleaseKeys(), data, "0.0.0", runtime.GOARCH); err != nil {
+		return proof{}, nil, ProductionReleaseMaterials{}, nil, nil, denied
 	}
-	return md.Old, data, nil
+	if !atOrAboveFloor(md.Old.Version) {
+		return proof{}, nil, ProductionReleaseMaterials{}, nil, nil, errors.New("rollback target below 0.4.0 floor")
+	}
+	mats, rawA, rawASig, rerr := c.loadRollbackVersionMaterial(v, md.Old.Version)
+	if rerr != nil {
+		return proof{}, nil, ProductionReleaseMaterials{}, nil, nil, rerr
+	}
+	if mats.Version != md.Old.Version || mats.PanelSHA != md.Old.SHA || mats.Commit != md.Old.Commit ||
+		!bytes.Equal(mats.Files[ReleaseManifestName], md.Old.Raw) ||
+		!bytes.Equal(mats.Files[ReleaseManifestSignatureName], md.Old.Sig) ||
+		!bytes.Equal(mats.PanelBytes, data) {
+		return proof{}, nil, ProductionReleaseMaterials{}, nil, nil, fmt.Errorf("%w: rollback target material does not match backup", denied)
+	}
+	mats.PanelBytes = append([]byte(nil), data...)
+	mats.PanelProof = md.Old
+	return md.Old, data, mats, rawA, rawASig, nil
 }
 
 // AdmitProduction wires the full production admission chain: local D6,
@@ -436,10 +535,16 @@ func (c *ProdMachineController) AdmitProduction(ctx context.Context, w http.Resp
 	fail := func(status int, code string) ProdAdmitResult {
 		return ProdAdmitResult{Status: status, ErrorCode: code}
 	}
+	if !req.Authenticated {
+		return fail(403, "ERR_CONFIRMATION")
+	}
+	if !req.OriginOK {
+		return fail(403, "ERR_ORIGIN")
+	}
 	if err := CheckProductionAnchorSeparation(); err != nil {
 		return fail(503, "ERR_TRUST_ANCHOR_UNCONFIGURED")
 	}
-	h := &prodAdmissionHook{paths: c.paths, req: req, armedCb: req.OnArmed, checkD6: req.CheckEnablement}
+	h := &prodAdmissionHook{paths: c.paths, req: req, armedCb: req.OnArmed, checkD6: req.CheckEnablement, reserve: req.ReserveJournal}
 	if err := h.checkEnablement(); err != nil {
 		return fail(503, "ERR_LOCAL_ENABLEMENT_REQUIRED")
 	}
@@ -452,11 +557,7 @@ func (c *ProdMachineController) AdmitProduction(ctx context.Context, w http.Resp
 		return fail(409, "ERR_BUSY")
 	}
 	h.floor, h.current = floor, cur
-	if req.Session == "" {
-		req.Session = "panel-session"
-		h.req.Session = req.Session
-	}
-	if !identifier.MatchString(req.Job) || req.Action == "" || !identifier.MatchString(req.Session) {
+	if !identifier.MatchString(req.Job) || (req.Action != "upgrade" && req.Action != "rollback") || !hex64.MatchString(req.Session) {
 		return fail(400, "ERR_OPERATION_ID")
 	}
 	var target proof
@@ -466,7 +567,7 @@ func (c *ProdMachineController) AdmitProduction(ctx context.Context, w http.Resp
 	switch req.Action {
 	case "upgrade":
 		if req.Parts == nil {
-			t, ferr := FetchProductionTarget(ctx, cur.Version)
+			t, ferr := prodFetchTarget(ctx, cur.Version)
 			if ferr != nil {
 				return fail(409, "ERR_BUSY")
 			}
@@ -503,19 +604,29 @@ func (c *ProdMachineController) AdmitProduction(ctx context.Context, w http.Resp
 			return fail(400, "ERR_DIGEST")
 		}
 	case "rollback":
-		old, backupBytes, rerr := c.readRollbackBinding(req.Target, req.Job)
+		var old proof
+		var backupBytes []byte
+		var mats ProductionReleaseMaterials
+		var rA, rASig []byte
+		var rerr error
+		old, backupBytes, mats, rA, rASig, rerr = c.readRollbackBinding(req.Target, req.Job)
 		if rerr != nil {
 			return fail(400, "ERR_TARGET")
 		}
-		if !newer(cur.Version, old.Version) {
+		if !atOrAboveFloor(old.Version) || !newer(cur.Version, old.Version) {
 			return fail(400, "ERR_TARGET")
 		}
+		rawA, rawASig = rA, rASig
 		target = old
-		rawA = floor.Files[RecoveryAuthName]
-		rawASig = floor.Files[RecoveryAuthSignatureName]
-		targetMats = ProductionReleaseMaterials{Version: old.Version, Tag: "v" + old.Version, Commit: old.Commit,
-			PanelSHA: old.SHA, PanelBytes: backupBytes,
-			PanelProof: old, Files: map[string][]byte{ReleaseManifestName: old.Raw, ReleaseManifestSignatureName: old.Sig}}
+		targetMats = mats
+		targetMats.PanelBytes = append([]byte(nil), backupBytes...)
+		targetMats.PanelSHA = old.SHA
+		targetMats.PanelProof = old
+		if targetMats.Files == nil {
+			targetMats.Files = map[string][]byte{}
+		}
+		targetMats.Files[ReleaseManifestName] = old.Raw
+		targetMats.Files[ReleaseManifestSignatureName] = old.Sig
 	default:
 		return fail(400, "ERR_TARGET")
 	}
@@ -528,7 +639,7 @@ func (c *ProdMachineController) AdmitProduction(ctx context.Context, w http.Resp
 		return fail(409, "ERR_BUSY")
 	}
 	defer v.close()
-	m := c.newMachine(v, newProdRecoverEnv(c.paths))
+	m := c.newMachine(v, prodNewAdmissionEnv(c.paths))
 	h.nowFn = m.env.now
 	m.dispatch = func(loc locator, a ack) error {
 		if loc.Path != c.paths.VaultDir || loc.Job != a.Job {
@@ -550,8 +661,15 @@ func (c *ProdMachineController) AdmitProduction(ctx context.Context, w http.Resp
 	}
 	binding := binding{Session: req.Session, Action: req.Action, Target: bindTarget, Current: cur.Version, Job: req.Job, BackupSHA: backupSHA}
 	token := m.gate.issue(binding, m.env.now())
+	// req.OriginOK already validated truthfully by the authenticated panel
+	// handler; pass the canonical validated origin into machine.admit so the
+	// protocol enforces Origin for production as well.
+	canonicalOrigin := req.Origin
+	if req.OriginOK {
+		canonicalOrigin = origin
+	}
 	request := request{
-		Bind: binding, Token: token, Origin: req.Origin, Authenticated: true,
+		Bind: binding, Token: token, Origin: canonicalOrigin, Authenticated: req.Authenticated,
 		Current: cur.PanelProof, Target: target, Binary: binary,
 		Parent: obs.Panel, Base: obs.Base,
 	}
@@ -570,6 +688,11 @@ func (c *ProdMachineController) AdmitProduction(ctx context.Context, w http.Resp
 			// consumption/writes: report the local enablement gate and do not
 			// leave a preparing job behind.
 			res.ErrorCode = "ERR_LOCAL_ENABLEMENT_REQUIRED"
+			res.LeavePreparing = false
+		} else if h.reserveFail {
+			// Journal reserve failed before any admission write; nothing was
+			// reserved so the server must not mark the operation manual.
+			res.ErrorCode = "ERR_OPERATION_UNKNOWN"
 			res.LeavePreparing = false
 		} else {
 			// ACK timeout/disconnect/forged ACK/unknown startup: job stays

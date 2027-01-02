@@ -72,7 +72,7 @@ func strictOpsClearPhases(raw []byte) error {
 	for dec.More() {
 		kt, err := dec.Token()
 		ks, ok := kt.(string)
-		if err != nil || !ok || ks == "" {
+		if err != nil || !ok || ks == "" || !identifier.MatchString(ks) {
 			return errors.New("invalid phase key")
 		}
 		lower := strings.ToLower(ks)
@@ -183,9 +183,10 @@ func ClearOpsManualFailureAt(dirPath string, wantUID uint32, expectedJob ...stri
 	if len(out) == 0 || len(out) > 64<<10 {
 		return fmt.Errorf("re-encoded operations.json size %d exceeds 64KiB limit; refusing write", len(out))
 	}
-	if err := AtomicInstallAt(dir, "operations.json", out, 0600); err != nil {
-		return err
-	}
+	// Persist the audit intent/record FIRST, while still holding the exclusive
+	// operations.lock and BEFORE rewriting operations.json (releasing the lock).
+	// Audit-write failure leaves operations.json in failed_manual_required so a
+	// retry is safe and no lock is released early.
 	audit, _ := json.Marshal(struct {
 		Schema        string `json:"schema"`
 		Action        string `json:"action"`
@@ -195,7 +196,13 @@ func ClearOpsManualFailureAt(dirPath string, wantUID uint32, expectedJob ...stri
 		ClearedAt     string `json:"cleared_at"`
 	}{"manual-clear-audit-v1", "clear-manual-failure-ops", job, "failed_manual_required", "aborted_recovered", time.Now().UTC().Format(time.RFC3339Nano)})
 	if err := AtomicInstallAt(dir, "manual-clear-audit.json", audit, 0600); err != nil {
-		return fmt.Errorf("operations.json cleared but audit persist failed: %w", err)
+		return fmt.Errorf("operations manual-clear audit persist failed (lock retained): %w", err)
+	}
+	if err := FsyncDir(dir); err != nil {
+		return fmt.Errorf("operations manual-clear audit sync failed (lock retained): %w", err)
+	}
+	if err := AtomicInstallAt(dir, "operations.json", out, 0600); err != nil {
+		return err
 	}
 	return FsyncDir(dir)
 }

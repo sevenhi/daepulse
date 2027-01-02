@@ -4,9 +4,11 @@ import (
 	"context"
 	"crypto/ed25519"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
+	"os"
 	"regexp"
 	"sync"
 	"syscall"
@@ -376,6 +378,31 @@ type request struct {
 	Base            baseline
 }
 
+// relock reacquires the exclusive vault lock with a bounded retry after the
+// parent deliberately releases it during a cross-process ACK handshake. Pure
+// lock contention (brief peer LOCK_SH in HasInFlightMatching) is retried; any
+// other error or deadline failure is returned. Never waits while holding lock.
+func (m *machine) relock(ctx context.Context, timeout time.Duration) (*os.File, error) {
+	deadline := time.Now().Add(timeout)
+	for {
+		l, err := m.v.lock()
+		if err == nil {
+			return l, nil
+		}
+		if !errors.Is(err, busy) && !errors.Is(err, vaultLockBusy) {
+			return nil, err
+		}
+		if !time.Now().Before(deadline) {
+			return nil, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+}
+
 const origin = "http://127.0.0.1:8765"
 
 func (m *machine) admit(ctx context.Context, r request, w http.ResponseWriter) int {
@@ -383,7 +410,7 @@ func (m *machine) admit(ctx context.Context, r request, w http.ResponseWriter) i
 	if m.prod == nil && !m.gate.consume(r.Token, b, m.env.now()) {
 		return 403
 	}
-	if !r.Authenticated || (m.prod == nil && r.Origin != origin) || b.Current != r.Current.Version {
+	if !r.Authenticated || r.Origin != origin || b.Current != r.Current.Version {
 		return 403
 	}
 	if len(m.keys) == 0 {
@@ -402,7 +429,15 @@ func (m *machine) admit(ctx context.Context, r request, w http.ResponseWriter) i
 	if e != nil {
 		return 409
 	}
-	defer l.Close()
+	locked := true
+	closeLock := func() {
+		if locked && l != nil {
+			_ = l.Close()
+			l = nil
+			locked = false
+		}
+	}
+	defer closeLock()
 	prev, e := m.v.load()
 	if e != nil || !prev.Phase.open() || prev.Job == b.Job {
 		return 423
@@ -493,14 +528,43 @@ func (m *machine) admit(ctx context.Context, r request, w http.ResponseWriter) i
 			return abort(recovered, 500)
 		}
 	}
+	// The prepared state is now durable and non-open (mutual exclusion).
+	// Release the exclusive vault lock BEFORE spawning/waiting for the peer
+	// worker ACK: the worker's RunJob/HasInFlightMatching takes LOCK_SH on the
+	// same upgrade.lock, so holding LOCK_EX here would self-deadlock.
+	closeLock()
 	a := m.env.launch(s.Job, s.Nonce)
-	if a.Job != s.Job || a.Nonce != s.Nonce || !a.Worker.valid() {
+	launchOK := a.Job == s.Job && a.Nonce == s.Nonce && a.Worker.valid()
+	var dispatchErr error
+	if launchOK {
+		if m.dispatch == nil {
+			dispatchErr = denied
+		} else {
+			dispatchErr = m.dispatch(m.v.locate(s.Job), a)
+		}
+	}
+	// Reacquire LOCK_EX (bounded retry for brief peer LOCK_SH) before verifying
+	// the ACK and committing the armed transition.
+	l, e = m.relock(ctx, 5*time.Second)
+	if e != nil {
+		if m.prod != nil {
+			return 503
+		}
+		return 500
+	}
+	locked = true
+	// Re-load and verify the persisted prepared snapshot was not mutated while
+	// the lock was released (another admission cannot dispatch because prepared
+	// is non-open, but fail closed if disk state changed).
+	cur, lerr := m.v.load()
+	if lerr != nil || cur.Phase != prepared || cur.Job != s.Job || cur.Nonce != s.Nonce ||
+		cur.Action != s.Action || cur.Stage != s.Stage || cur.Backup != s.Backup || cur.Original != s.Original || cur.Live != s.Live {
 		if m.prod != nil && m.prod.unknownStartup(m.v, &s) {
 			return 503
 		}
-		return abort(dead, 500)
+		return 500
 	}
-	if m.dispatch == nil || m.dispatch(m.v.locate(s.Job), a) != nil {
+	if !launchOK || dispatchErr != nil {
 		if m.prod != nil && m.prod.unknownStartup(m.v, &s) {
 			return 503
 		}

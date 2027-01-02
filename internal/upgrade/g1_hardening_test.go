@@ -31,6 +31,7 @@ func TestProductionAdmissionD6FailureZeroWrites(t *testing.T) {
 	mc := NewProdMachineController(paths)
 	res := mc.AdmitProduction(context.Background(), httptest.NewRecorder(), ProdAdmitRequest{
 		Job: strings.Repeat("a", 32), Action: "upgrade", Target: strings.Repeat("b", 64),
+		Session: strings.Repeat("c", 64), Authenticated: true, OriginOK: true,
 		CheckEnablement: func() error { return errors.New("D6 missing or invalid") },
 	})
 	if res.Status != 503 || res.ErrorCode != "ERR_LOCAL_ENABLEMENT_REQUIRED" {

@@ -236,47 +236,50 @@ func TestCLIClearedVaultManualPanelUnlockNoRestartLockout(t *testing.T) {
 	if _, err := seed.observe(upgradeStatus{Job: manualID, Phase: "failed_manual_required"}); err != nil {
 		t.Fatal(err)
 	}
-	// Confirm it is locked BEFORE simulated external CLI vault clear.
+	// Confirm it is locked BEFORE simulated external CLI clear.
 	lockedObs, _ := seed.observe(upgradeStatus{Phase: "idle"})
 	if !lockedObs.locked() {
 		t.Fatal("precondition: journal must be locked by failed_manual_required")
 	}
 
-	// Also verify real shared CLI->journal sync helper clears persisted manual
-	// phase when called directly on this directory:
-	if err := upgrade.ClearOpsManualFailureAt(dir, uid, manualID); err != nil {
-		t.Fatalf("ClearOpsManualFailureAt: %v", err)
-	}
-	// Re-seed manual lock to test panel-side read-only vault probe sync path:
-	if _, err := seed.observe(upgradeStatus{Job: manualID, Phase: "failed_manual_required"}); err != nil {
-		t.Fatal(err)
-	}
-
 	savedProbe := prodVaultCleanIdleProbeFn
-	probeVal := false
-	prodVaultCleanIdleProbeFn = func() bool { return probeVal }
+	prodVaultCleanIdleProbeFn = func() bool { return true }
 	t.Cleanup(func() { prodVaultCleanIdleProbeFn = savedProbe })
-
-	// Vault still manual: reserve probe returning false must NOT unlock.
-	if prodVaultCleanIdleProbeFn() {
-		t.Fatal("probe must report false before CLI clears vault")
-	}
-	// Simulate external CLI clearing the vault manual state (clean idle).
-	probeVal = true
-	// Fresh operationStore = panel restart.
-	restarted := &operationStore{prodOpen: prodOpen}
-	// Before probe-triggered sync via API path, confirm upgradeAPI.snapshot syncs:
 	savedCap := platformExecutionEnabled
 	platformExecutionEnabled = false
 	defer func() { platformExecutionEnabled = savedCap }()
-	a := &upgradeAPI{enabled: true, trusted: true, controller: manualClearControllerForView{}, journal: restarted}
+
+	// Simulating a clean-idle vault MUST NOT let panel GET/status auto-clear.
+	a := &upgradeAPI{enabled: true, trusted: true, controller: manualClearControllerForView{}, journal: &operationStore{prodOpen: prodOpen}}
 	_ = a.snapshot("")
+	still, err := (&operationStore{prodOpen: prodOpen}).observe(upgradeStatus{Phase: "idle"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !still.locked() || still.Phases[manualID] != "failed_manual_required" {
+		t.Fatalf("panel snapshot must never auto-clear manual lock: %+v", still)
+	}
+
+	// Wrong --job targeted CLI clear must fail closed and keep lock.
+	if err := upgrade.ClearOpsManualFailureAt(dir, uid, strings.Repeat("d", 32)); err == nil {
+		t.Fatal("CLI clear with wrong job must fail")
+	}
+	wrongObs, _ := (&operationStore{prodOpen: prodOpen}).observe(upgradeStatus{Phase: "idle"})
+	if !wrongObs.locked() || wrongObs.Phases[manualID] != "failed_manual_required" {
+		t.Fatalf("wrong-job CLI clear must keep manual lock: %+v", wrongObs)
+	}
+
+	// Correct targeted CLI clear releases the journal lock without restart.
+	if err := upgrade.ClearOpsManualFailureAt(dir, uid, manualID); err != nil {
+		t.Fatalf("ClearOpsManualFailureAt: %v", err)
+	}
+	restarted := &operationStore{prodOpen: prodOpen}
 	obs2, err := restarted.observe(upgradeStatus{Phase: "idle"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if obs2.locked() {
-		t.Fatalf("after vault clean-idle sync, journal must be unlocked: %+v", obs2)
+		t.Fatalf("after targeted CLI clear, journal must be unlocked: %+v", obs2)
 	}
 	// Old manual ID stays in phases (as aborted_recovered) and anti-replay holds.
 	if obs2.Phases[manualID] != "aborted_recovered" {
@@ -287,7 +290,7 @@ func TestCLIClearedVaultManualPanelUnlockNoRestartLockout(t *testing.T) {
 	}
 	// New operation ID can reserve cleanly.
 	if ok, err := restarted.reserveErr("14141414141414141414141414141414"); !ok || err != nil {
-		t.Fatalf("new operation after sync must reserve: %v %v", ok, err)
+		t.Fatalf("new operation after clear must reserve: %v %v", ok, err)
 	}
 }
 
@@ -359,7 +362,7 @@ func TestClearManualLockPersistErrorPropagatedAndSingleLock(t *testing.T) {
 	}
 	// Inject EIO on save: error must be returned (never swallowed).
 	s.prodSaveHook = func() error { return syscall.EIO }
-	err := s.clearManualLock()
+	err := s.clearManualLock(manualID)
 	s.prodSaveHook = nil
 	if err == nil {
 		t.Fatal("clearManualLock persist failure must return non-nil error")
@@ -379,12 +382,12 @@ func TestClearManualLockPersistErrorPropagatedAndSingleLock(t *testing.T) {
 	if _, err := s.update(func(o *operations) bool { o.Phases[otherID] = "preparing"; return true }); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.clearManualLock(); err == nil {
+	if err := s.clearManualLock(manualID); err == nil {
 		t.Fatal("clearManualLock must refuse when an unrelated in-flight preparing op exists")
 	}
 	// Clean finishPreparing then clearManualLock succeeds once.
 	_ = s.finishPreparing(otherID, "aborted_rejected")
-	if err := s.clearManualLock(); err != nil {
+	if err := s.clearManualLock(manualID); err != nil {
 		t.Fatalf("clearManualLock after cleanup must succeed: %v", err)
 	}
 }

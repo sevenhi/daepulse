@@ -436,7 +436,7 @@ func strictPhasesObject(raw []byte) (map[string]string, bool) {
 	for dec.More() {
 		kt, err := dec.Token()
 		ks, ok := kt.(string)
-		if err != nil || !ok || ks == "" {
+		if err != nil || !ok || ks == "" || !opaqueID.MatchString(ks) {
 			return nil, false
 		}
 		lower := strings.ToLower(ks)

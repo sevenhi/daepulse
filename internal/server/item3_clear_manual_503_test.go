@@ -14,11 +14,7 @@ import (
 	"testing"
 )
 
-func TestClearManualLockPersistFailureReturnsHTTP503Not423(t *testing.T) {
-	// Isolate platform execution capability AND local enablement credential paths
-	// (mirroring upgrade_test.go:59-72) so arm64 (where UpgradeExecutionEnabled=true)
-	// passes the enablement gate and reaches the injected journal persist failure,
-	// instead of short-circuiting with ERR_LOCAL_ENABLEMENT_REQUIRED.
+func TestWebPathsNeverAutoClearManualLocks(t *testing.T) {
 	savedCap, savedPaths := platformExecutionEnabled, localEnablementPaths
 	platformExecutionEnabled = false
 	tmpCredDir := t.TempDir()
@@ -44,10 +40,10 @@ func TestClearManualLockPersistFailureReturnsHTTP503Not423(t *testing.T) {
 
 	origProbe := prodVaultCleanIdleProbeFn
 	defer func() { prodVaultCleanIdleProbeFn = origProbe }()
-	// Vault IS clean idle -> server must try to clear manual lock in journal.
+	// Even when the vault looks clean idle, web GET/POST must NEVER auto-clear.
 	prodVaultCleanIdleProbeFn = func() bool { return true }
 
-	// Inject EIO on SaveNext inside updateProd (note updateProd compensation rolls back).
+	// Arm a persist failure to prove no write is even attempted from GET.
 	journal := &operationStore{prodOpen: prodOpen, prodSaveHook: func() error { return syscall.EIO }}
 	api := &upgradeAPI{
 		journal:    journal,
@@ -56,54 +52,71 @@ func TestClearManualLockPersistFailureReturnsHTTP503Not423(t *testing.T) {
 		controller: stubCtrl{},
 	}
 
-	// 1. status action: syncManualLockWithVault fails -> 503 ERR_OPERATION_UNKNOWN (not 423/200).
+	// 1. GET status must clear zero locks and report the manual state (not 503).
 	req := httptest.NewRequest(http.MethodGet, "/api/system/upgrade/status", nil)
 	rec := httptest.NewRecorder()
 	api.serve(rec, req, "status")
-	if rec.Code != 503 {
-		t.Fatalf("status sync persist failure must return HTTP 503, got %d body=%s", rec.Code, rec.Body.String())
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET status must not attempt manual-clear persist; got %d body=%s", rec.Code, rec.Body.String())
 	}
-	var m map[string]string
-	_ = json.Unmarshal(rec.Body.Bytes(), &m)
-	if m["error_code"] != "ERR_OPERATION_UNKNOWN" {
-		t.Fatalf("expected ERR_OPERATION_UNKNOWN, got %v", m)
+	var st upgradeStatus
+	if err := json.Unmarshal(rec.Body.Bytes(), &st); err != nil {
+		t.Fatal(err)
 	}
-
-	// 2. write action: syncManualLockWithVault fails before 423 gate -> must return 503 (never 423).
-	reqW := httptest.NewRequest(http.MethodPost, "/api/system/upgrade/prepare-token", nil)
-	reqW.Header.Set("X-Upgrade-Request", "1")
-	reqW.Header.Set("Origin", "http://"+reqW.Host)
-	reqW.Header.Set("X-Operation-ID", strings.Repeat("c", 32))
-	recW := httptest.NewRecorder()
-	api.serve(recW, reqW, "prepare-token")
-	if recW.Code != 503 {
-		t.Fatalf("write path manual-clear persist failure must return HTTP 503 (not 423), got %d body=%s", recW.Code, recW.Body.String())
+	if st.Phase != "failed_manual_required" || st.Job != manualID {
+		t.Fatalf("GET status must leave manual lock visible, got %+v", st)
 	}
-	_ = m
-	m = map[string]string{}
-	_ = json.Unmarshal(recW.Body.Bytes(), &m)
-	if m["error_code"] != "ERR_OPERATION_UNKNOWN" {
-		t.Fatalf("expected ERR_OPERATION_UNKNOWN on write 503, got %v", m)
+	stDoc, err := OpenOpsStoreAt(dir, uid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc, lerr := stDoc.Load()
+	stDoc.Close()
+	if lerr != nil || doc.Phases[manualID] != "failed_manual_required" {
+		t.Fatalf("GET cleared/changed manual lock: %+v err=%v", doc.Phases, lerr)
 	}
 
-	// Once persist failure removed, journal still has manual lock -> normal sync clears it and 200 status.
+	// 2. Web POST write path must reject with manual-required and clear zero locks.
+	reply := func() (int, map[string]string) {
+		reqW := httptest.NewRequest(http.MethodPost, "/api/system/upgrade/prepare-token", nil)
+		reqW.Header.Set("X-Upgrade-Request", "1")
+		reqW.Header.Set("Origin", "http://"+reqW.Host)
+		reqW.Header.Set("X-Operation-ID", strings.Repeat("c", 32))
+		recW := httptest.NewRecorder()
+		api.serve(recW, reqW, "prepare-token")
+		var m map[string]string
+		_ = json.Unmarshal(recW.Body.Bytes(), &m)
+		return recW.Code, m
+	}
+	code, m := reply()
+	if code != http.StatusLocked || m["error_code"] != "ERR_MANUAL_REQUIRED" {
+		t.Fatalf("web POST must fail manual-required (423), got %d %v", code, m)
+	}
+	// Healthy store + clean-idle vault still must not auto-clear on GET.
 	journal.prodSaveHook = nil
-	req2 := httptest.NewRequest(http.MethodGet, "/api/system/upgrade/status", nil)
 	rec2 := httptest.NewRecorder()
-	api.serve(rec2, req2, "status")
+	api.serve(rec2, httptest.NewRequest(http.MethodGet, "/api/system/upgrade/status", nil), "status")
 	if rec2.Code != http.StatusOK {
-		t.Fatalf("after healthy store and clean idle vault, status must recover (200), got %d %s", rec2.Code, rec2.Body.String())
+		t.Fatalf("GET status healthy must be 200, got %d %s", rec2.Code, rec2.Body.String())
+	}
+	stDoc2, err := OpenOpsStoreAt(dir, uid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc2, lerr2 := stDoc2.Load()
+	stDoc2.Close()
+	if lerr2 != nil || doc2.Phases[manualID] != "failed_manual_required" {
+		t.Fatalf("GET after healthy store cleared manual lock: %+v err=%v", doc2.Phases, lerr2)
 	}
 
 	// Subtest: enablement gate enabled (linux/arm64 production behavior; also
 	// testable on any arch via platformExecutionEnabled override) with MISSING
-	// enablement.json must fail BEFORE any journal sync/write with 503 and exact
+	// enablement.json must fail BEFORE any journal write with 503 and exact
 	// error code ERR_LOCAL_ENABLEMENT_REQUIRED, and zero disk writes.
 	t.Run("missing enablement credential returns 503 ERR_LOCAL_ENABLEMENT_REQUIRED zero writes", func(t *testing.T) {
 		platformExecutionEnabled = true
 		credFile := filepath.Join(tmpCredDir, "missing-enablement.json")
 		localEnablementPaths.cred = credFile
-		// Re-seed journal with manual lock (previous section cleared it on recovery).
 		seed2 := &operationStore{prodOpen: prodOpen}
 		manualID2 := strings.Repeat("f", 32)
 		if _, err := seed2.observe(upgradeStatus{Job: manualID2, Phase: "failed_manual_required"}); err != nil {
@@ -159,11 +172,11 @@ func TestClearManualLockWithOnlyPreparingOrTerminalDoesNotErrorOrClobber(t *test
 	defer func() { prodVaultCleanIdleProbeFn = origProbe }()
 	prodVaultCleanIdleProbeFn = func() bool { return true }
 
-	// Even with persist-fail hook armed, clearManualLock must be a pure no-op (nil)
-	// when NO failed_manual_required exists and only `preparing` exists.
+	// Even with persist-fail hook armed, targeted clear of a non-manual job must
+	// fail without writing (never clobbering the in-flight preparing phase).
 	s.prodSaveHook = func() error { return syscall.EIO }
-	if err := s.clearManualLock(); err != nil {
-		t.Fatalf("clearManualLock with only preparing must return nil (no error), got %v", err)
+	if err := s.clearManualLock(prepID); err == nil {
+		t.Fatal("clearManualLock targeting non-manual preparing must return error")
 	}
 	if err := s.syncManualLockWithVault(); err != nil {
 		t.Fatalf("syncManualLockWithVault with only preparing must return nil, got %v", err)

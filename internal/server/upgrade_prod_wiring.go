@@ -72,6 +72,10 @@ func (prodServerController) status(string) upgradeStatus {
 // readBundle raw material + P/R signature verification + signed 0.4.0 floor +
 // D6 recheck + machine.admit state machine and S95/procd worker launch.
 func (p prodServerController) acceptProduction(w http.ResponseWriter, r *http.Request, job, action, target, session string, parts map[string][]byte, checkEnablement func() error) upgrade.ProdAdmitResult {
+	return p.acceptProductionWithReserve(w, r, job, action, target, session, parts, checkEnablement, nil)
+}
+
+func (p prodServerController) acceptProductionWithReserve(w http.ResponseWriter, r *http.Request, job, action, target, session string, parts map[string][]byte, checkEnablement func() error, reserve func() (bool, error)) upgrade.ProdAdmitResult {
 	paths := prodVaultCleanIdlePaths()
 	mc := upgrade.NewProdMachineController(paths)
 	reqAction := action
@@ -80,8 +84,8 @@ func (p prodServerController) acceptProduction(w http.ResponseWriter, r *http.Re
 	}
 	req := upgrade.ProdAdmitRequest{
 		Job: reqActionJob(job), Action: reqAction, Target: target, Session: session,
-		Origin: r.Header.Get("Origin"), Authenticated: true, OnArmed: p.armed,
-		CheckEnablement: checkEnablement,
+		Origin: r.Header.Get("Origin"), Authenticated: upgradeRequestAuthenticated(r), OriginOK: sameOrigin(r),
+		OnArmed: p.armed, CheckEnablement: checkEnablement, ReserveJournal: reserve,
 	}
 	if action == "offline" {
 		req.Parts = parts

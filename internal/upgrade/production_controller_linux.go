@@ -347,8 +347,8 @@ func (c *ProdMachineController) openRWVaultExisting() (*vault, error) {
 func (c *ProdMachineController) newMachine(v *vault, env environment) *machine {
 	m := &machine{
 		v:            v,
-		keys:         productionKeys(),
-		recoveryKeys: productionRecoveryKeys(),
+		keys:         prodReleaseKeys(),
+		recoveryKeys: prodRecoveryAnchorKeys(),
 		arch:         runtime.GOARCH,
 		env:          env,
 	}
@@ -707,7 +707,22 @@ var (
 	// and BEFORE unlinking the seal; returning an error simulates power-loss
 	// interruption at that exact window (seal is left intact).
 	clearManualBeforeUnlinkHook func() error
+	// prodClearReadDir (tests only) can override directory listing to inject
+	// read failures; failures always fail closed and keep the manual lock.
+	prodClearReadDir = os.ReadDir
 )
+
+func clearAuditMatchesJob(v *vault, expectedJob string) bool {
+	raw, _, err := v.read("manual-clear-audit.json", 0600)
+	if err != nil {
+		return false
+	}
+	var doc struct {
+		Action string `json:"action"`
+		Job    string `json:"job_id"`
+	}
+	return json.Unmarshal(raw, &doc) == nil && doc.Job == expectedJob && doc.Action == "clear-manual-failure-vault"
+}
 
 func clearManualProbeDead(p process) error {
 	if !p.valid() {
@@ -765,7 +780,12 @@ func (c *ProdMachineController) clearManualFailureWithExpected(expectedJob strin
 	}
 	if s.Phase != manual {
 		// idle with leftover seal from an interrupted previous clear is still
-		// allowed to finish cleanup; any other non-manual state refuses.
+		// allowed to finish cleanup. Clean idle with an audit record for the
+		// SAME expected job is the idempotent retry after a partially completed
+		// CLI clear (e.g. operations.json unlock failed): return success.
+		if s.Phase == idle && !sealOK && s.Job == "" && expectedJob != "" && clearAuditMatchesJob(v, expectedJob) {
+			return nil
+		}
 		if !(s.Phase == idle && sealOK) {
 			return errors.New("state is not failed_manual_required")
 		}
@@ -787,18 +807,28 @@ func (c *ProdMachineController) clearManualFailureWithExpected(expectedJob strin
 	if s.Restore.Ino != 0 {
 		return errors.New("incomplete restore/swap marker present; refuse clear")
 	}
-	if names, derr := os.ReadDir(fmt.Sprintf("/proc/self/fd/%d", v.fd())); derr == nil {
-		for _, ent := range names {
-			if strings.HasPrefix(ent.Name(), "restore-") {
-				return errors.New("incomplete restore artifact present; refuse clear")
-			}
+	names, derr := prodClearReadDir(fmt.Sprintf("/proc/self/fd/%d", v.fd()))
+	if derr != nil {
+		return fmt.Errorf("vault directory read failed (fail-closed); refuse clear: %w", derr)
+	}
+	for _, ent := range names {
+		if strings.HasPrefix(ent.Name(), "restore-") {
+			return errors.New("incomplete restore artifact present; refuse clear")
 		}
-		if pb, _, perr := v.read("panel", 0555); perr == nil && len(s.Old.Raw) > 0 {
-			if _, cerr := s.Old.check(productionKeys(), pb, "0.0.0", runtime.GOARCH); cerr != nil {
-				return errors.New("vault panel does not verify as signed old image; incomplete swap")
-			}
-		} else if perr == nil && len(s.Old.Raw) == 0 {
+	}
+	if pb, _, perr := v.read("panel", 0555); perr != nil {
+		// Legacy test fixtures with no signed proof and no panel file may omit
+		// the panel; any I/O/permission/type error or a missing panel when a
+		// real signed proof exists is fail-closed.
+		if !errors.Is(perr, syscall.ENOENT) || len(s.Old.Raw) > 0 {
+			return fmt.Errorf("vault panel read failed (fail-closed); refuse clear: %w", perr)
+		}
+	} else {
+		if len(s.Old.Raw) == 0 {
 			return errors.New("cannot verify vault panel against missing signed old proof")
+		}
+		if _, cerr := s.Old.check(prodReleaseKeys(), pb, "0.0.0", runtime.GOARCH); cerr != nil {
+			return errors.New("vault panel does not verify as signed old image; incomplete swap")
 		}
 	}
 	if s.Backup.Ino != 0 {
@@ -809,14 +839,17 @@ func (c *ProdMachineController) clearManualFailureWithExpected(expectedJob strin
 		if len(s.Old.Raw) == 0 || digest(backupBytes) != s.Old.SHA {
 			return errors.New("post-recovery backup content does not match signed old image; refuse clear")
 		}
-		if _, cerr := s.Old.check(productionKeys(), backupBytes, "0.0.0", runtime.GOARCH); cerr != nil {
+		if _, cerr := s.Old.check(prodReleaseKeys(), backupBytes, "0.0.0", runtime.GOARCH); cerr != nil {
 			return fmt.Errorf("post-recovery backup signature verification failed; refuse clear: %w", cerr)
 		}
 	}
 	if c.paths.PanelBin != "" {
 		if f, oerr := os.OpenFile(c.paths.PanelBin, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0); oerr == nil {
-			b, _ := io.ReadAll(io.LimitReader(f, binaryLimit+1))
-			_ = f.Close()
+			b, rerr := io.ReadAll(io.LimitReader(f, binaryLimit+1))
+			cerr := f.Close()
+			if rerr != nil || cerr != nil || int64(len(b)) > binaryLimit {
+				return fmt.Errorf("managed panel read failed; refuse clear")
+			}
 			if len(s.Old.SHA) == 64 && digest(b) != s.Old.SHA {
 				return errors.New("installed panel differs from signed old image; incomplete component swap")
 			}
@@ -831,6 +864,24 @@ func (c *ProdMachineController) clearManualFailureWithExpected(expectedJob strin
 		if err != nil {
 			return fmt.Errorf("failed seal vanished during clear: %w", err)
 		}
+	}
+	// 0. Persist the redacted audit INTENT/RECORD durably FIRST, while holding
+	// the exclusive vault lock and BEFORE releasing the manual lock state. An
+	// audit write failure therefore leaves state+seal untouched (safe retry).
+	audit, _ := json.Marshal(struct {
+		Schema        string `json:"schema"`
+		Action        string `json:"action"`
+		Job           string `json:"job_id"`
+		PreviousPhase string `json:"previous_phase"`
+		NewPhase      string `json:"new_phase"`
+		NonceSHA256   string `json:"nonce_sha256_prefix"`
+		ClearedAt     string `json:"cleared_at"`
+	}{"manual-clear-audit-v1", "clear-manual-failure-vault", s.Job, string(manual), string(idle), digest([]byte(s.Nonce))[:16], time.Now().UTC().Format(time.RFC3339Nano)})
+	if err := AtomicInstallAt(v.dir, "manual-clear-audit.json", audit, 0600); err != nil {
+		return fmt.Errorf("vault manual failure clear audit persist failed (lock retained): %w", err)
+	}
+	if err := v.dir.Sync(); err != nil {
+		return fmt.Errorf("vault manual failure clear audit sync failed (lock retained): %w", err)
 	}
 	// 1. Persist + fsync clean idle (Job=="") FIRST. Nonce anchor retained only
 	// until seal removal so an intervening power cut cannot lose the manual lock.
@@ -862,20 +913,5 @@ func (c *ProdMachineController) clearManualFailureWithExpected(expectedJob strin
 	if err != nil || back.Phase != idle || back.Job != "" {
 		return fmt.Errorf("post-ClearManualFailure reload verification failed: phase=%s job=%q err=%v", back.Phase, back.Job, err)
 	}
-	// Persist a redacted audit record (opaque job id + phase transition + time;
-	// nonce only as a salted digest, no tokens/keys/secrets).
-	audit, _ := json.Marshal(struct {
-		Schema        string `json:"schema"`
-		Action        string `json:"action"`
-		Job           string `json:"job_id"`
-		PreviousPhase string `json:"previous_phase"`
-		NewPhase      string `json:"new_phase"`
-		NonceSHA256   string `json:"nonce_sha256_prefix"`
-		ClearedAt     string `json:"cleared_at"`
-	}{"manual-clear-audit-v1", "clear-manual-failure-vault", s.Job, string(manual), string(idle), digest([]byte(s.Nonce))[:16], time.Now().UTC().Format(time.RFC3339Nano)})
-	if err := AtomicInstallAt(v.dir, "manual-clear-audit.json", audit, 0600); err != nil {
-		return fmt.Errorf("vault manual failure cleared but audit persist failed: %w", err)
-	}
-	_ = v.dir.Sync()
 	return nil
 }
