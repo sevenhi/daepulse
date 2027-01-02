@@ -677,6 +677,44 @@ func splitInitAssignmentLine(line string) (name, value string, ok bool) {
 	return line[:i], line[i+1:], true
 }
 
+// hasOddSingleQuotes rejects any line with an odd number of single quotes so a
+// single quote cannot span lines and desynchronize shell parsing from line-based
+// validation.
+func hasOddSingleQuotes(line string) bool {
+	n := 0
+	for i := 0; i < len(line); i++ {
+		if line[i] == '\'' {
+			n++
+		}
+	}
+	return n%2 != 0
+}
+
+// hasSecondAssignmentOnLine detects NAME=value appearing after whitespace or a
+// shell ';' on the same line (e.g. `CONF=/a CONF=/b` or `CONF=/a FOO=b`).
+func hasSecondAssignmentOnLine(line string) bool {
+	for i := 0; i < len(line); i++ {
+		if line[i] != '=' {
+			continue
+		}
+		start := i
+		for start > 0 && isShellNameChar(line[start-1]) {
+			start--
+		}
+		if start == i || !isShellNameStart(line[start]) {
+			continue
+		}
+		if start == 0 {
+			continue
+		}
+		prev := line[start-1]
+		if prev == ' ' || prev == '\t' || prev == ';' {
+			return true
+		}
+	}
+	return false
+}
+
 // strictConfPathValue accepts only a single unquoted absolute path token with
 // no concatenation, expansion, command substitution, globbing, or comments.
 func strictConfPathValue(val string) bool {
@@ -788,6 +826,9 @@ func (e *prodRecoverEnv) validateInitCommandForm() error {
 		if strings.Contains(line, "#") {
 			return fmt.Errorf("%w: inline comments are not allowed in init scripts", ErrInitCommandForm)
 		}
+		if hasOddSingleQuotes(line) {
+			return fmt.Errorf("%w: unbalanced single quote in init script", ErrInitCommandForm)
+		}
 		if strings.HasPrefix(line, "procd_set_param") {
 			fields := strings.Fields(line)
 			if len(fields) >= 2 && fields[0] == "procd_set_param" && fields[1] == "command" {
@@ -796,6 +837,9 @@ func (e *prodRecoverEnv) validateInitCommandForm() error {
 			continue
 		}
 		if name, value, ok := splitInitAssignmentLine(line); ok {
+			if hasSecondAssignmentOnLine(line) {
+				return fmt.Errorf("%w: multiple assignments on one line", ErrInitCommandForm)
+			}
 			if name == "CONF" {
 				confValues = append(confValues, value)
 			} else if strings.Contains(name, "CONF") {
@@ -865,17 +909,59 @@ func (e *prodRecoverEnv) validateInitCommandForm() error {
 	return nil
 }
 
+// parseInitCommandTokens extracts and tokenizes the single procd_set_param
+// command line with the same strict word parser as validateInitCommandForm.
+// No raw substring inspection is used for command-form/flag decisions.
+func parseInitCommandTokens(initPath string) ([]string, error) {
+	b, err := readAbsoluteFile(initPath, 1<<20)
+	if err != nil {
+		return nil, err
+	}
+	s := string(b)
+	if strings.IndexByte(s, 0) >= 0 {
+		return nil, fmt.Errorf("init script contains NUL")
+	}
+	var cmdTokens []string
+	for _, raw := range strings.Split(s, "\n") {
+		line := strings.TrimSpace(strings.TrimSuffix(raw, "\r"))
+		if line == "" || strings.HasPrefix(line, "#") || !strings.HasPrefix(line, "procd_set_param") {
+			continue
+		}
+		tokens, terr := splitInitCommandWords(line)
+		if terr != nil {
+			return nil, terr
+		}
+		if len(tokens) >= 2 && tokens[0] == "procd_set_param" && tokens[1] == "command" {
+			if cmdTokens != nil {
+				return nil, fmt.Errorf("multiple procd command lines")
+			}
+			cmdTokens = tokens
+		}
+	}
+	return cmdTokens, nil
+}
+
 // procdPanelCommandArgsForInit builds args matching the init's actual command form:
-// Form B (no -addr in init procd command, has -config) emits ONLY -config (panel
+// Form B (parsed command has -config and no -addr) emits ONLY -config (panel
 // reads listen/data-dir from config.yaml); Form A / default emits verified
 // -config/-addr/-data-dir.
 func (e *prodRecoverEnv) procdPanelCommandArgsForInit(initPath string) []string {
 	if initPath == "" {
 		initPath = e.initScript
 	}
-	if b, err := readAbsoluteFile(initPath, 1<<20); err == nil {
-		s := string(b)
-		if strings.Contains(s, "procd_set_param command") && !strings.Contains(s, "-addr") && strings.Contains(s, "-config") {
+	tokens, err := parseInitCommandTokens(initPath)
+	if err == nil && len(tokens) >= 2 {
+		hasAddr := false
+		hasConfig := false
+		for _, t := range tokens[2:] {
+			switch t {
+			case "-addr":
+				hasAddr = true
+			case "-config":
+				hasConfig = true
+			}
+		}
+		if hasConfig && !hasAddr {
 			if strings.TrimSpace(e.configPath) != "" {
 				return []string{"-config", e.configPath}
 			}
@@ -885,20 +971,24 @@ func (e *prodRecoverEnv) procdPanelCommandArgsForInit(initPath string) []string 
 	return e.procdPanelCommandArgs()
 }
 
-// ensureInitForwardsConfigArgs verifies the init script forwards the flags we
-// pass via procd_set_param command (or "$PROG"/"$BIN" invocation): stock init
-// forwards -addr and -data-dir; install.sh init forwards -config.
+// ensureInitForwardsConfigArgs verifies the parsed procd command forwards the
+// required flags: stock init forwards -addr and -data-dir; install.sh init
+// forwards -config (and therefore fails this stock-Form-A check as before).
 func (e *prodRecoverEnv) ensureInitForwardsConfigArgs() error {
-	b, err := readAbsoluteFile(e.initScript, 1<<20)
+	tokens, err := parseInitCommandTokens(e.initScript)
 	if err != nil {
 		return err
 	}
-	s := string(b)
-	if strings.Contains(s, "procd_set_param command") {
-		for _, flagName := range []string{"-addr", "-data-dir"} {
-			if !strings.Contains(s, flagName) {
-				return fmt.Errorf("init script %s procd command does not forward %s", e.initScript, flagName)
-			}
+	if tokens == nil {
+		return nil
+	}
+	seen := map[string]bool{}
+	for _, t := range tokens[2:] {
+		seen[t] = true
+	}
+	for _, flagName := range []string{"-addr", "-data-dir"} {
+		if !seen[flagName] {
+			return fmt.Errorf("init script %s procd command does not forward %s", e.initScript, flagName)
 		}
 	}
 	return nil
@@ -1210,15 +1300,25 @@ func validOverviewResponse(v any) bool {
 		}
 		return true
 	}
-	daeVersion, ok := jsonStringField(m, "dae_version")
-	if !ok || strings.TrimSpace(daeVersion) == "" {
+	// server.handleOverview emits {"dae_version": daeVer, "api": ver["api"]}:
+	// daeVer is engine.version (may be any JSON value, including empty string or
+	// nil when engine is absent), and api is the real dae version endpoint's
+	// object value (nil when absent). Strictly allow string/null for dae_version
+	// and null/string/object for api, rejecting wrong scalar/array types.
+	if dv, has := m["dae_version"]; !has {
 		return false
+	} else if dv != nil {
+		if _, ok := dv.(string); !ok {
+			return false
+		}
 	}
 	if _, has := m["api"]; !has {
 		return false
 	}
 	if api := m["api"]; api != nil {
-		if _, ok := api.(string); !ok {
+		switch api.(type) {
+		case map[string]any, string:
+		default:
 			return false
 		}
 	}

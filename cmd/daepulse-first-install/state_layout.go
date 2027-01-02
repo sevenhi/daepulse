@@ -21,6 +21,24 @@ const (
 	stateLayoutSHAKey = "__state_layout_sha__"
 	policyRel         = "quality/policy.json"
 	policyEvidenceDoc = "policy-evidence.json"
+	// policyBackupFile is an independent, read-only (0400) copy of the original
+	// /etc/daepulse/data/quality/policy.json kept outside the state archive. It
+	// is evidence/preservation only: install never overwrites live policy and
+	// rollback never restores from or overwrites live policy by default.
+	policyBackupFile = "policy-backup.json"
+
+	// Unified state archive limits: every state read/restore path shares one
+	// per-file bound plus explicit total file-count and total-byte bounds.
+	stateMaxFileBytes  = 16 << 20
+	stateMaxTotalFiles = 1024
+	stateMaxTotalBytes = 64 << 20
+
+	// Capacity preflight fixed reserves (bytes/inodes) for metadata, temporary
+	// files, directory entries and rollback headroom.
+	capacityMetadataReserveBytes  = 2 << 20
+	capacityMetadataReserveInodes = 64
+	capacityDataReserveBytes      = 64 << 10
+	capacityDataReserveInodes     = 8
 )
 
 var (
@@ -28,6 +46,7 @@ var (
 	ErrStatePathOutOfBounds = errors.New("state path is outside the whitelisted private state layout")
 	ErrStateHardlink        = errors.New("state file must not be a hardlink")
 	ErrStateScanChanged     = errors.New("private state changed during scan")
+	ErrStateLimitExceeded   = errors.New("private state exceeds per-file, total-file or total-byte limits")
 	ErrPolicyProtected      = errors.New("quality/policy.json is protected: read-only evidence only; never overwritten")
 	ErrPolicyMutated        = errors.New("quality/policy.json changed unexpectedly during operation")
 	ErrInsufficientSpace    = errors.New("insufficient filesystem space or inodes")
@@ -54,11 +73,28 @@ func isPolicyStateRel(rel string) bool {
 	return rel == policyRel
 }
 
+// isForbiddenDaeOrRuleRel strictly rejects dae configuration files and routing
+// rule files/snapshots from any backup or restore path. They are protected live
+// device state and must never be copied or restored by this helper.
+func isForbiddenDaeOrRuleRel(rel string) bool {
+	clean := strings.TrimPrefix(filepath.ToSlash(filepath.Clean(rel)), "./")
+	base := filepath.Base(clean)
+	if strings.HasSuffix(strings.ToLower(base), ".dae") || base == "rules.json" {
+		return true
+	}
+	if strings.HasPrefix(clean, "studio/") &&
+		(strings.HasPrefix(base, "route-") || strings.HasPrefix(base, "routing-")) {
+		return true
+	}
+	return false
+}
+
 // isWhitelistedStateRel restricts archived/restored state to the fixed private
 // state file allowlist plus direct whitelisted children of declared state
-// directories. Protected runtime files and traversal paths are always rejected.
+// directories. Protected runtime files, dae/rule files and traversal paths are
+// always rejected.
 func isWhitelistedStateRel(rel string) bool {
-	if isReservedStateRel(rel) {
+	if isReservedStateRel(rel) || isForbiddenDaeOrRuleRel(rel) {
 		return false
 	}
 	for _, r := range privateStateRelPaths {
@@ -180,6 +216,9 @@ func validateStateStat(rel string, st syscall.Stat_t) error {
 	if st.Nlink != 1 {
 		return fmt.Errorf("%w: %s nlink=%d", ErrStateHardlink, rel, st.Nlink)
 	}
+	if st.Size < 0 || st.Size > stateMaxFileBytes {
+		return fmt.Errorf("%w: state file %s size=%d exceeds per-file limit %d", ErrStateLimitExceeded, rel, st.Size, stateMaxFileBytes)
+	}
 	return nil
 }
 
@@ -252,6 +291,7 @@ func readDirNamesFD(fd int) ([]string, error) {
 // out-of-bounds names fail closed.
 func scanPrivateStateEntries(dataDir string) (map[string]stateFileEntry, error) {
 	out := map[string]stateFileEntry{}
+	totalBytes := uint64(0)
 	add := func(e stateFileEntry) error {
 		if old, ok := out[e.Rel]; ok {
 			if old.Layout != e.Layout {
@@ -261,6 +301,16 @@ func scanPrivateStateEntries(dataDir string) (map[string]stateFileEntry, error) 
 				return fmt.Errorf("%w: state entry %s identity changed during scan", ErrStateScanChanged, e.Rel)
 			}
 			return nil
+		}
+		if len(out) >= stateMaxTotalFiles {
+			return fmt.Errorf("%w: state file count exceeds limit %d", ErrStateLimitExceeded, stateMaxTotalFiles)
+		}
+		if e.Size < 0 || e.Size > stateMaxFileBytes {
+			return fmt.Errorf("%w: state file %s size=%d exceeds per-file limit %d", ErrStateLimitExceeded, e.Rel, e.Size, stateMaxFileBytes)
+		}
+		totalBytes += uint64(e.Size)
+		if totalBytes > stateMaxTotalBytes {
+			return fmt.Errorf("%w: total state bytes exceeds limit %d", ErrStateLimitExceeded, stateMaxTotalBytes)
 		}
 		out[e.Rel] = e
 		return nil
@@ -390,7 +440,9 @@ func readStateEntryChecked(entry stateFileEntry) ([]byte, error) {
 		return nil, err
 	}
 	defer dir.Close()
-	fd, err := syscall.Openat(int(dir.Fd()), filepath.Base(entry.Path), syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	// O_NONBLOCK prevents a FIFO/device node from blocking open; the Fstat
+	// regular-file check below then rejects it fail-closed.
+	fd, err := syscall.Openat(int(dir.Fd()), filepath.Base(entry.Path), syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
 	if err != nil {
 		if errors.Is(err, syscall.ENOENT) {
 			return nil, fmt.Errorf("%w: %s disappeared", ErrStateScanChanged, entry.Rel)
@@ -403,6 +455,9 @@ func readStateEntryChecked(entry stateFileEntry) ([]byte, error) {
 	if err := syscall.Fstat(fd, &st); err != nil {
 		return nil, err
 	}
+	if st.Mode&syscall.S_IFMT != syscall.S_IFREG {
+		return nil, fmt.Errorf("%w: state path %s is not a regular file", ErrStatePathOutOfBounds, entry.Rel)
+	}
 	if uint64(st.Dev) != entry.Dev || uint64(st.Ino) != entry.Ino || st.Size != entry.Size ||
 		uint32(st.Mode) != entry.RawMode || uint64(st.Nlink) != entry.Nlink ||
 		st.Mtim.Sec != entry.MtimSec || st.Mtim.Nsec != entry.MtimNsec ||
@@ -412,7 +467,7 @@ func readStateEntryChecked(entry stateFileEntry) ([]byte, error) {
 	if st.Nlink != 1 {
 		return nil, fmt.Errorf("%w: %s nlink=%d", ErrStateHardlink, entry.Rel, st.Nlink)
 	}
-	if uint32(st.Uid) != uint32(os.Geteuid()) || st.Mode&0022 != 0 || st.Size < 0 || st.Size > 64<<20 {
+	if uint32(st.Uid) != uint32(os.Geteuid()) || st.Mode&0022 != 0 || st.Size < 0 || st.Size > stateMaxFileBytes {
 		return nil, fmt.Errorf("%w: unsafe state file attributes for %s", upgrade.ErrUnsafeFS, entry.Rel)
 	}
 	buf := make([]byte, st.Size)
@@ -446,12 +501,15 @@ type policySnapshot struct {
 }
 
 type policyEvidence struct {
-	Schema    int             `json:"schema"`
-	Rel       string          `json:"rel"`
-	Boundary  string          `json:"boundary"`
-	Before    policySnapshot  `json:"before"`
-	After     *policySnapshot `json:"after,omitempty"`
-	Unchanged *bool           `json:"unchanged,omitempty"`
+	Schema       int             `json:"schema"`
+	Rel          string          `json:"rel"`
+	Boundary     string          `json:"boundary"`
+	BackupFile   string          `json:"backup_file,omitempty"`
+	BackupSHA256 string          `json:"backup_sha256,omitempty"`
+	BackupMode   uint32          `json:"backup_mode,omitempty"`
+	Before       policySnapshot  `json:"before"`
+	After        *policySnapshot `json:"after,omitempty"`
+	Unchanged    *bool           `json:"unchanged,omitempty"`
 }
 
 func policySnapshotFromEntry(entry stateFileEntry, data []byte) policySnapshot {
@@ -502,6 +560,55 @@ func writePolicyEvidence(bdir *os.File, doc policyEvidence) error {
 		return err
 	}
 	return upgrade.AtomicInstallAt(bdir, policyEvidenceDocName(), raw, permState)
+}
+
+// writeReadOnlyPolicyBackup stores an independent 0400 copy of the original
+// policy bytes in the generation backup dir, outside state/ and its manifest.
+func writeReadOnlyPolicyBackup(bdir *os.File, data []byte) error {
+	if len(data) > stateMaxFileBytes {
+		return fmt.Errorf("%w: policy size=%d exceeds per-file limit %d", ErrStateLimitExceeded, len(data), stateMaxFileBytes)
+	}
+	if err := upgrade.AtomicInstallAt(bdir, policyBackupFile, data, permReadOnly); err != nil {
+		return err
+	}
+	got, err := upgrade.ReadFileAtNoFollow(bdir, policyBackupFile, stateMaxFileBytes, uint32(os.Geteuid()), permReadOnly)
+	if err != nil || shaHex(got) != shaHex(data) {
+		return fmt.Errorf("%w: read-only policy backup verification failed: %v", ErrPolicyProtected, err)
+	}
+	return nil
+}
+
+// verifyReadOnlyPolicyBackup validates the independent read-only policy copy
+// against policy-evidence.json when present. Old legacy backups without
+// evidence are accepted read-only; backups claiming a present policy must carry
+// the exact 0400 copy and matching SHA-256.
+func verifyReadOnlyPolicyBackup(bdir *os.File) error {
+	ev, ok, err := readPolicyEvidence(bdir)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return nil
+	}
+	if !ev.Before.Present {
+		// A copy without evidence is unexpected for new backups; verify it is
+		// absent or still a read-only regular copy rather than ignoring tampering.
+		if _, rerr := upgrade.ReadFileAtNoFollow(bdir, policyBackupFile, stateMaxFileBytes, uint32(os.Geteuid()), permReadOnly); rerr != nil && !errors.Is(rerr, syscall.ENOENT) {
+			return fmt.Errorf("%w: unexpected policy backup copy: %v", ErrFingerprint, rerr)
+		}
+		return nil
+	}
+	if ev.BackupFile != policyBackupFile || ev.BackupSHA256 != ev.Before.SHA256 || ev.BackupMode != permReadOnly {
+		return fmt.Errorf("%w: policy-evidence backup metadata mismatch", ErrFingerprint)
+	}
+	b, err := upgrade.ReadFileAtNoFollow(bdir, policyBackupFile, stateMaxFileBytes, uint32(os.Geteuid()), permReadOnly)
+	if err != nil {
+		return fmt.Errorf("%w: read-only policy backup missing/unsafe: %v", ErrFingerprint, err)
+	}
+	if int64(len(b)) != ev.Before.Size || shaHex(b) != ev.Before.SHA256 {
+		return fmt.Errorf("%w: read-only policy backup content mismatch", ErrFingerprint)
+	}
+	return nil
 }
 
 func policyEvidenceDocName() string { return policyEvidenceDoc }
@@ -621,6 +728,13 @@ func saturatingMul(a, b uint64) uint64 {
 	return a * b
 }
 
+func saturatingAdd(a, b uint64) uint64 {
+	if b > ^uint64(0)-a {
+		return ^uint64(0)
+	}
+	return a + b
+}
+
 // filesystemCapacityAt measures available blocks and inodes using Go Fstat,
 // Fstatat and Fstatfs on a directory FD. If path does not exist yet, it walks
 // up to the nearest existing ancestor directory.
@@ -662,6 +776,70 @@ func filesystemCapacityAt(path string) (filesystemCapacity, error) {
 	}
 }
 
+type capacityDemand struct {
+	Path   string
+	Bytes  uint64
+	Inodes uint64
+}
+
+type capacityLookupFunc func(string) (filesystemCapacity, error)
+
+var capacityLookupFn capacityLookupFunc = filesystemCapacityAt
+
+// preflightCapacityDemands aggregates all byte and inode demands that land on
+// the same underlying filesystem (st_dev) and checks each filesystem once.
+// Separate paths sharing a device are summed, never checked independently.
+func preflightCapacityDemands(demands []capacityDemand) error {
+	type agg struct {
+		cap        filesystemCapacity
+		needBytes  uint64
+		needInodes uint64
+		hasDemand  bool
+	}
+	perDev := map[uint64]*agg{}
+	var devs []uint64
+	for _, d := range demands {
+		if strings.TrimSpace(d.Path) == "" {
+			continue
+		}
+		cap, err := capacityLookupFn(d.Path)
+		if err != nil {
+			return err
+		}
+		a := perDev[cap.Dev]
+		if a == nil {
+			a = &agg{cap: cap}
+			perDev[cap.Dev] = a
+			devs = append(devs, cap.Dev)
+		} else {
+			if cap.AvailBytes < a.cap.AvailBytes {
+				a.cap.AvailBytes = cap.AvailBytes
+			}
+			if cap.AvailInodes < a.cap.AvailInodes {
+				a.cap.AvailInodes = cap.AvailInodes
+			}
+		}
+		a.needBytes = saturatingAdd(a.needBytes, d.Bytes)
+		a.needInodes = saturatingAdd(a.needInodes, d.Inodes)
+		a.hasDemand = true
+	}
+	if len(perDev) == 0 {
+		return errors.New("no filesystem paths supplied for capacity preflight")
+	}
+	sort.Slice(devs, func(i, j int) bool { return devs[i] < devs[j] })
+	for _, dev := range devs {
+		a := perDev[dev]
+		if !a.hasDemand {
+			continue
+		}
+		if a.cap.AvailBytes < a.needBytes || a.cap.AvailInodes < a.needInodes {
+			return fmt.Errorf("%w: filesystem dev=%d avail_bytes=%d need_bytes=%d avail_inodes=%d need_inodes=%d",
+				ErrInsufficientSpace, a.cap.Dev, a.cap.AvailBytes, a.needBytes, a.cap.AvailInodes, a.needInodes)
+		}
+	}
+	return nil
+}
+
 // preflightFilesystemSpace checks available blocks and inodes on every distinct
 // filesystem containing the supplied paths using Fstatfs. It fails closed when
 // the required bytes or inodes are unavailable.
@@ -671,7 +849,7 @@ func preflightFilesystemSpace(paths []string, needBytes, needInodes uint64) erro
 		if strings.TrimSpace(p) == "" {
 			continue
 		}
-		cap, err := filesystemCapacityAt(p)
+		cap, err := capacityLookupFn(p)
 		if err != nil {
 			return err
 		}
@@ -697,6 +875,134 @@ func preflightFilesystemSpace(paths []string, needBytes, needInodes uint64) erro
 		}
 	}
 	return nil
+}
+
+func stateRelDirCount(rels []string) uint64 {
+	dirs := map[string]struct{}{}
+	for _, rel := range rels {
+		parts := strings.Split(filepath.ToSlash(filepath.Clean(rel)), "/")
+		cur := ""
+		for i := 0; i < len(parts)-1; i++ {
+			if parts[i] == "" || parts[i] == "." {
+				continue
+			}
+			if cur == "" {
+				cur = parts[i]
+			} else {
+				cur = cur + "/" + parts[i]
+			}
+			dirs[cur] = struct{}{}
+		}
+	}
+	return uint64(len(dirs))
+}
+
+// stateEntriesCapacityUsage sums private state bytes/inodes from a scan.
+// policy.json is reported separately because its independent read-only backup
+// copy is written outside state/ and never restored into live state.
+func stateEntriesCapacityUsage(entries map[string]stateFileEntry) (stateBytes, stateInodes, policyBytes, policyInodes uint64) {
+	var rels []string
+	for rel, e := range entries {
+		if rel == policyRel {
+			if e.Size > 0 {
+				policyBytes = uint64(e.Size)
+			}
+			policyInodes = 1
+			continue
+		}
+		if e.Size > 0 {
+			stateBytes = saturatingAdd(stateBytes, uint64(e.Size))
+		}
+		rels = append(rels, rel)
+	}
+	stateInodes = uint64(len(rels)) + stateRelDirCount(rels)
+	return
+}
+
+// stateArchiveCapacityUsage sums bytes/inodes of non-policy files that a
+// rollback may write back into the live private state layout.
+func stateArchiveCapacityUsage(bdir *os.File, manifest map[string]string) (stateBytes, stateInodes uint64, err error) {
+	stateRoot, oerr := upgrade.OpenDirAt(bdir, "state")
+	if oerr != nil {
+		if errors.Is(oerr, syscall.ENOENT) {
+			return 0, 0, nil
+		}
+		return 0, 0, oerr
+	}
+	defer stateRoot.Close()
+	var rels []string
+	for rel := range manifest {
+		if strings.HasPrefix(rel, "__") || rel == policyRel {
+			continue
+		}
+		if len(rels) >= stateMaxTotalFiles {
+			return 0, 0, fmt.Errorf("%w: state manifest file count exceeds limit %d", ErrStateLimitExceeded, stateMaxTotalFiles)
+		}
+		b, rerr := readBackupStateFile(stateRoot, rel)
+		if rerr != nil {
+			return 0, 0, rerr
+		}
+		stateBytes = saturatingAdd(stateBytes, uint64(len(b)))
+		if stateBytes > stateMaxTotalBytes {
+			return 0, 0, fmt.Errorf("%w: archived state total bytes exceeds limit %d", ErrStateLimitExceeded, stateMaxTotalBytes)
+		}
+		rels = append(rels, rel)
+	}
+	stateInodes = uint64(len(rels)) + stateRelDirCount(rels)
+	return stateBytes, stateInodes, nil
+}
+
+// installCapacityDemands aggregates by target filesystem at preflight time:
+// old target backup copy + new payload + state backup + read-only policy copy +
+// rollback reserve (second target/state copy) + fixed metadata reserves.
+func installCapacityDemands(parentDir, effectiveData string, payloadLen, oldTargetSize int64, entries map[string]stateFileEntry) []capacityDemand {
+	if payloadLen < 0 {
+		payloadLen = 0
+	}
+	if oldTargetSize < 0 {
+		oldTargetSize = 0
+	}
+	stateBytes, stateInodes, policyBytes, policyInodes := stateEntriesCapacityUsage(entries)
+	oldBytes := uint64(oldTargetSize)
+	newBytes := uint64(payloadLen)
+	return []capacityDemand{
+		{Path: parentDir, Bytes: oldBytes, Inodes: 1},               // old artifact backup copy
+		{Path: parentDir, Bytes: oldBytes, Inodes: 1},               // rollback reserve: restore original target
+		{Path: parentDir, Bytes: newBytes, Inodes: 1},               // new target atomic temporary file
+		{Path: parentDir, Bytes: stateBytes, Inodes: stateInodes},   // private state backup archive
+		{Path: parentDir, Bytes: policyBytes, Inodes: policyInodes}, // independent read-only policy copy
+		{Path: parentDir, Bytes: capacityMetadataReserveBytes, Inodes: capacityMetadataReserveInodes},
+		{Path: effectiveData, Bytes: stateBytes, Inodes: stateInodes}, // rollback reserve: restore live state
+		{Path: effectiveData, Bytes: capacityDataReserveBytes, Inodes: capacityDataReserveInodes},
+	}
+}
+
+// rollbackCapacityDemands aggregates target restore + live private state
+// restore + fixed rollback reserve by shared st_dev.
+func rollbackCapacityDemands(parentDir, effectiveData string, targetBackupSize int64, stateBytes, stateInodes uint64) []capacityDemand {
+	if targetBackupSize < 0 {
+		targetBackupSize = 0
+	}
+	return []capacityDemand{
+		{Path: parentDir, Bytes: uint64(targetBackupSize), Inodes: 1},
+		{Path: parentDir, Bytes: capacityMetadataReserveBytes, Inodes: capacityMetadataReserveInodes},
+		{Path: effectiveData, Bytes: stateBytes, Inodes: stateInodes},
+		{Path: effectiveData, Bytes: capacityDataReserveBytes, Inodes: capacityDataReserveInodes},
+	}
+}
+
+func targetExistingSize(pdir *os.File, base string) (int64, error) {
+	var st syscall.Stat_t
+	if err := fstatatNoFollowLocal(int(pdir.Fd()), base, &st); err != nil {
+		if errors.Is(err, syscall.ENOENT) {
+			return 0, nil
+		}
+		return 0, err
+	}
+	if st.Mode&syscall.S_IFMT != syscall.S_IFREG || st.Nlink != 1 || st.Size < 0 {
+		return 0, fmt.Errorf("%w: existing target %s is unsafe", upgrade.ErrUnsafeFS, base)
+	}
+	return st.Size, nil
 }
 
 func collectPrivateStateFiles(dataDir string) ([]string, error) {

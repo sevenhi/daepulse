@@ -46,6 +46,7 @@ const (
 	permELF        uint32 = 0755
 	permInit       uint32 = 0755
 	permState      uint32 = 0600
+	permReadOnly   uint32 = 0400
 	permBackup     uint32 = 0700
 	permDir        uint32 = 0700
 	defaultDataDir        = "/etc/daepulse"
@@ -73,8 +74,9 @@ var fixedTargetPerms = map[string]uint32{
 }
 
 // privateStateRelPaths lists exact panel private state files backed up/restored.
-// Directory trees (quality/runs, telemetry/*, studio/route-*) are collected via
-// privateStateRelPathsGlob below. operations.json is NEVER included.
+// Directory trees (quality/runs, telemetry/*) are collected via
+// privateStateDirSpecs below. operations.json is NEVER included, and protected
+// dae/rule files are excluded by isForbiddenDaeOrRuleRel in the whitelist.
 var privateStateRelPaths = []string{
 	"state.json",
 	"audit.jsonl",
@@ -85,24 +87,20 @@ var privateStateRelPaths = []string{
 	filepath.Join("quality", "exit.key"),
 	filepath.Join("quality", "watch.json"),
 	filepath.Join("studio", "state.json"),
-	filepath.Join("studio", "rules.json"),
-	filepath.Join("studio", "previous.dae"),
-	filepath.Join("studio", "route-history.json"),
-	filepath.Join("studio", "route-pending.json"),
 	filepath.Join("telemetry", "config.json"),
 	filepath.Join("telemetry", "snapshots.jsonl"),
 }
 
 // privateStateDirSpecs collects all regular non-symlink files directly inside
-// state subdirectories (quality/runs/<id>.json, telemetry/* snapshots, studio
-// route-* files) without ever crossing symlinks.
+// state subdirectories (quality/runs/<id>.json and telemetry/* snapshots)
+// without ever crossing symlinks. dae configs/rule snapshots under studio
+// (rules.json, previous.dae, route-*, routing-*) are intentionally absent and
+// are strictly forbidden from backup/restore.
 var privateStateDirSpecs = []struct {
 	dir    string
 	prefix string
 }{
 	{filepath.Join("quality", "runs"), ""},
-	{filepath.Join("studio"), "route-"},
-	{filepath.Join("studio"), "routing-"},
 	{"telemetry", ""},
 }
 
@@ -246,12 +244,50 @@ func runFull(mode, target, src, backupDir, expectedSHA, confirm, rootPrefix, dat
 		return 64, fmt.Errorf("unsupported --mode %q", mode)
 	}
 
+	// Dual-layout conflict precheck is strictly read-only and runs BEFORE any
+	// lock-file, backup-dir, marker, state or target write.
+	var preScanEntries map[string]stateFileEntry
+	if mode == modeInstall || mode == modeRollback {
+		ents, serr := scanPrivateStateEntries(effectiveData)
+		if serr != nil {
+			return 1, serr
+		}
+		preScanEntries = ents
+	}
+
 	parentDir := filepath.Dir(effectiveTarget)
+	base := filepath.Base(effectiveTarget)
 	pdir, err := upgrade.OpenDirWalkNoFollow(parentDir, 0700, 0755)
 	if err != nil {
 		return 1, fmt.Errorf("open target dir safely: %w", err)
 	}
 	defer pdir.Close()
+
+	// Validate install payload and aggregate capacity by shared st_dev BEFORE
+	// any lock-file or backup-dir mutation (old artifact + new payload + state
+	// backup + read-only policy copy + rollback reserve bytes/inodes).
+	var installPayload []byte
+	var installSum string
+	if mode == modeInstall {
+		if src == "" {
+			return 64, errors.New("--src is required for install")
+		}
+		installPayload, _, _, err = readFileChecked(src)
+		if err != nil {
+			return 1, fmt.Errorf("read src: %w", err)
+		}
+		installSum = shaHex(installPayload)
+		if installSum != expectedSHA {
+			return 1, fmt.Errorf("src sha256 %s != expected %s", installSum, expectedSHA)
+		}
+		oldSize, oerr := targetExistingSize(pdir, base)
+		if oerr != nil {
+			return 1, fmt.Errorf("measure existing target before capacity preflight: %w", oerr)
+		}
+		if cerr := preflightCapacityDemands(installCapacityDemands(parentDir, effectiveData, int64(len(installPayload)), oldSize, preScanEntries)); cerr != nil {
+			return 1, fmt.Errorf("filesystem capacity preflight: %w", cerr)
+		}
+	}
 
 	// Acquire the shared maintenance flock BEFORE any backup dir creation, marker
 	// verification, target replacement or unlink. Lock busy -> non-zero fail-closed.
@@ -296,6 +332,22 @@ func runFull(mode, target, src, backupDir, expectedSHA, confirm, rootPrefix, dat
 			}
 		}
 	}()
+
+	if mode == modeInstall {
+		// Re-scan/re-measure under the maintenance lock before creating any
+		// backup directory to keep the st_dev aggregate accurate.
+		freshEntries, serr := scanPrivateStateEntries(effectiveData)
+		if serr != nil {
+			return 1, serr
+		}
+		oldSize, oerr := targetExistingSize(pdir, base)
+		if oerr != nil {
+			return 1, fmt.Errorf("measure existing target before capacity preflight: %w", oerr)
+		}
+		if cerr := preflightCapacityDemands(installCapacityDemands(parentDir, effectiveData, int64(len(installPayload)), oldSize, freshEntries)); cerr != nil {
+			return 1, fmt.Errorf("filesystem capacity preflight: %w", cerr)
+		}
+	}
 
 	// Generation-isolated backup root: <backup-root>/backups/<install_id>.
 	// Rollback is strictly read-only on backup directories: never MkdirAtDir or
@@ -395,22 +447,8 @@ func runFull(mode, target, src, backupDir, expectedSHA, confirm, rootPrefix, dat
 	}
 
 	if mode == modeInstall {
-		if src == "" {
-			return 64, errors.New("--src is required for install")
-		}
-		payload, _, _, err := readFileChecked(src)
-		if err != nil {
-			return 1, fmt.Errorf("read src: %w", err)
-		}
-		sum := shaHex(payload)
-		if sum != expectedSHA {
-			return 1, fmt.Errorf("src sha256 %s != expected %s", sum, expectedSHA)
-		}
-		// Fail closed before any backup/target writes if the destination
-		// filesystem lacks available blocks or inodes (Go Fstat/Fstatfs only).
-		if err := preflightFilesystemSpace([]string{effectiveData, parentDir}, uint64(len(payload))+uint64(1<<20), 512); err != nil {
-			return 1, fmt.Errorf("filesystem capacity preflight: %w", err)
-		}
+		payload := installPayload
+		sum := installSum
 		// Generation marker binds BOTH install_id and payload sha (canonical JSON).
 		marker, _ := json.Marshal(generationMarkerDoc{InstallID: installID, PayloadSHA: sum})
 		if existing, rerr := upgrade.ReadFileAtNoFollow(bdir, "generation.marker", 4096, uint32(os.Geteuid()), permState); rerr == nil {
@@ -516,7 +554,6 @@ func runFull(mode, target, src, backupDir, expectedSHA, confirm, rootPrefix, dat
 		if err := upgrade.FsyncDir(rootBdir); err != nil {
 			return 1, err
 		}
-		base := filepath.Base(effectiveTarget)
 		if err := upgrade.AtomicInstallAt(pdir, base, payload, wantPerm); err != nil {
 			return 1, fmt.Errorf("atomic install: %w", err)
 		}
@@ -615,7 +652,6 @@ func runFull(mode, target, src, backupDir, expectedSHA, confirm, rootPrefix, dat
 	if !ok {
 		return 1, fmt.Errorf("%w: missing __target__ in original manifest", ErrFingerprint)
 	}
-	base := filepath.Base(effectiveTarget)
 	markerBForRollback, rerr := upgrade.ReadFileAtNoFollow(bdir, "generation.marker", 4096, uint32(os.Geteuid()), permState)
 	mIDrb, markerSHA, perrMarker := parseGenerationMarker(markerBForRollback)
 	if rerr != nil || perrMarker != nil || mIDrb != installID || (!rollbackPendingSameID && markerSHA != act.PayloadSHA) {
@@ -753,8 +789,26 @@ func runFull(mode, target, src, backupDir, expectedSHA, confirm, rootPrefix, dat
 	if pberr != nil {
 		return 1, fmt.Errorf("capture policy before rollback: %w", pberr)
 	}
-	if cerr := preflightFilesystemSpace([]string{effectiveData, parentDir}, uint64(2<<20), uint64(len(origManifest))+128); cerr != nil {
+	stateRestoreBytes, stateRestoreInodes, uerr := stateArchiveCapacityUsage(bdir, origManifest)
+	if uerr != nil {
+		return 1, fmt.Errorf("measure rollback state capacity: %w", uerr)
+	}
+	var targetBackupSize int64
+	if origTarget != targetAbsentMark {
+		backupBytes, _, berr := upgrade.ReadFileAtNoFollowAnyUID(bdir, "target-"+origTarget, 64<<20)
+		if berr != nil {
+			return 1, fmt.Errorf("measure rollback target backup: %w", berr)
+		}
+		targetBackupSize = int64(len(backupBytes))
+	}
+	if cerr := preflightCapacityDemands(rollbackCapacityDemands(parentDir, effectiveData, targetBackupSize, stateRestoreBytes, stateRestoreInodes)); cerr != nil {
 		return 1, fmt.Errorf("rollback filesystem capacity preflight: %w", cerr)
+	}
+	// Read-only dual-layout migration preflight BEFORE any live write (including
+	// target restore): restoring a backup entry into a layout that differs from
+	// an existing same-name live entry must fail closed with zero mutations.
+	if err := preflightRestoreStateLayout(bdir, effectiveData); err != nil {
+		return 1, err
 	}
 	if origTarget == targetAbsentMark {
 		// Original target never existed: remove ONLY after verifying current
@@ -871,7 +925,7 @@ func readFileChecked(path string) ([]byte, uint32, uint32, error) {
 		return nil, 0, 0, err
 	}
 	defer dir.Close()
-	fd, err := syscall.Openat(int(dir.Fd()), filepath.Base(path), syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	fd, err := syscall.Openat(int(dir.Fd()), filepath.Base(path), syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, 0, 0, err
 	}
@@ -1338,6 +1392,10 @@ func verifyBackupArchiveIntegrity(bdir *os.File) error {
 	if _, err := readStateLayoutMetadata(bdir, manifest); err != nil {
 		return err
 	}
+	if len(manifest) > stateMaxTotalFiles {
+		return fmt.Errorf("%w: state archive file count %d exceeds limit %d", ErrStateLimitExceeded, len(manifest), stateMaxTotalFiles)
+	}
+	var totalBytes uint64
 	for rel, sum := range manifest {
 		if isReservedStateRel(rel) {
 			return fmt.Errorf("%w: reserved path %s in state archive manifest", ErrOpsExcluded, rel)
@@ -1352,11 +1410,18 @@ func verifyBackupArchiveIntegrity(bdir *os.File) error {
 		if err != nil || shaHex(b) != sum {
 			return fmt.Errorf("%w: archived state backup %s tampered", ErrFingerprint, rel)
 		}
+		totalBytes = saturatingAdd(totalBytes, uint64(len(b)))
+		if totalBytes > stateMaxTotalBytes {
+			return fmt.Errorf("%w: archived state total bytes exceeds limit %d", ErrStateLimitExceeded, stateMaxTotalBytes)
+		}
 	}
 	// Also verify no UNRECORDED files sit inside the backup state/ archive.
 	actual, err := collectArchiveStateFiles(stateRoot, "")
 	if err != nil {
 		return err
+	}
+	if len(actual) > stateMaxTotalFiles {
+		return fmt.Errorf("%w: archived state file count %d exceeds limit %d", ErrStateLimitExceeded, len(actual), stateMaxTotalFiles)
 	}
 	if len(actual) != len(manifest) {
 		return fmt.Errorf("%w: archived state file count %d != manifest count %d", ErrFingerprint, len(actual), len(manifest))
@@ -1365,6 +1430,9 @@ func verifyBackupArchiveIntegrity(bdir *os.File) error {
 		if _, ok := manifest[rel]; !ok {
 			return fmt.Errorf("%w: unrecorded file %s in state archive", ErrFingerprint, rel)
 		}
+	}
+	if err := verifyReadOnlyPolicyBackup(bdir); err != nil {
+		return err
 	}
 	return nil
 }
@@ -1411,7 +1479,7 @@ func backupPrivateState(bdir *os.File, dataDir string) (map[string]string, error
 	// Capture read-only policy evidence from the scanned entry (never archive
 	// or modify quality/policy.json).
 	var policyBefore policySnapshot
-	var policyEntry stateFileEntry
+	var policyBytes []byte
 	policyFound := false
 	if pe, ok := entries[policyRel]; ok {
 		pb, perr := readStateEntryChecked(pe)
@@ -1419,12 +1487,11 @@ func backupPrivateState(bdir *os.File, dataDir string) (map[string]string, error
 			return nil, fmt.Errorf("read policy evidence %s: %w", policyRel, perr)
 		}
 		policyBefore = policySnapshotFromEntry(pe, pb)
-		policyEntry = pe
+		policyBytes = pb
 		policyFound = true
 	} else {
 		policyBefore = policySnapshot{Present: false, Rel: policyRel}
 	}
-	_ = policyEntry
 	manifest := map[string]string{}
 	layouts := map[string]string{}
 	for _, rel := range sortedStateRels(entries) {
@@ -1488,9 +1555,18 @@ func backupPrivateState(bdir *os.File, dataDir string) (map[string]string, error
 	if err := upgrade.AtomicInstallAt(bdir, "state-manifest.json", raw, permState); err != nil {
 		return nil, err
 	}
-	if err := writePolicyEvidence(bdir, policyEvidence{
+	evidence := policyEvidence{
 		Schema: 1, Rel: policyRel, Boundary: "/etc/daepulse/data/quality/policy.json", Before: policyBefore,
-	}); err != nil {
+	}
+	if policyFound {
+		if err := writeReadOnlyPolicyBackup(bdir, policyBytes); err != nil {
+			return nil, err
+		}
+		evidence.BackupFile = policyBackupFile
+		evidence.BackupSHA256 = policyBefore.SHA256
+		evidence.BackupMode = permReadOnly
+	}
+	if err := writePolicyEvidence(bdir, evidence); err != nil {
 		return nil, err
 	}
 	return manifest, nil
@@ -1589,6 +1665,42 @@ func readSubdirFileChain(root *os.File, parts []string, maxBytes int64, perm uin
 	return readSubdirFileChain(next, parts[1:], maxBytes, perm)
 }
 
+// preflightRestoreStateLayout validates (read-only) that restoring the backup's
+// recorded state layouts cannot collide with same-name live state in the
+// opposite layout. It performs no writes and is called before target/state
+// mutation on rollback and E.1 compensation.
+func preflightRestoreStateLayout(bdir *os.File, dataDir string) error {
+	raw, err := upgrade.ReadFileAtNoFollow(bdir, "state-manifest.json", 16<<20, uint32(os.Geteuid()), permState)
+	if err != nil {
+		return fmt.Errorf("read state-manifest.json before restore preflight: %w", err)
+	}
+	manifest := map[string]string{}
+	if json.Unmarshal(raw, &manifest) != nil {
+		return ErrFingerprint
+	}
+	layouts, err := readStateLayoutMetadata(bdir, manifest)
+	if err != nil {
+		return err
+	}
+	liveEntries, err := scanPrivateStateEntries(dataDir)
+	if err != nil {
+		return err
+	}
+	for rel := range manifest {
+		if strings.HasPrefix(rel, "__") || isPolicyStateRel(rel) {
+			continue
+		}
+		if !isWhitelistedStateRel(rel) {
+			return fmt.Errorf("%w: %s", ErrStatePathOutOfBounds, rel)
+		}
+		layout := layouts[rel]
+		if live, exists := liveEntries[rel]; exists && live.Layout != layout {
+			return fmt.Errorf("%w: restoring %s to %s layout conflicts with live %s layout", ErrStateLayoutConflict, rel, layout, live.Layout)
+		}
+	}
+	return nil
+}
+
 func restorePrivateState(bdir *os.File, dataDir string) error {
 	// Open backup root state dir; missing backup state dir is fine for fresh install.
 	stateRoot, err := upgrade.OpenDirAt(bdir, "state")
@@ -1612,11 +1724,23 @@ func restorePrivateState(bdir *os.File, dataDir string) error {
 		return err
 	}
 	type restoreItem struct {
-		rel string
-		dst string
-		b   []byte
+		rel    string
+		layout string
+		dst    string
+		b      []byte
+	}
+	if len(manifest) > stateMaxTotalFiles {
+		return fmt.Errorf("%w: state manifest file count %d exceeds limit %d", ErrStateLimitExceeded, len(manifest), stateMaxTotalFiles)
+	}
+	// Read-only dual-layout precheck BEFORE any live state or target write:
+	// restoring into a layout that already has the same relative path in the
+	// opposite layout would create a conflicting dual-layout state.
+	liveEntries, lerr := scanPrivateStateEntries(dataDir)
+	if lerr != nil {
+		return lerr
 	}
 	var items []restoreItem
+	totalBytes := uint64(0)
 	// Prevalidate every manifest entry and read/verify the archive before any
 	// live state mutation. Policy entries (present only in legacy 0.4.0
 	// backups) are intentionally skipped and never overwritten/deleted.
@@ -1640,11 +1764,19 @@ func restorePrivateState(bdir *os.File, dataDir string) error {
 		if shaHex(b) != sum {
 			return fmt.Errorf("%w: backup manifest sha mismatch for %s", ErrFingerprint, rel)
 		}
-		dst, perr := stateLivePath(dataDir, layouts[rel], rel)
+		totalBytes = saturatingAdd(totalBytes, uint64(len(b)))
+		if totalBytes > stateMaxTotalBytes {
+			return fmt.Errorf("%w: restore state total bytes exceeds limit %d", ErrStateLimitExceeded, stateMaxTotalBytes)
+		}
+		layout := layouts[rel]
+		if live, exists := liveEntries[rel]; exists && live.Layout != layout {
+			return fmt.Errorf("%w: restoring %s to %s layout conflicts with live %s layout", ErrStateLayoutConflict, rel, layout, live.Layout)
+		}
+		dst, perr := stateLivePath(dataDir, layout, rel)
 		if perr != nil {
 			return perr
 		}
-		items = append(items, restoreItem{rel: rel, dst: dst, b: b})
+		items = append(items, restoreItem{rel: rel, layout: layout, dst: dst, b: b})
 	}
 	policyBefore, err := capturePolicySnapshot(dataDir)
 	if err != nil {
@@ -1674,12 +1806,15 @@ func readBackupStateFile(root *os.File, rel string) ([]byte, error) {
 	if len(parts) == 0 {
 		return nil, ErrUnsafePath
 	}
-	return readSubdirFileChain(root, parts, 16<<20, permState)
+	return readSubdirFileChain(root, parts, stateMaxFileBytes, permState)
 }
 
 // atomicWriteStatePath writes 0600 file via pinned dirfd chain, creating missing
 // private subdirectories 0700 as needed, then reopens to verify exact 0600 + sha.
 func atomicWriteStatePath(dst string, data []byte) error {
+	if len(data) > stateMaxFileBytes {
+		return fmt.Errorf("%w: state data size=%d exceeds per-file limit %d", ErrStateLimitExceeded, len(data), stateMaxFileBytes)
+	}
 	dirPath := filepath.Dir(dst)
 	base := filepath.Base(dst)
 	if base == opsFileName || base == maintLockName || base == "enablement.json" {

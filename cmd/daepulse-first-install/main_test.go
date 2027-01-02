@@ -50,14 +50,21 @@ func TestFirstInstallBackupInstallRollbackAtomic(t *testing.T) {
 		filepath.Join("quality", "watch.json"):         []byte(`["00:00-01:00"]`),
 		filepath.Join("quality", "runs", "r1.json"):    []byte(`{"id":"r1","score":42}`),
 		filepath.Join("quality", "runs", "index.json"): []byte(`{"runs":["r1"]}`),
-		filepath.Join("studio", "route-history.json"):  []byte(`{"routes":["r1"]}`),
-		filepath.Join("studio", "routing-9f2ac.json"):  []byte(`{"rule":"routing-snapshot"}`),
-		filepath.Join("studio", "route-snap-1.dae"):    []byte("route-snapshot-bytes"),
-		filepath.Join("studio", "previous.dae"):        []byte("previous-dae-config"),
 		filepath.Join("telemetry", "config.json"):      []byte(`{"enabled":true}`),
 		filepath.Join("telemetry", "snapshots.jsonl"):  []byte(`{"ts":1}` + "\n"),
 	}
 	for rel, body := range stateSeed {
+		writeStateFile(t, effectiveData, rel, body)
+	}
+	// Protected dae/rule files must never be backed up, archived, or restored.
+	protectedSeed := map[string][]byte{
+		filepath.Join("studio", "route-history.json"): []byte(`{"routes":["r1"]}`),
+		filepath.Join("studio", "routing-9f2ac.json"): []byte(`{"rule":"routing-snapshot"}`),
+		filepath.Join("studio", "route-snap-1.dae"):   []byte("route-snapshot-bytes"),
+		filepath.Join("studio", "previous.dae"):       []byte("previous-dae-config"),
+		filepath.Join("studio", "rules.json"):         []byte(`{"rules":[]}`),
+	}
+	for rel, body := range protectedSeed {
 		writeStateFile(t, effectiveData, rel, body)
 	}
 	opsDirPath := filepath.Join(effectiveData, "upgrade")
@@ -99,6 +106,19 @@ func TestFirstInstallBackupInstallRollbackAtomic(t *testing.T) {
 	if string(afterInstallOps) != string(origOps) {
 		t.Fatalf("install must not overwrite existing operations.json: %s", afterInstallOps)
 	}
+	defaultBdirPath := filepath.Join(usrBin, backupsRootName, "default")
+	defaultManifest := readJSONMap(t, filepath.Join(defaultBdirPath, "state-manifest.json"))
+	for rel := range protectedSeed {
+		if _, ok := defaultManifest[rel]; ok {
+			t.Fatalf("protected dae/rule file %s must never enter state manifest", rel)
+		}
+		if _, err := os.Lstat(filepath.Join(defaultBdirPath, "state", rel)); !errors.Is(err, syscall.ENOENT) {
+			t.Fatalf("protected dae/rule file %s must never be archived under state/: %v", rel, err)
+		}
+		if got := mustRead(t, filepath.Join(effectiveData, rel)); string(got) != string(protectedSeed[rel]) {
+			t.Fatalf("install mutated protected dae/rule file %s: %q", rel, got)
+		}
+	}
 
 	// Missing operations.json -> O_EXCL init seq=1; second init never resets higher seq.
 	if err := os.Remove(opsPath); err != nil {
@@ -134,6 +154,11 @@ func TestFirstInstallBackupInstallRollbackAtomic(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	for rel := range protectedSeed {
+		if err := os.WriteFile(filepath.Join(effectiveData, rel), []byte("MUTATED_PROTECTED"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if code, err := run(modeRollback, "/usr/bin/daepulse", "", "", oldSHA, "/usr/bin/daepulse", root); err != nil || code != 0 {
 		t.Fatalf("rollback failed: %d %v", code, err)
 	}
@@ -145,6 +170,11 @@ func TestFirstInstallBackupInstallRollbackAtomic(t *testing.T) {
 		fi, _ := os.Stat(filepath.Join(effectiveData, rel))
 		if fi.Mode().Perm() != 0600 {
 			t.Fatalf("restored %s mode must be 0600, got %o", rel, fi.Mode().Perm())
+		}
+	}
+	for rel := range protectedSeed {
+		if got := mustRead(t, filepath.Join(effectiveData, rel)); string(got) != "MUTATED_PROTECTED" {
+			t.Fatalf("rollback must NOT restore/overwrite protected dae/rule file %s: %q", rel, got)
 		}
 	}
 	if b, _ := os.ReadFile(opsPath); string(b) != string(origOps) {
@@ -362,7 +392,7 @@ func TestGenerationReentryNeverOverwritesOriginalAndRestoresOriginal(t *testing.
 	}
 	dataDir := "/etc/daepulse"
 	effData := filepath.Join(root, dataDir)
-	routingRel := filepath.Join("studio", "routing-ab12cd.json")
+	routingRel := filepath.Join("telemetry", "config.json")
 	routingBody := []byte(`{"route":"original-routing"}`)
 	writeStateFile(t, effData, routingRel, routingBody)
 
@@ -420,7 +450,7 @@ func TestGenerationReentryNeverOverwritesOriginalAndRestoresOriginal(t *testing.
 		t.Fatal(err)
 	}
 	// Tampered archived state file: retry must fail closed and not overwrite archive.
-	archState := filepath.Join(bdirPath, "state", "studio", "routing-ab12cd.json")
+	archState := filepath.Join(bdirPath, "state", "telemetry", "config.json")
 	savedArch := mustRead(t, archState)
 	if err := os.WriteFile(archState, []byte("TAMPERED_STATE"), 0600); err != nil {
 		t.Fatal(err)
@@ -481,8 +511,8 @@ func TestFirstInstallFDStabilityOverManyFilesAndLoops(t *testing.T) {
 		writeStateFile(t, dataDir, filepath.Join("quality", "runs", fmt.Sprintf("r%03d.json", i)), []byte(fmt.Sprintf(`{"i":%d}`, i)))
 	}
 	for i := 0; i < 30; i++ {
-		writeStateFile(t, dataDir, filepath.Join("studio", fmt.Sprintf("routing-%04x.json", i)), []byte(`{"r":1}`))
-		writeStateFile(t, dataDir, filepath.Join("studio", fmt.Sprintf("route-%04x.json", i)), []byte(`{"r":2}`))
+		writeStateFile(t, dataDir, filepath.Join("telemetry", fmt.Sprintf("extra-a-%04x.json", i)), []byte(`{"r":1}`))
+		writeStateFile(t, dataDir, filepath.Join("telemetry", fmt.Sprintf("extra-b-%04x.json", i)), []byte(`{"r":2}`))
 	}
 	writeStateFile(t, dataDir, "state.json", []byte(`{"ok":true}`))
 
@@ -628,7 +658,7 @@ func TestCorruptArchiveRollbackZeroLiveMutation(t *testing.T) {
 	}
 	dataDir := "/etc/daepulse"
 	effData := filepath.Join(root, dataDir)
-	routingRel := filepath.Join("studio", "routing-77aa.json")
+	routingRel := filepath.Join("telemetry", "config.json")
 	routingBody := []byte(`{"r":"orig"}`)
 	writeStateFile(t, effData, routingRel, routingBody)
 
@@ -663,7 +693,7 @@ func TestCorruptArchiveRollbackZeroLiveMutation(t *testing.T) {
 	beforeS := snapOf(liveState)
 
 	bdirPath := filepath.Join(usrBin, backupsRootName, instID)
-	archState := filepath.Join(bdirPath, "state", "studio", "routing-77aa.json")
+	archState := filepath.Join(bdirPath, "state", "telemetry", "config.json")
 	origArch := mustRead(t, archState)
 	// Case 1: tampered archived state file -> rollback fails before any write.
 	if err := os.WriteFile(archState, []byte("CORRUPT_ARCH_STATE"), 0600); err != nil {

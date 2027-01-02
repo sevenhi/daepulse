@@ -34,23 +34,22 @@
 
 以下清单基于 OpenWrt 部署脚本 `-data-dir /etc/daepulse`（`deploy/openwrt/daepulse.init`），其中 `DATA_DIR = /etc/daepulse`。备份/迁移时必须连同原子临时文件规则与权限一起保护，严禁把私有订阅 URI/密钥混入公开日志。
 
-### 4.1 面板私有本地状态（首装 D1 备份 → D3 切换后核对 → E 回退时必须完整恢复）
+私有状态同时支持两种布局：旧布局 `<DATA_DIR>/<rel>` 与面板数据布局 `<DATA_DIR>/data/<rel>`；同一规范相对键 `<rel>` 若同时存在于两种布局，扫描/备份/还原均在**任何写盘之前** fail-closed 拒绝；归档通过 `state-layout.json` 记录每个条目的来源布局，还原时只写回原布局，并在还原目标/状态前再次做双布局冲突预检。所有状态路径共用统一上限：单文件 ≤16MiB、总文件数 ≤1024、总字节 ≤64MiB；非普通文件（含 FIFO/设备节点）、硬链接、软链接及越界路径一律拒绝。
 
-| 路径（相对 `DATA_DIR` 或绝对路径） | 内容说明 | 权限要求 |
+### 4.1 面板私有本地状态（首装 D1 备份 → D3 切换后核对 → E 回退按原布局恢复；`policy.json` 为只读证据边界）
+
+| 路径（相对 `DATA_DIR` 或 `DATA_DIR/data` 的规范相对键，或绝对路径） | 内容说明 | 权限要求 |
 |---|---|---|
 | `state.json` | 面板初始化向导、认证模式、设备别名、dae API secret | 文件 0600，目录 0700 |
 | `audit.jsonl` | 审计操作日志（追加/压缩原子替换） | 0600 |
 | `subscriptions/sources.json` | 订阅源 URL（含 token）与拉取元数据 | 0600 |
 | `subscriptions/nodes_cache.json` | 解析后节点缓存（含节点地址/凭据） | 0600 |
-| `quality/policy.json` | 质量评测策略配置（含 `PublishMode`、`EvidenceGeneration`） | 0600 |
+| `quality/policy.json` | 质量评测策略配置（含 `PublishMode`、`EvidenceGeneration`）。**保护边界**：不进入 `state-manifest.json`/`state/` 归档，安装与回滚默认绝不覆盖/还原；备份时仅采集只读证据并另存独立 `0400` 只读副本 `policy-backup.json`（不回写 live） | live 文件 0600；备份只读副本 0400 |
 | `quality/scores.json` | 节点评分与历史窗口 | 0600 |
 | `quality/exit.key` | 质量报告历史绑定密钥（32 字节） | **0600** |
 | `quality/runs/index.json` 与 `quality/runs/<run_id>.json` | 质量评测运行索引与每次运行结果 | 0600 |
 | `quality/watch.json` | 受监控分组定时抽样时间槽配置（JSON `[]string`，`watch.go` 以 0600 权限读取，`Lstat` 拒绝组/其他权限位与 >4096 字节；抽样结果写内存 `m.watch` 并间接写 `scores.json`） | **0600**（`Perm()&0077==0`） |
 | `studio/state.json` | Studio 候选/发布状态 | 0600 |
-| `studio/rules.json` | 用户规则草稿/目录配置 | 0600 |
-| `studio/previous.dae`、`studio/route-history.json`、`studio/route-pending.json`、`studio/route-snap-<id>.dae`、`studio/routing-<sha>.json` | 路由发布快照、待提交与回退历史 | 0600 |
-| `studio/routing.lock` 与 `/etc/dae/.daepulse-routing.lock` | Studio 路由发布 flock 锁文件 | 0600 |
 | `telemetry/config.json`、`telemetry/snapshots.jsonl` | 遥测运行配置与本地指标快照 | 0600 |
 | `/etc/daepulse/upgrade/operations.json` | **新增固定路径**升级操作状态文件（`seq` 单调递增序号 + `phases`，严格 `DisallowUnknownFields`、防回退、目录 0700 逐级无软链接、文件 0600 `nlink==1`、dirfd 临时文件 fsync → `renameat` → 父目录 fsync；损坏/软链接/权限异常/序号倒退一律 fail-closed） | 目录 0700，文件 **0600** |
 | `/etc/daepulse/upgrade/.first-install.lock` | **首装/回退共享维护 flock 固定路径**（`daepulse-first-install` install 与 rollback 全程持有 `LOCK_EX|LOCK_NB`，锁忙立即非零 fail-closed；回滚模式绝不创建目录或锁文件，仅以 `O_RDONLY\|O_NOFOLLOW` 打开并校验 `S_IFREG`、`nlink==1`、`fstat` 与 `fstatat(AT_SYMLINK_NOFOLLOW)` 的 dev+ino 一致、`uid==0`（测试前缀下为当前 euid）、`mode&07777==0600`；生产 CLI 强制 `--data-dir=/etc/daepulse` 防止换路径绕过锁） | 目录 0700，文件 0600 |
@@ -58,6 +57,8 @@
 | 升级 vault（`upgrade-state.json`、`upgrade.lock`、`job-deadline`、`new-<job>`、`backup-<job>`、提交见证等） | 受管升级状态机持久状态与备份 vault（首装前若不存在则属全新状态） | 目录 0700，文件 0600 |
 
 注：`quality/watch.json` 在代码中由 `internal/quality/watch.go` 的 `watchLoop`（第 45-65 行）每分钟读取一次（`filepath.Join(m.store.Dir(), "watch.json")`，第 60 行；权限校验在第 24-28 行 `watchDueIn`）；生产代码只读该配置文件，由管理员/工具预先放置，首装备份脚本必须将其纳入私有状态备份与 E 回退恢复列表。面板禁用时 `operations.json` **不会在正常启动中被主动创建或写盘**。
+
+**明确不属于私有状态归档/还原范围且受保护**：`studio/rules.json`、`studio/previous.dae`、`studio/route-history.json`、`studio/route-pending.json`、`studio/route-snap-<id>.dae`、`studio/routing-<sha>.json`、`studio/routing.lock`、`/etc/dae/.daepulse-routing.lock`，以及任意 `*.dae` 与 `rules.json`。它们由 `dae`/Studio 管理；`daepulse-first-install` 白名单显式拒绝这些路径，安装与回滚绝不复制、归档、恢复或覆盖它们。
 
 ### 4.2 受保护项（D1/D3/E 全程绝不改动或必须原样保护）
 
@@ -89,19 +90,24 @@
 CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -o daepulse-first-install-linux-arm64 ./cmd/daepulse-first-install
 ```
 
-设备侧首装发布会物料目录必须恰含 Route O 最终 13 件（B 4 + X 4 + 离线回传 5：`release-manifest.json.sig`、`first-install-manifest.json`、`first-install-manifest.json.sig`、`recovery-auth.json`、`recovery-auth.json.sig`）以及同目录单独的确定性 `receipt.json`（不计入 13 件 Release 集合）；其中 `mt6000-first-install` 是固定调用 `/usr/bin/daepulse-release-tool verify-device-material-13` 的验证包装脚本，`daepulse-first-install-linux-arm64` 是同目录已校验静态 helper ELF。不再存在旧 `mt6000-material.sha256` 4 件签名清单形式。在设备受控终端上运行（`--target` 仅限固定白名单路径）：
+设备侧首装发布会物料目录必须恰含 Route O 最终 13 件（B 4 + X 4 + 离线回传 5：`release-manifest.json.sig`、`first-install-manifest.json`、`first-install-manifest.json.sig`、`recovery-auth.json`、`recovery-auth.json.sig`）以及同目录单独的确定性 `receipt.json`（不计入 13 件 Release 集合）；其中 `mt6000-first-install` 是固定调用 `/usr/bin/daepulse-release-tool verify-device-material-13` 的验证包装脚本，`daepulse-first-install-linux-arm64` 是同目录已校验静态 helper ELF。不再存在旧 `mt6000-material.sha256` 4 件签名清单形式。在设备受控终端上运行（`--target` 仅限固定白名单路径）。设备侧首跳固定为物料目录内的 `./mt6000-first-install`（与 `ops/mt6000-first-install` 同源的包装脚本）：它在 `exec` 前固定调用 `/usr/bin/daepulse-release-tool verify-device-material-13 "$HERE"` 离线核验精确 13 件 + `receipt.json`，全部通过后才 `exec` 同目录已校验的 `daepulse-first-install-linux-arm64`；不接受任何环境变量覆盖（`--verify-only` 仅用于测试/CI）。以下命令均在已通过核验的物料目录内执行：
 
 ```sh
 # D1 前：只读检查当前面板二进制与目标（inspect/verify 绝不写盘）
-./ops/mt6000-first-install --mode=inspect --target=/usr/bin/daepulse
+./mt6000-first-install --mode=inspect --target=/usr/bin/daepulse
 
 # D1/D3 安装（必须显式给出与目标完全一致的确认参数 + 预期 sha256 + 批次 install_id）：
-# 备份按 <target-dir>/backups/<install_id>/ 隔离代次（0700，双 fsync，state-manifest.json 记录每个私有状态文件指纹），
-# 私有状态涵盖 state.json、audit.jsonl、subscriptions/*、quality/{policy,scores,exit.key,watch}.json、
-# quality/runs/*、studio/{state,rules}.json、studio/previous.dae、studio/route-*、telemetry/*（绝不包含 operations.json）；
+# 备份按 <target-dir>/backups/<install_id>/ 隔离代次（0700，双 fsync，state-manifest.json 记录每个私有状态文件指纹，
+# state-layout.json 记录每个条目来源布局）；
+# 支持 <DATA_DIR>/ 与 <DATA_DIR>/data/ 双布局，同一相对键双布局冲突在任何写盘前 fail-closed，还原前同样先做冲突预检；
+# 私有状态归档涵盖 state.json、audit.jsonl、subscriptions/*、quality/{scores,exit.key,watch}.json、
+# quality/runs/*、studio/state.json、telemetry/*（绝不包含 operations.json）；
+# quality/policy.json 为只读证据边界：不进入 state-manifest/还原，安装/回滚默认不覆盖，原件另存独立 0400 只读副本 policy-backup.json；
+# dae/规则文件（任意 *.dae、rules.json、studio/route-*、studio/routing-* 等）严禁备份/恢复/覆盖；
+# 统一状态上限：单文件 16MiB、总文件数 1024、总字节 64MiB；容量预检按共享 st_dev 聚合旧制品+私有状态+回滚保留的字节与 inode；
 # 所有权限修改均在已打开 FD 上 fchmod（绝不先 os.Chmod 跟随软链）；
 # operations.json 高水位首装仅在不存在时于 operations.lock flock 内 O_EXCL 创建（绝不重置并发已写入的更高 seq）。
-./ops/mt6000-first-install \
+./mt6000-first-install \
   --mode=install \
   --target=/usr/bin/daepulse \
   --src=<PKG_DIR>/payload/daepulse \
@@ -110,11 +116,11 @@ CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -o daepulse-first-insta
   --confirm-target=/usr/bin/daepulse
 
 # D3 核验（只读）：
-./ops/mt6000-first-install --mode=verify --target=/usr/bin/daepulse --expected-sha256=<NEW_BIN_SHA256_HEX>
+./mt6000-first-install --mode=verify --target=/usr/bin/daepulse --expected-sha256=<NEW_BIN_SHA256_HEX>
 
 # E 回退（只读同一 install_id 代次备份目录并直接 renameat 还原，绝不调用 /usr/libexec/daepulse-upgrader，
 # 回滚前后校验目标/私有状态指纹与 operations.json 不变，任何指纹意外变化均非零硬拒）：
-./ops/mt6000-first-install \
+./mt6000-first-install \
   --mode=rollback \
   --target=/usr/bin/daepulse \
   --install-id=<INSTALL_ID> \
@@ -122,4 +128,4 @@ CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -o daepulse-first-insta
   --confirm-target=/usr/bin/daepulse
 ```
 
-回退完成后按 procd 正常重启并观察 `ubus call service list` 状态；若任何一步哈希或权限校验失败，立即停止人工介入，不自动重试或覆盖。
+回退完成后按 procd 正常重启并观察 `ubus call service list` 状态。清理契约：任何一步哈希、权限、容量、布局冲突或指纹校验失败均 fail-closed，立即停止并保留现场；绝不自动重试、自动覆盖、自动删除备份目录/`policy-backup.json` 只读副本/`pending-generation.json`/锁文件，也绝不自动恢复或回写 `quality/policy.json`；仅在人工核验并完成显式批准的独立运维处置后，才可按受控流程手动清理。

@@ -146,6 +146,12 @@ func TestManagedBusinessRoutesStrictSuccessShapes(t *testing.T) {
 		{"numeric disk_free_bytes", reply{Code: 200, Body: overview}, reply{Code: 200, Body: []byte(strings.Replace(strictComponentJSON("daepulse"), `"disk_free_bytes":null`, `"disk_free_bytes":4096`, 1))}},
 		{"auth 401 both", auth, auth},
 		{"overview 200 updates 401", reply{Code: 200, Body: overview}, auth},
+		// Real server.handleOverview emits dae_version=engine.version (may be empty or nil)
+		// and api=ver["api"] (real dae /api/version object). Both must be accepted.
+		{"real sample empty dae_version", reply{Code: 200, Body: []byte(strings.Replace(strictOverviewSuccessJSON(), `"dae_version":"2026.12.05"`, `"dae_version":""`, 1))}, reply{Code: 200, Body: updates}},
+		{"real sample null dae_version", reply{Code: 200, Body: []byte(strings.Replace(strictOverviewSuccessJSON(), `"dae_version":"2026.12.05"`, `"dae_version":null`, 1))}, reply{Code: 200, Body: updates}},
+		{"real sample object api", reply{Code: 200, Body: []byte(strings.Replace(strictOverviewSuccessJSON(), `"api":null`, `"api":{"version":"2026.12.05","calls":1}`, 1))}, reply{Code: 200, Body: updates}},
+		{"real sample empty dae_version object api", reply{Code: 200, Body: []byte(strings.NewReplacer(`"dae_version":"2026.12.05"`, `"dae_version":""`, `"api":null`, `"api":{"version":""}`).Replace(strictOverviewSuccessJSON()))}, reply{Code: 200, Body: updates}},
 	}
 	// Ensure the numeric disk_free_bytes fixture also has a valid top-level object.
 	accept[2].up = reply{Code: 200, Body: []byte(strings.Replace(strictUpdatesSuccessJSON(), `"disk_free_bytes":null`, `"disk_free_bytes":4096`, 2))}
@@ -171,9 +177,11 @@ func TestManagedBusinessRoutesStrictSuccessShapes(t *testing.T) {
 		"wrong connected type":            strings.Replace(strictOverviewSuccessJSON(), `"connected":true`, `"connected":"true"`, 1),
 		"wrong telemetry type":            strings.Replace(strictOverviewSuccessJSON(), `"telemetry_enabled":false`, `"telemetry_enabled":"no"`, 1),
 		"missing dae_version":             strings.Replace(strictOverviewSuccessJSON(), `"dae_version":"2026.12.05",`, ``, 1),
-		"null dae_version":                strings.Replace(strictOverviewSuccessJSON(), `"dae_version":"2026.12.05"`, `"dae_version":null`, 1),
+		"wrong dae_version type":          strings.Replace(strictOverviewSuccessJSON(), `"dae_version":"2026.12.05"`, `"dae_version":2026`, 1),
 		"missing api key":                 strings.Replace(strictOverviewSuccessJSON(), `"api":null,`, ``, 1),
 		"wrong api type":                  strings.Replace(strictOverviewSuccessJSON(), `"api":null`, `"api":42`, 1),
+		"api bool type":                   strings.Replace(strictOverviewSuccessJSON(), `"api":null`, `"api":false`, 1),
+		"api array type":                  strings.Replace(strictOverviewSuccessJSON(), `"api":null`, `"api":[]`, 1),
 		"runtime wrong type":              strings.Replace(strictOverviewSuccessJSON(), `"runtime":{"state":"running"}`, `"runtime":[]`, 1),
 		"runtime missing state":           strings.Replace(strictOverviewSuccessJSON(), `"runtime":{"state":"running"}`, `"runtime":{}`, 1),
 		"null memory":                     strings.Replace(strictOverviewSuccessJSON(), `"memory":{"rss_bytes":0}`, `"memory":null`, 1),
@@ -291,5 +299,90 @@ func TestDecodeStrictJSONRejectsDuplicateAndTrailing(t *testing.T) {
 	}
 	if _, err := decodeStrictJSON([]byte(`{"a":1}   `)); err != nil {
 		t.Fatalf("trailing whitespace must be accepted: %v", err)
+	}
+}
+
+func TestInitTokenParsingNoSubstringAcceptance(t *testing.T) {
+	base := t.TempDir()
+	_ = os.Chmod(base, 0700)
+	cfgP := filepath.Join(base, "config.yaml")
+	if err := os.WriteFile(cfgP, []byte("server:\n  host: 127.0.0.1\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	writeInit := func(name, body string) string {
+		return writeTempFile(t, base, name, body)
+	}
+	// Exact token inspection: "-addrs"/"-data-dirs" and commented flags must not
+	// satisfy checks that previously used raw substring matching.
+	spoof := writeInit("init-spoof-flags.sh", "#!/bin/sh\n# -addr -data-dir\nprocd_set_param command \"$BIN\" -addrs 1.2.3.4 -data-dirs /tmp\n")
+	e := &prodRecoverEnv{initScript: spoof, configPath: cfgP, dataDir: "/etc/daepulse"}
+	if err := e.ensureInitForwardsConfigArgs(); err == nil {
+		t.Fatal("substring-only flags in comment/args must not satisfy exact -addr/-data-dir forwarding")
+	}
+	toks, err := parseInitCommandTokens(spoof)
+	if err != nil {
+		t.Fatalf("parse spoof tokens: %v", err)
+	}
+	if len(toks) == 0 {
+		t.Fatal("expected parsed command tokens")
+	}
+	exact := writeInit("init-exact-flags.sh", "#!/bin/sh\nprocd_set_param command \"$BIN\" -addr 1.2.3.4 -data-dir /etc/daepulse\n")
+	if err := (&prodRecoverEnv{initScript: exact}).ensureInitForwardsConfigArgs(); err != nil {
+		t.Fatalf("exact -addr/-data-dir must pass: %v", err)
+	}
+	// Form B panel args classification must use exact tokens, not substrings.
+	formB := writeInit("init-formb.sh", "#!/bin/sh\nCONF="+cfgP+"\nprocd_set_param command \"$PROG\" -config \"$CONF\" -addrs\n")
+	if got := e.procdPanelCommandArgsForInit(formB); strings.Join(got, " ") != "-config "+cfgP {
+		t.Fatalf("substring -addrs must not be treated as Form A -addr; got %v", got)
+	}
+	// Comment mentioning -addr must not flip Form B to Form A.
+	formBComment := writeInit("init-formb-comment.sh", "#!/bin/sh\n# -addr 0.0.0.0:8765\nCONF="+cfgP+"\nprocd_set_param command \"$PROG\" -config \"$CONF\"\n")
+	if got := e.procdPanelCommandArgsForInit(formBComment); strings.Join(got, " ") != "-config "+cfgP {
+		t.Fatalf("comment -addr must not be treated as Form A; got %v", got)
+	}
+	// Malformed quote / multiple command lines fail closed in token parser.
+	malformed := writeInit("init-malformed.sh", "#!/bin/sh\nprocd_set_param command \"$PROG\" -config \"$CONF'\n")
+	if _, err := parseInitCommandTokens(malformed); err == nil {
+		t.Fatal("malformed quote must fail token parsing")
+	}
+	multi := writeInit("init-multi.sh", "#!/bin/sh\nprocd_set_param command \"$PROG\" -config \"$CONF\"\nprocd_set_param command \"$PROG\" -config \"$CONF\"\n")
+	if _, err := parseInitCommandTokens(multi); err == nil {
+		t.Fatal("multiple procd command lines must fail token parsing")
+	}
+}
+
+func TestManagedBusinessRoutesFailClosedNoHandoffOrError(t *testing.T) {
+	overview := []byte(strictOverviewSuccessJSON())
+	updates := []byte(strictUpdatesSuccessJSON())
+	cases := []struct {
+		name string
+		ov   reply
+		up   reply
+	}{
+		{"both 200 empty objects (no business payload, no error)", reply{Code: 200, Body: []byte(`{}`)}, reply{Code: 200, Body: []byte(`{}`)}},
+		{"both 200 error_code null (no error text)", reply{Code: 200, Body: []byte(`{"error_code":null}`)}, reply{Code: 200, Body: []byte(`{"error_code":null}`)}},
+		{"both 200 error null only", reply{Code: 200, Body: []byte(`{"error":null}`)}, reply{Code: 200, Body: []byte(`{"error":null}`)}},
+		{"overview 200 empty updates 200 valid", reply{Code: 200, Body: []byte(`{}`)}, reply{Code: 200, Body: updates}},
+		{"overview 200 valid updates 200 empty", reply{Code: 200, Body: overview}, reply{Code: 200, Body: []byte(`{}`)}},
+		{"degraded overview missing error allowed through", reply{Code: 200, Body: []byte(strings.Replace(strictOverviewDegradedJSON(), `"error":"dae unavailable",`, ``, 1))}, reply{Code: 200, Body: updates}},
+		{"overview 404 updates 404", reply{Code: 404, Body: []byte(`{"detail":"not found"}`)}, reply{Code: 404, Body: []byte(`{"detail":"not found"}`)}},
+		{"overview 204 updates 200", reply{Code: 204}, reply{Code: 200, Body: updates}},
+	}
+	for _, tc := range cases {
+		env := &prodRecoverEnv{httpProbe: func(path string) reply {
+			if path == "/api/overview" {
+				return tc.ov
+			}
+			return tc.up
+		}}
+		if managedBusinessRoutesNormal(env) {
+			t.Fatalf("%s: must fail closed, got accepted", tc.name)
+		}
+	}
+	// Handoff success requires the normal payload on BOTH probe paths, not merely
+	// a non-error status: a probe returning nil/error must fail.
+	env := &prodRecoverEnv{httpProbe: func(path string) reply { return reply{Code: 200, Body: nil} }}
+	if managedBusinessRoutesNormal(env) {
+		t.Fatal("200 with no body/no error must not be accepted")
 	}
 }
