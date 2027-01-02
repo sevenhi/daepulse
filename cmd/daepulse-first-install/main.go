@@ -22,6 +22,7 @@ import (
 	"sort"
 	"strings"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"github.com/sevenhi/daepulse/internal/upgrade"
@@ -1153,10 +1154,12 @@ func readActiveGeneration(rootBdir *os.File) (generationPointerDoc, bool, error)
 // prefixedPath(rootClean, "/etc/daepulse/upgrade/.first-install.lock").
 // Because the lock path depends ONLY on rootClean (never on effectiveData /
 // caller-supplied dataDir), swapping --data-dir cannot bypass serialization.
-// Rollback never creates dirs/lock files and opens the lock O_RDONLY|O_NOFOLLOW
-// with strict inode verification (regular, nlink==1, dev+ino matches fstatat
-// AT_SYMLINK_NOFOLLOW, uid==0 or test euid, mode&07777==0600). Install opens with
-// O_RDWR|O_CREAT|O_NOFOLLOW 0600 and applies the same identity checks.
+// Rollback never creates dirs/lock files and opens the lock read-only via the
+// confined openat2 lock helper (O_NONBLOCK/O_NOFOLLOW, never O_CREAT) with
+// strict inode verification (regular, nlink==1, dev+ino matches fstatat
+// AT_SYMLINK_NOFOLLOW, uid==0 or test euid, mode&07777==0600). Install opens via
+// O_CREAT|O_EXCL 0600 (EEXIST -> non-creating Mode=0 reopen) and applies the
+// same identity checks plus bounded non-blocking flock/reopen verification.
 func acquireMaintenanceLock(rootClean, effectiveData, mode string) (func(), error) {
 	_ = effectiveData
 	lockDirPath := prefixedPath(rootClean, "/etc/daepulse") + "/" + opsRelativeDir
@@ -1175,18 +1178,17 @@ func acquireMaintenanceLock(rootClean, effectiveData, mode string) (func(), erro
 	if err != nil {
 		return nil, err
 	}
-	flags := syscall.O_RDWR | syscall.O_NOFOLLOW | syscall.O_NONBLOCK | syscall.O_CLOEXEC
+	var lf *os.File
 	if mode == modeRollback {
-		flags = syscall.O_RDONLY | syscall.O_NOFOLLOW | syscall.O_NONBLOCK | syscall.O_CLOEXEC
+		lf, err = upgrade.OpenConfinedLockAt(dir, maintLockName, false, false)
 	} else {
-		flags |= syscall.O_CREAT
+		lf, err = upgrade.OpenConfinedLockAt(dir, maintLockName, true, true)
 	}
-	lfd, err := syscall.Openat(int(dir.Fd()), maintLockName, flags, 0600)
 	if err != nil {
 		_ = dir.Close()
 		return nil, fmt.Errorf("open maintenance lock inode (rollback never creates): %w", err)
 	}
-	lf := os.NewFile(uintptr(lfd), maintLockName)
+	lfd := int(lf.Fd())
 	// Verify inode attributes and fstat vs fstatat(AT_SYMLINK_NOFOLLOW) identity.
 	var fst, lst syscall.Stat_t
 	if err := syscall.Fstat(lfd, &fst); err != nil {
@@ -1202,11 +1204,18 @@ func acquireMaintenanceLock(rootClean, effectiveData, mode string) (func(), erro
 		_ = dir.Close()
 		return nil, errors.New("maintenance lock inode attribute/identity check failed")
 	}
-	_ = dir.Close()
 	if err := syscall.Flock(lfd, syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		_ = lf.Close()
+		_ = dir.Close()
 		return nil, fmt.Errorf("maintenance flock held by another process: %w", err)
 	}
+	if err := upgrade.VerifyReopenedIdentityAt(dir, maintLockName, lf, wantUID, 0600); err != nil {
+		_ = syscall.Flock(lfd, syscall.LOCK_UN)
+		_ = lf.Close()
+		_ = dir.Close()
+		return nil, errors.New("maintenance lock inode changed after flock")
+	}
+	_ = dir.Close()
 	return func() {
 		_ = syscall.Flock(lfd, syscall.LOCK_UN)
 		_ = lf.Close()
@@ -1873,16 +1882,33 @@ func ensureFirstInstallOpsHighWater(dataDir string, uid uint32) error {
 	}
 	defer dir.Close()
 
-	lfd, err := syscall.Openat(int(dir.Fd()), "operations.lock", syscall.O_RDWR|syscall.O_CREAT|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0600)
+	lf, err := upgrade.OpenConfinedLockAt(dir, "operations.lock", true, true)
 	if err != nil {
 		return err
 	}
-	lf := os.NewFile(uintptr(lfd), "operations.lock")
 	defer lf.Close()
-	if err := syscall.Flock(lfd, syscall.LOCK_EX); err != nil {
+	if err := upgrade.ValidateConfinedLockFile(lf, uid, 0600); err != nil {
 		return err
 	}
+	lfd := int(lf.Fd())
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		err := syscall.Flock(lfd, syscall.LOCK_EX|syscall.LOCK_NB)
+		if err == nil {
+			break
+		}
+		if err != syscall.EWOULDBLOCK && err != syscall.EAGAIN && err != syscall.EINTR {
+			return err
+		}
+		if !time.Now().Before(deadline) {
+			return errors.New("operations.lock timeout initializing first-install high-water")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 	defer syscall.Flock(lfd, syscall.LOCK_UN)
+	if err := upgrade.VerifyReopenedIdentityAt(dir, "operations.lock", lf, uid, 0600); err != nil {
+		return err
+	}
 
 	existing, rerr := upgrade.ReadFileAtNoFollow(dir, opsFileName, 64<<10, uid, 0600)
 	if rerr == nil {

@@ -147,13 +147,13 @@ func (s *ProductionOpsStore) lockOpsFile(how int) (*os.File, error) {
 // bounded backoff until timeout. Returns ErrOpsLockTimeout on deadline instead
 // of blocking forever in kernel flock.
 func (s *ProductionOpsStore) lockOpsFileTimeout(how int, timeout time.Duration) (*os.File, error) {
-	fd, err := syscall.Openat(int(s.dir.Fd()), productionOpsLockName, syscall.O_RDWR|syscall.O_CREAT|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0600)
+	f, err := upgrade.OpenConfinedLockAt(s.dir, productionOpsLockName, true, true)
 	if err != nil {
 		return nil, err
 	}
-	f := os.NewFile(uintptr(fd), productionOpsLockName)
+	fd := int(f.Fd())
 	var st syscall.Stat_t
-	if syscall.Fstat(fd, &st) != nil || st.Mode&syscall.S_IFMT != syscall.S_IFREG || st.Nlink != 1 || uint32(st.Uid) != s.uid || st.Mode&0777 != 0600 {
+	if syscall.Fstat(fd, &st) != nil || st.Mode&syscall.S_IFMT != syscall.S_IFREG || st.Nlink != 1 || uint32(st.Uid) != s.uid || st.Mode&07777 != 0600 {
 		f.Close()
 		return nil, ErrOpsCorrupt
 	}
@@ -164,6 +164,10 @@ func (s *ProductionOpsStore) lockOpsFileTimeout(how int, timeout time.Duration) 
 	for {
 		err := syscall.Flock(fd, how|syscall.LOCK_NB)
 		if err == nil {
+			if verr := upgrade.VerifyReopenedIdentityAt(s.dir, productionOpsLockName, f, s.uid, 0600); verr != nil {
+				f.Close()
+				return nil, ErrOpsCorrupt
+			}
 			return f, nil
 		}
 		if err != syscall.EWOULDBLOCK && err != syscall.EAGAIN && err != syscall.EINTR {

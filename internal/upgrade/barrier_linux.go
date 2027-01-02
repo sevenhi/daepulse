@@ -62,58 +62,26 @@ func InspectVaultDirReadOnly(dir *os.File) VaultPhaseProbe {
 }
 
 func probeVaultPhaseReadOnlyOpts(vaultDir string, checkParentPerms bool) (VaultPhaseProbe, error) {
+	_ = checkParentPerms
 	clean := filepath.Clean(vaultDir)
 	if !filepath.IsAbs(clean) {
 		return VaultPhaseProbe{Allowed: false, Reason: "vault path not absolute"}, ErrUnsafeFS
 	}
-	curFD, err := syscall.Open("/", syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	dir, err := openConfinedDirStrict(clean)
 	if err != nil {
-		return VaultPhaseProbe{Allowed: false, Reason: "open root failed"}, err
+		if errors.Is(err, syscall.ENOENT) {
+			return VaultPhaseProbe{Exists: false, Allowed: true, Phase: "absent"}, nil
+		}
+		return VaultPhaseProbe{Allowed: false, Reason: "openat failed"}, err
 	}
-	// Single owner model: curFD is closed exactly once on exit unless ownership
-	// was transferred to dir (whose Close closes it once).
-	owned := true
-	defer func() {
-		if owned {
-			_ = syscall.Close(curFD)
-		}
-	}()
-	parts := strings.Split(strings.TrimPrefix(clean, "/"), "/")
-	lastIdx := -1
-	for i, p := range parts {
-		if p != "" {
-			lastIdx = i
-		}
-	}
-	for idx, part := range parts {
-		if part == "" {
-			continue
-		}
-		next, oerr := syscall.Openat(curFD, part, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
-		if oerr != nil {
-			if errors.Is(oerr, syscall.ENOENT) {
-				return VaultPhaseProbe{Exists: false, Allowed: true, Phase: "absent"}, nil
-			}
-			return VaultPhaseProbe{Allowed: false, Reason: "openat failed"}, oerr
-		}
-		_ = syscall.Close(curFD)
-		curFD = next
-		var st syscall.Stat_t
-		if syscall.Fstat(curFD, &st) != nil {
-			return VaultPhaseProbe{Exists: true, Allowed: false, Reason: "fstat failed"}, ErrUnsafeFS
-		}
-		uid := uint32(st.Uid)
-		if idx == lastIdx {
-			if uid != uint32(os.Geteuid()) || st.Mode&0777 != 0700 {
-				return VaultPhaseProbe{Exists: true, Allowed: false, Reason: "vault dir mode/uid mismatch"}, ErrUnsafeFS
-			}
-		} else if (uid != 0 && uid != uint32(os.Geteuid())) || (st.Mode&0022 != 0 && st.Mode&syscall.S_ISVTX == 0) {
-			return VaultPhaseProbe{Exists: true, Allowed: false, Reason: "untrusted ancestor dir"}, ErrUnsafeFS
-		}
-	}
-	owned = false
-	dir := os.NewFile(uintptr(curFD), vaultDir)
 	defer dir.Close()
+	var st syscall.Stat_t
+	if syscall.Fstat(int(dir.Fd()), &st) != nil {
+		return VaultPhaseProbe{Exists: true, Allowed: false, Reason: "fstat failed"}, ErrUnsafeFS
+	}
+	if uint32(st.Uid) != uint32(os.Geteuid()) || st.Mode&0777 != 0700 {
+		return VaultPhaseProbe{Exists: true, Allowed: false, Reason: "vault dir mode/uid mismatch"}, ErrUnsafeFS
+	}
 	return inspectVaultReadOnlyWithKeys(dir, productionKeys()), nil
 }
 
@@ -135,15 +103,16 @@ func inspectVaultReadOnlyWithKeys(dir *os.File, keys []ed25519.PublicKey) VaultP
 		return fail("", "vault ownership/mode mismatch")
 	}
 
-	// 1. Open existing lock file read-only (never O_CREAT, never O_WRONLY).
-	lfd, err := syscall.Openat(int(dir.Fd()), lockName, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	// 1. Open existing lock file read-only (never O_CREAT, never O_WRONLY) via
+	// confined openat2 with O_NONBLOCK so a FIFO at the lock name cannot block.
+	lf, err := OpenConfinedLockAt(dir, lockName, false, false)
 	if err != nil {
 		return fail("", "lock open ro failed")
 	}
-	lf := os.NewFile(uintptr(lfd), lockName)
 	defer lf.Close()
+	lfd := int(lf.Fd())
 	var lst syscall.Stat_t
-	if syscall.Fstat(lfd, &lst) != nil || lst.Mode&syscall.S_IFMT != syscall.S_IFREG || lst.Nlink != 1 || uint32(lst.Uid) != uid || lst.Mode&0777 != 0600 {
+	if syscall.Fstat(lfd, &lst) != nil || lst.Mode&syscall.S_IFMT != syscall.S_IFREG || lst.Nlink != 1 || uint32(lst.Uid) != uid || lst.Mode&07777 != 0600 {
 		return fail("", "lock file unsafe")
 	}
 
@@ -159,6 +128,9 @@ func inspectVaultReadOnlyWithKeys(dir *os.File, keys []ed25519.PublicKey) VaultP
 		if !errors.Is(lockErr, syscall.EWOULDBLOCK) && !errors.Is(lockErr, syscall.EAGAIN) {
 			return fail("", "flock LOCK_SH failed non-contention")
 		}
+	}
+	if verr := VerifyReopenedIdentityAt(dir, lockName, lf, uid, 0600); verr != nil {
+		return fail("", "lock identity changed after flock")
 	}
 	if locked {
 		defer func() { _ = syscall.Flock(lfd, syscall.LOCK_UN) }()
@@ -316,9 +288,15 @@ func inspectVaultReadOnlyWithKeys(dir *os.File, keys []ed25519.PublicKey) VaultP
 }
 
 func statAtRO(dir *os.File, name string, perm uint32, uid uint32) (int, fileID, error) {
-	var st syscall.Stat_t
-	if err := vmFstatat(int(dir.Fd()), name, &st); err != nil {
+	fd, err := openConfinedEntryFD(int(dir.Fd()), name, syscall.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
 		return 0, fileID{}, err
+	}
+	var st syscall.Stat_t
+	ferr := syscall.Fstat(fd, &st)
+	_ = syscall.Close(fd)
+	if ferr != nil {
+		return 0, fileID{}, ferr
 	}
 	if st.Mode&syscall.S_IFMT != syscall.S_IFREG || st.Nlink != 1 || uint32(st.Uid) != uid || st.Mode&0777 != perm {
 		return 0, fileID{}, ErrUnsafeFS
@@ -327,7 +305,7 @@ func statAtRO(dir *os.File, name string, perm uint32, uid uint32) (int, fileID, 
 }
 
 func readAtROFull(dir *os.File, name string, perm uint32, uid uint32) ([]byte, fileID, error) {
-	fd, err := syscall.Openat(int(dir.Fd()), name, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	fd, err := openConfinedEntryFD(int(dir.Fd()), name, syscall.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, fileID{}, err
 	}
@@ -352,7 +330,7 @@ func readAtROFull(dir *os.File, name string, perm uint32, uid uint32) ([]byte, f
 // hashing), then returns the buffer ONLY for the manifest/signature check which
 // itself enforces exact size + sha256 match against p.SHA.
 func readPanelBounded(dir *os.File, name string, perm uint32, uid uint32) ([]byte, string, error) {
-	fd, err := syscall.Openat(int(dir.Fd()), name, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	fd, err := openConfinedEntryFD(int(dir.Fd()), name, syscall.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, "", err
 	}

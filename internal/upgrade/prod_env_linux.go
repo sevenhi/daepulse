@@ -1675,7 +1675,7 @@ func (e *prodRecoverEnv) start(p proof, id fileID) bool {
 		return false
 	}
 	vaultPanelPath := filepath.Join(e.paths.VaultDir, "panel")
-	pf, err := os.OpenFile(vaultPanelPath, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
+	pf, err := openConfinedPathEntry(vaultPanelPath, syscall.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return false
 	}
@@ -1752,7 +1752,7 @@ func (e *prodRecoverEnv) managedPanelExeID() (fileID, bool) {
 }
 
 func (e *prodRecoverEnv) managedDiskSHAOK(wantSHA string) bool {
-	f, err := os.OpenFile(e.panelBin, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
+	f, err := openConfinedPathEntry(e.panelBin, syscall.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return false
 	}
@@ -1761,46 +1761,135 @@ func (e *prodRecoverEnv) managedDiskSHAOK(wantSHA string) bool {
 	return rerr == nil && int64(len(b)) <= binaryLimit && digest(b) == wantSHA
 }
 
+func verifyConfinedDirIdentity(dir *os.File, dirPath string, want *syscall.Stat_t) error {
+	if dir == nil || want == nil {
+		return ErrUnsafeFS
+	}
+	var now syscall.Stat_t
+	if syscall.Fstat(int(dir.Fd()), &now) != nil || now.Mode&syscall.S_IFMT != syscall.S_IFDIR ||
+		!trustedLeafDirOK(now, uint32(os.Geteuid())) ||
+		now.Dev != want.Dev || now.Ino != want.Ino {
+		return ErrUnsafeFS
+	}
+	li, err := os.Lstat(dirPath)
+	if err != nil {
+		return ErrUnsafeFS
+	}
+	lst, ok := li.Sys().(*syscall.Stat_t)
+	if !ok || !li.IsDir() || !trustedLeafDirOK(*lst, uint32(os.Geteuid())) ||
+		lst.Dev != want.Dev || lst.Ino != want.Ino {
+		return ErrUnsafeFS
+	}
+	return nil
+}
+
 func installPanelBinary(target string, data []byte, mode uint32) error {
-	dirPath := filepath.Dir(target)
-	tmp, err := os.CreateTemp(dirPath, ".daepulse-panel-*")
+	clean := filepath.Clean(target)
+	if target == "" || !filepath.IsAbs(target) || clean != target || clean == "/" {
+		return ErrUnsafeFS
+	}
+	dirPath := filepath.Dir(clean)
+	base := filepath.Base(clean)
+	if err := ValidateName(base); err != nil {
+		return err
+	}
+	euid := uint32(os.Geteuid())
+	dir, err := openConfinedDir(dirPath)
 	if err != nil {
 		return err
 	}
-	tmpName := tmp.Name()
+	defer dir.Close()
+	var dirSt syscall.Stat_t
+	if err := syscall.Fstat(int(dir.Fd()), &dirSt); err != nil || !trustedLeafDirOK(dirSt, euid) {
+		return ErrUnsafeFS
+	}
+	if err := verifyConfinedDirIdentity(dir, dirPath, &dirSt); err != nil {
+		return err
+	}
+	var tmpName string
+	var fd int
+	for attempt := 0; attempt < 8; attempt++ {
+		tmpName = ".daepulse-panel-" + randomID()
+		fd, err = openConfinedEntryFD(int(dir.Fd()), tmpName, syscall.O_WRONLY|syscall.O_CREAT|syscall.O_EXCL, 0600)
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, syscall.EEXIST) {
+			return err
+		}
+	}
+	if err != nil {
+		return err
+	}
+	tmp := os.NewFile(uintptr(fd), tmpName)
+	renamed := false
+	tmpClosed := false
 	defer func() {
-		_ = tmp.Close()
-		_ = os.Remove(tmpName)
+		if !tmpClosed {
+			_ = tmp.Close()
+		}
+		if !renamed {
+			_ = syscall.Unlinkat(int(dir.Fd()), tmpName)
+		}
 	}()
 	if err := tmp.Chmod(os.FileMode(mode)); err != nil {
 		return err
 	}
-	if _, err := tmp.Write(data); err != nil {
-		return err
+	if n, werr := tmp.Write(data); werr != nil {
+		return werr
+	} else if n != len(data) {
+		return ErrUnsafeFS
 	}
 	if err := tmp.Sync(); err != nil {
 		return err
 	}
-	if err := tmp.Close(); err != nil {
+	var tmpSt syscall.Stat_t
+	if err := syscall.Fstat(int(tmp.Fd()), &tmpSt); err != nil ||
+		tmpSt.Mode&syscall.S_IFMT != syscall.S_IFREG || tmpSt.Nlink != 1 ||
+		uint32(tmpSt.Uid) != euid || tmpSt.Mode&07777 != mode&07777 {
+		return ErrUnsafeFS
+	}
+	if err := syscall.Renameat(int(dir.Fd()), tmpName, int(dir.Fd()), base); err != nil {
 		return err
 	}
-	if err := os.Rename(tmpName, target); err != nil {
+	renamed = true
+	if installPanelAfterRenameHook != nil {
+		installPanelAfterRenameHook(dir)
+	}
+	rfd, rerr := openConfinedEntryFD(int(dir.Fd()), base, syscall.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if rerr != nil {
+		return rerr
+	}
+	var rSt syscall.Stat_t
+	ferr := syscall.Fstat(rfd, &rSt)
+	_ = syscall.Close(rfd)
+	if ferr != nil || rSt.Mode&syscall.S_IFMT != syscall.S_IFREG || rSt.Nlink != 1 ||
+		uint32(rSt.Uid) != euid || rSt.Mode&07777 != mode&07777 ||
+		rSt.Dev != tmpSt.Dev || rSt.Ino != tmpSt.Ino {
+		return ErrUnsafeFS
+	}
+	if err := verifyConfinedDirIdentity(dir, dirPath, &dirSt); err != nil {
 		return err
 	}
-	d, derr := os.Open(dirPath)
-	if derr != nil {
-		return derr
+	// Keep the temp FD open across rename and the post-rename identity check;
+	// the deferred close above guarantees zero FD leaks on every error path.
+	cerr := tmp.Close()
+	tmpClosed = true
+	if cerr != nil {
+		return cerr
 	}
-	serr := installDirFsyncHook(d)
-	cerr := d.Close()
-	if serr != nil {
-		return serr
+	if err := installDirFsyncHook(dir); err != nil {
+		return err
 	}
-	return cerr
+	return nil
 }
 
 // installDirFsyncHook wraps directory fsync after atomic rename (tests inject EIO).
 var installDirFsyncHook = func(d *os.File) error { return d.Sync() }
+
+// installPanelAfterRenameHook runs immediately after renameat and before the
+// post-rename confined reopen identity check (tests inject replacement races).
+var installPanelAfterRenameHook func(*os.File)
 
 func listenPort(listen string) int {
 	_, ps, err := net.SplitHostPort(listen)
@@ -1852,7 +1941,7 @@ func (e *prodRecoverEnv) findPanelProcess(port int) (process, fileID, bool) {
 	if id, ok := e.managedPanelExeID(); ok {
 		allowedExe[id] = true
 	}
-	if vf, verr := os.OpenFile(filepath.Join(e.paths.VaultDir, "panel"), os.O_RDONLY|syscall.O_NOFOLLOW, 0); verr == nil {
+	if vf, verr := openConfinedPathEntry(filepath.Join(e.paths.VaultDir, "panel"), syscall.O_RDONLY|syscall.O_NONBLOCK, 0); verr == nil {
 		var vst syscall.Stat_t
 		_ = syscall.Fstat(int(vf.Fd()), &vst)
 		_ = vf.Close()

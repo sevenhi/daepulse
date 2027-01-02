@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io"
 	"math"
-	"os"
 	"strings"
 	"syscall"
 	"time"
@@ -117,22 +116,20 @@ func ClearOpsManualFailureAt(dirPath string, wantUID uint32, expectedJob ...stri
 	}
 	defer dir.Close()
 
-	fd, err := syscall.Openat(int(dir.Fd()), "operations.lock", syscall.O_RDWR|syscall.O_CREAT|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0600)
+	lf, err := OpenConfinedLockAt(dir, "operations.lock", true, true)
 	if err != nil {
 		return err
 	}
-	lf := os.NewFile(uintptr(fd), "operations.lock")
 	defer func() {
-		_ = syscall.Flock(int(fd), syscall.LOCK_UN)
+		_ = syscall.Flock(int(lf.Fd()), syscall.LOCK_UN)
 		_ = lf.Close()
 	}()
-	var lst syscall.Stat_t
-	if syscall.Fstat(fd, &lst) != nil || lst.Mode&syscall.S_IFMT != syscall.S_IFREG || lst.Nlink != 1 || uint32(lst.Uid) != wantUID || lst.Mode&07777 != 0600 {
+	if err := ValidateConfinedLockFile(lf, wantUID, 0600); err != nil {
 		return ErrUnsafeFS
 	}
 	deadline := time.Now().Add(2 * time.Second)
 	for {
-		err := syscall.Flock(fd, syscall.LOCK_EX|syscall.LOCK_NB)
+		err := syscall.Flock(int(lf.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
 		if err == nil {
 			break
 		}
@@ -143,6 +140,9 @@ func ClearOpsManualFailureAt(dirPath string, wantUID uint32, expectedJob ...stri
 			return fmt.Errorf("operations.lock timeout clearing manual failure")
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+	if err := VerifyReopenedIdentityAt(dir, "operations.lock", lf, wantUID, 0600); err != nil {
+		return ErrUnsafeFS
 	}
 
 	raw, rerr := ReadFileAtNoFollow(dir, "operations.json", 64<<10, wantUID, 0600)
