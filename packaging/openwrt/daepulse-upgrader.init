@@ -59,12 +59,14 @@ boot() {
 
 # Read job/nonce from vault job file (format "<job> <nonce>") without evaluating it.
 read_job_nonce() {
-	local line job nonce extra
+	local line job nonce extra rc
 	[ ! -L "$JOB_FILE" ] || return 1
 	[ -f "$JOB_FILE" ] || return 1
 	{
 		IFS= read -r line || return 1
-		if IFS= read -r extra; then
+		IFS= read -r extra
+		rc=$?
+		if [ "$rc" -ne 1 ] || [ -n "$extra" ]; then
 			return 1
 		fi
 	} < "$JOB_FILE"

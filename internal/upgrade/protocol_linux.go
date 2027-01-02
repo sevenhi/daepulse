@@ -109,11 +109,14 @@ type ack struct {
 	Worker     executor
 }
 type record struct {
-	Started                            process
-	Restore                            fileID
-	Checksum                           string
-	Phase, Resume                      phase
-	Job, Nonce, Action                 string
+	Started            process
+	Restore            fileID
+	Checksum           string
+	Phase, Resume      phase
+	Job, Nonce, Action string
+	// ManualJob retains the failed job identity across the power-loss window
+	// between persisting clean idle and unlinking failed-<nonce>.
+	ManualJob                          string `json:"manual_job,omitempty"`
 	Worker                             executor
 	History                            []string
 	Attempts                           int
@@ -126,7 +129,13 @@ type record struct {
 
 func (s record) valid() bool {
 	if s.Phase == idle {
-		return s.Job == ""
+		if s.Job != "" {
+			return false
+		}
+		if s.ManualJob != "" {
+			return identifier.MatchString(s.ManualJob) && identifier.MatchString(s.Nonce)
+		}
+		return true
 	}
 	if !identifier.MatchString(s.Job) || !identifier.MatchString(s.Nonce) || s.Attempts < 0 || s.Attempts > 3 || !s.Parent.valid() || !s.Base.valid() || !managed(s.Old.Version) || !managed(s.Next.Version) || s.Original.Ino == 0 || !hex64.MatchString(s.Old.SHA) || !hex64.MatchString(s.Next.SHA) {
 		return false
@@ -410,7 +419,7 @@ func (m *machine) admit(ctx context.Context, r request, w http.ResponseWriter) i
 	if m.prod == nil && !m.gate.consume(r.Token, b, m.env.now()) {
 		return 403
 	}
-	if !r.Authenticated || r.Origin != origin || b.Current != r.Current.Version {
+	if !r.Authenticated || r.Origin == "" || (m.prod == nil && r.Origin != origin) || b.Current != r.Current.Version {
 		return 403
 	}
 	if len(m.keys) == 0 {

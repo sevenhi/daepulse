@@ -15,7 +15,9 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/sevenhi/daepulse/internal/config"
 	"github.com/sevenhi/daepulse/internal/state"
@@ -467,5 +469,199 @@ func TestG2ClearManualLockTargetedPreservesOtherManual(t *testing.T) {
 	obs, err := (&operationStore{prodOpen: prodOpen}).observe(upgradeStatus{Phase: "idle"})
 	if err != nil || !obs.locked() {
 		t.Fatalf("remaining manual lock must stay locked: %+v err=%v", obs, err)
+	}
+}
+
+// Mirror of the upgrade vault's canonical idle record (same JSON field order)
+// used only to prepare a clean-idle fixture for the real production controller.
+type g2VaultProcess struct {
+	Boot       string
+	PID, Ticks int64
+}
+type g2VaultFileID struct{ Dev, Ino uint64 }
+type g2VaultExecutor struct {
+	Proc g2VaultProcess
+	UUID string
+}
+type g2VaultBaseline struct {
+	Dae    g2VaultProcess
+	Config [4]string
+	Listen string
+}
+type g2VaultProof struct {
+	Raw, Sig             []byte
+	Version, SHA, Commit string
+}
+type g2VaultRecord struct {
+	Started                            g2VaultProcess
+	Restore                            g2VaultFileID
+	Checksum                           string
+	Phase, Resume                      string
+	Job, Nonce, Action                 string
+	ManualJob                          string `json:"manual_job,omitempty"`
+	Worker                             g2VaultExecutor
+	History                            []string
+	Attempts                           int
+	Parent                             g2VaultProcess
+	Until, StopAfter, BootUntil        time.Time
+	Base                               g2VaultBaseline
+	Old, Next                          g2VaultProof
+	Original, Stage, Ack, Backup, Live g2VaultFileID
+}
+
+func g2WriteCleanIdleVault(t *testing.T, dir string) {
+	t.Helper()
+	if err := os.Chmod(filepath.Dir(dir), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	rec := g2VaultRecord{Phase: "idle"}
+	body, err := json.Marshal(rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(body)
+	rec.Checksum = hex.EncodeToString(sum[:])
+	stateRaw, err := json.Marshal(rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	statePath := filepath.Join(dir, "upgrade-state.json")
+	if err := os.WriteFile(statePath, stateRaw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	var st syscall.Stat_t
+	if err := syscall.Stat(statePath, &st); err != nil {
+		t.Fatal(err)
+	}
+	idRaw, err := json.Marshal(g2VaultFileID{Dev: uint64(st.Dev), Ino: st.Ino})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wh := sha256.Sum256(append(idRaw, stateRaw...))
+	lockPath := filepath.Join(dir, "upgrade.lock")
+	if err := os.WriteFile(lockPath, []byte(hex.EncodeToString(wh[:])), 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestG2HTTPRealProductionWiringReachesAdmitProduction exercises the real
+// production wiring returned by buildProductionUpgradeAPI. No stand-in
+// controller is installed: HTTP prepare-token and upgrade go through
+// prodServerController.acceptProductionWithReserve ->
+// upgrade.NewProdMachineController -> ProdMachineController.AdmitProduction.
+// With no signed floor material staged, the real admission rejects 409
+// ERR_BUSY (never a fabricated 202), proving the request reached the real
+// production admission path.
+func TestG2HTTPRealProductionWiringReachesAdmitProduction(t *testing.T) {
+	savedCap := platformExecutionEnabled
+	savedPaths := prodVaultCleanIdlePaths
+	savedOps := productionOpsTestDir
+	savedLocal := localEnablementPaths
+	t.Cleanup(func() {
+		platformExecutionEnabled = savedCap
+		prodVaultCleanIdlePaths = savedPaths
+		productionOpsTestDir = savedOps
+		localEnablementPaths = savedLocal
+	})
+	platformExecutionEnabled = true
+	productionOpsTestDir = g2NewOpsDir(t)
+	base := t.TempDir()
+	if err := os.Chmod(base, 0700); err != nil {
+		t.Fatal(err)
+	}
+	vaultDir := filepath.Join(base, "vault")
+	g2WriteCleanIdleVault(t, vaultDir)
+	prodVaultCleanIdlePaths = func() upgrade.ProductionPaths {
+		return upgrade.ProductionPaths{
+			VaultDir:         vaultDir,
+			Enablement:       filepath.Join(base, "enablement.json"),
+			PanelBin:         filepath.Join(base, "bin", "daepulse"),
+			Upgrader:         filepath.Join(base, "daepulse-upgrader"),
+			InitScript:       filepath.Join(base, "daepulse-upgrader.init"),
+			MaterialDir:      filepath.Join(base, "material"),
+			FloorMaterialDir: filepath.Join(base, "material-0.4.0"),
+		}
+	}
+	if stv, serr := upgrade.NewProdMachineController(prodVaultCleanIdlePaths()).SnapshotRO(); serr != nil || stv.Phase != "idle" {
+		t.Fatalf("clean idle vault fixture unreadable by real controller: status=%+v err=%v", stv, serr)
+	}
+
+	cfg := config.Default()
+	cfg.Storage.DataDir = t.TempDir()
+	cfg.Auth.AdminToken = "test-admin-g2-e2e"
+	st, err := state.Open(cfg.Storage.DataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := New(cfg, st, nil)
+	t.Cleanup(func() { s.Close() })
+	a := buildProductionUpgradeAPI()
+	if _, ok := a.controller.(prodServerController); !ok {
+		t.Fatalf("production wiring controller = %T, want prodServerController", a.controller)
+	}
+	a.enabled = true
+	a.trusted = true
+	a.checkEnablement = func() error { return nil }
+	mux := http.NewServeMux()
+	s.mountUpgrade(mux, a)
+
+	admin := "Bearer " + cfg.Auth.AdminToken
+	job := strings.Repeat("a", 32)
+	target := strings.Repeat("b", 64)
+	send := func(action string, headers map[string]string) *httptest.ResponseRecorder {
+		method := http.MethodPost
+		r := httptest.NewRequest(method, "https://panel.test"+upgradePath+"/"+action, nil)
+		r.Header.Set("Authorization", admin)
+		r.Header.Set("Origin", "https://panel.test")
+		r.Header.Set("X-Upgrade-Request", "1")
+		r.Header.Set("X-Operation-ID", job)
+		for k, v := range headers {
+			r.Header.Set(k, v)
+		}
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, r)
+		return w
+	}
+	wp := send("prepare-token", map[string]string{
+		"X-Upgrade-Action": "upgrade",
+		"X-Upgrade-Target": target,
+	})
+	if wp.Code != 200 {
+		t.Fatalf("real production prepare-token status=%d body=%s", wp.Code, wp.Body.String())
+	}
+	var prep map[string]string
+	if err := json.Unmarshal(wp.Body.Bytes(), &prep); err != nil || prep["confirm_token"] == "" {
+		t.Fatalf("real production prepare-token body=%s err=%v", wp.Body.String(), err)
+	}
+	w := send("upgrade", map[string]string{
+		"X-Upgrade-Action": "upgrade",
+		"X-Upgrade-Target": target,
+		"X-Confirm-Token":  prep["confirm_token"],
+	})
+	if w.Code == 202 || w.Code != 409 || !strings.Contains(w.Body.String(), "ERR_BUSY") {
+		t.Fatalf("real production admission without material must reject 409 ERR_BUSY (never stand-in 202): got %d %s", w.Code, w.Body.String())
+	}
+	// The real path did not fabricate or leave a preparing transaction.
+	ops, err := OpenOpsStoreAt(productionOpsTestDir, uint32(os.Geteuid()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc, err := ops.Load()
+	ops.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ph := doc.Phases[job]; ph == "preparing" {
+		t.Fatalf("rejected real admission left preparing phase: %v", doc.Phases)
+	}
+	// Vault remains the untouched clean-idle fixture.
+	if _, err := os.Stat(filepath.Join(vaultDir, "failed-"+strings.Repeat("2", 32))); !os.IsNotExist(err) {
+		t.Fatalf("rejected real admission created unexpected seal: %v", err)
 	}
 }

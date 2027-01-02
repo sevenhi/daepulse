@@ -97,7 +97,7 @@ func (h *prodAdmissionHook) preLock(v *vault) int {
 		return 409
 	}
 	h.floor = floor
-	cur, err := resolveCurrentMaterials(h.paths, floor)
+	cur, err := resolveCurrentMaterials(v, h.paths, floor)
 	if err != nil {
 		h.err = err
 		return 409
@@ -391,15 +391,66 @@ func resolveFloorMaterials(paths ProductionPaths) (ProductionReleaseMaterials, e
 	return ProductionReleaseMaterials{}, fmt.Errorf("signed 0.4.0 rollback floor unavailable: %w", firstErr)
 }
 
-func resolveCurrentMaterials(paths ProductionPaths, floor ProductionReleaseMaterials) (ProductionReleaseMaterials, error) {
+func resolveCurrentMaterials(v *vault, paths ProductionPaths, floor ProductionReleaseMaterials) (ProductionReleaseMaterials, error) {
+	var observed []byte
+	if paths.PanelBin != "" {
+		if b, rerr := readManagedPanelBinary(paths.PanelBin); rerr == nil {
+			observed = b
+		} else if !errors.Is(rerr, syscall.ENOENT) {
+			return ProductionReleaseMaterials{}, fmt.Errorf("managed panel read failed: %w", rerr)
+		}
+	}
+	if v != nil {
+		if b, _, rerr := v.read("panel", 0555); rerr == nil {
+			if observed != nil && !bytes.Equal(observed, b) {
+				return ProductionReleaseMaterials{}, errors.New("installed panel differs from vault panel")
+			}
+			observed = b
+		} else if !errors.Is(rerr, syscall.ENOENT) {
+			return ProductionReleaseMaterials{}, rerr
+		}
+		if len(observed) > 0 {
+			mats, ferr := findPersistedVersionMaterialsForPanel(v, observed)
+			if ferr == nil {
+				return mats, nil
+			}
+			if !errors.Is(ferr, errNoPersistedVersionPanel) {
+				return ProductionReleaseMaterials{}, ferr
+			}
+		}
+	}
 	m, err := VerifyProductionMaterialDir(paths.materialDir(), "")
 	if err == nil {
+		if len(observed) > 0 && !bytes.Equal(observed, m.PanelBytes) {
+			return ProductionReleaseMaterials{}, errors.New("installed panel differs from staged current release material")
+		}
 		return m, nil
 	}
 	if floor.Version == rollbackFloorVersion && len(floor.PanelBytes) > 0 {
+		if len(observed) > 0 && !bytes.Equal(observed, floor.PanelBytes) {
+			return ProductionReleaseMaterials{}, errors.New("installed panel differs from signed rollback floor material")
+		}
 		return floor, nil
 	}
 	return ProductionReleaseMaterials{}, fmt.Errorf("signed current release material unavailable: %w", err)
+}
+
+// resolveCurrentMaterialsFromVault resolves the current version material from
+// the versioned material store persisted in the vault, falling back to the
+// staged material directory only when no matching persisted version exists.
+func (c *ProdMachineController) resolveCurrentMaterialsFromVault(floor ProductionReleaseMaterials) (ProductionReleaseMaterials, error) {
+	if _, lerr := os.Lstat(c.paths.VaultDir); errors.Is(lerr, syscall.ENOENT) {
+		return resolveCurrentMaterials(nil, c.paths, floor)
+	}
+	v, lf, err := c.openVaultLocked(syscall.LOCK_SH)
+	if err != nil {
+		return ProductionReleaseMaterials{}, err
+	}
+	defer func() {
+		_ = syscall.Flock(int(lf.Fd()), syscall.LOCK_UN)
+		v.close()
+	}()
+	return resolveCurrentMaterials(v, c.paths, floor)
 }
 
 func verifyOfflineTarget(parts map[string][]byte, targetSHA, current string) (ProductionReleaseMaterials, []byte, []byte, error) {
@@ -548,11 +599,14 @@ func (c *ProdMachineController) AdmitProduction(ctx context.Context, w http.Resp
 	if err := h.checkEnablement(); err != nil {
 		return fail(503, "ERR_LOCAL_ENABLEMENT_REQUIRED")
 	}
+	if req.Origin == "" {
+		return fail(403, "ERR_ORIGIN")
+	}
 	floor, err := resolveFloorMaterials(c.paths)
 	if err != nil {
 		return fail(409, "ERR_BUSY")
 	}
-	cur, err := resolveCurrentMaterials(c.paths, floor)
+	cur, err := c.resolveCurrentMaterialsFromVault(floor)
 	if err != nil {
 		return fail(409, "ERR_BUSY")
 	}
@@ -662,14 +716,10 @@ func (c *ProdMachineController) AdmitProduction(ctx context.Context, w http.Resp
 	binding := binding{Session: req.Session, Action: req.Action, Target: bindTarget, Current: cur.Version, Job: req.Job, BackupSHA: backupSHA}
 	token := m.gate.issue(binding, m.env.now())
 	// req.OriginOK already validated truthfully by the authenticated panel
-	// handler; pass the canonical validated origin into machine.admit so the
-	// protocol enforces Origin for production as well.
-	canonicalOrigin := req.Origin
-	if req.OriginOK {
-		canonicalOrigin = origin
-	}
+	// handler; pass through the validated actual Origin value into
+	// machine.admit so the protocol enforces Origin for production as well.
 	request := request{
-		Bind: binding, Token: token, Origin: canonicalOrigin, Authenticated: req.Authenticated,
+		Bind: binding, Token: token, Origin: req.Origin, Authenticated: req.Authenticated,
 		Current: cur.PanelProof, Target: target, Binary: binary,
 		Parent: obs.Panel, Base: obs.Base,
 	}

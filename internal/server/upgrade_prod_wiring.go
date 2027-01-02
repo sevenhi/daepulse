@@ -60,7 +60,7 @@ type prodServerController struct {
 }
 
 func (prodServerController) status(string) upgradeStatus {
-	mc := upgrade.NewProdMachineController(upgrade.DefaultProductionPaths())
+	mc := upgrade.NewProdMachineController(prodVaultCleanIdlePaths())
 	st, err := mc.SnapshotRO()
 	if err != nil {
 		return upgradeStatus{Phase: "unknown", From: Version}

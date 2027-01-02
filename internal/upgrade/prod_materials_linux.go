@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -769,4 +770,81 @@ func loadPersistedVersionMaterialsWithKeys(v *vault, version string, keys, recKe
 		return ProductionReleaseMaterials{}, nil, nil, fmt.Errorf("%w: persisted init artifact missing", denied)
 	}
 	return mats, rawA, rawASig, nil
+}
+
+var errNoPersistedVersionPanel = errors.New("no persisted version material matches panel")
+
+// findPersistedVersionMaterialsForPanel scans the vault's versioned material
+// store and returns the cryptographically re-verified material set whose
+// original panel bytes exactly match panel. Corrupt or partial matching stores
+// fail closed rather than silently falling back to a stale staged directory.
+func findPersistedVersionMaterialsForPanel(v *vault, panel []byte) (ProductionReleaseMaterials, error) {
+	if len(panel) == 0 {
+		return ProductionReleaseMaterials{}, errNoPersistedVersionPanel
+	}
+	entries, err := os.ReadDir(fmt.Sprintf("/proc/self/fd/%d", v.fd()))
+	if err != nil {
+		return ProductionReleaseMaterials{}, fmt.Errorf("version material directory read failed: %w", err)
+	}
+	const prefix = "version-"
+	const suffix = "-" + versionMaterialMetaName
+	var versions []string
+	for _, ent := range entries {
+		name := ent.Name()
+		if !strings.HasPrefix(name, prefix) || !strings.HasSuffix(name, suffix) {
+			continue
+		}
+		hash := strings.TrimSuffix(strings.TrimPrefix(name, prefix), suffix)
+		if !hex64.MatchString(hash) {
+			continue
+		}
+		raw, _, rerr := v.read(name, materialPerm)
+		if rerr != nil {
+			return ProductionReleaseMaterials{}, fmt.Errorf("version material metadata read failed: %w", rerr)
+		}
+		var meta versionMaterialMeta
+		if json.Unmarshal(raw, &meta) != nil || meta.Version == "" || versionMaterialPrefix(meta.Version) != prefix+hash+"-" {
+			return ProductionReleaseMaterials{}, fmt.Errorf("%w: persisted version material metadata mismatch", denied)
+		}
+		versions = append(versions, meta.Version)
+	}
+	var found *ProductionReleaseMaterials
+	for _, version := range versions {
+		mats, _, _, lerr := loadPersistedVersionMaterialsWithKeys(v, version, prodReleaseKeys(), prodRecoveryAnchorKeys())
+		if lerr != nil {
+			return ProductionReleaseMaterials{}, lerr
+		}
+		if !bytes.Equal(mats.PanelBytes, panel) {
+			continue
+		}
+		if found != nil {
+			return ProductionReleaseMaterials{}, errors.New("ambiguous persisted version material for panel")
+		}
+		cp := mats
+		found = &cp
+	}
+	if found == nil {
+		return ProductionReleaseMaterials{}, errNoPersistedVersionPanel
+	}
+	return *found, nil
+}
+
+func readManagedPanelBinary(path string) ([]byte, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	var st syscall.Stat_t
+	if syscall.Fstat(int(f.Fd()), &st) != nil || st.Mode&syscall.S_IFMT != syscall.S_IFREG || st.Nlink != 1 || uint32(st.Uid) != uint32(os.Geteuid()) {
+		return nil, fmt.Errorf("%w: managed panel unsafe", denied)
+	}
+	b, err := io.ReadAll(io.LimitReader(f, binaryLimit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(b)) > binaryLimit || len(b) == 0 {
+		return nil, fmt.Errorf("%w: managed panel size invalid", denied)
+	}
+	return b, nil
 }

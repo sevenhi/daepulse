@@ -3,11 +3,11 @@
 package upgrade
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -60,6 +60,13 @@ func (p ProductionPaths) materialDir() string {
 		return filepath.Join(filepath.Dir(p.VaultDir), "material")
 	}
 	return defaultMaterialDir
+}
+
+func (p ProductionPaths) panelBinPath() string {
+	if p.PanelBin != "" {
+		return p.PanelBin
+	}
+	return "/usr/bin/daepulse"
 }
 
 func (p ProductionPaths) floorMaterialDir() string {
@@ -691,15 +698,17 @@ func prodSelfExecutor() executor {
 
 // ClearManualFailure atomically (under ONE exclusive vault lock from read to
 // write-back) clears failed_manual_required ONLY when the recorded worker
-// process is dead (fail-closed process probe) and seal metadata/content is
-// valid (fail-closed seal probe).
-// ORDER (power-loss safe): FIRST v.save(record{Phase: idle, Nonce: s.Nonce}) —
-// Job cleared (satisfies record.valid()) while retaining Nonce anchor — and
+// process is dead (fail-closed process probe), the managed panel and vault
+// panel are both present and verify as the signed current/old image, and seal
+// metadata/content is valid (fail-closed seal probe).
+// ORDER (power-loss safe): FIRST persist the redacted audit; then
+// v.save(record{Phase: idle, ManualJob: s.Job, Nonce: s.Nonce}) — Job cleared
+// (satisfies record.valid()) while retaining both Nonce and job identity — and
 // fsync completes; THEN unlink failed-<nonce> seal. If power is lost between
-// those two steps, disk holds idle + surviving failed-<nonce> seal, which BOTH
-// barrier_linux.go:225 and SnapshotRO()/HasInFlightMatching treat as
-// failed_manual_required (manual lock NEVER lost). Seals and state are all
-// written strictly inside ONE held LOCK_EX.
+// those two steps, disk holds idle + ManualJob + surviving failed-<nonce> seal,
+// which load/SnapshotRO/HasInFlightMatching restore to failed_manual_required
+// with the same Job, so the same targeted --job retry converges safely.
+// Seals and state are all written strictly inside ONE held LOCK_EX.
 var (
 	// prodProcessProbe injectable for unit tests of I/O fail-closed behavior.
 	prodProcessProbe = func(pid int) (process, error) { return procProcess(pid) }
@@ -742,6 +751,49 @@ func clearManualProbeDead(p process) error {
 	return nil
 }
 
+// verifyClearPanels strictly requires BOTH the managed installed panel and the
+// vault panel to exist and hold byte-identical, cryptographically verifiable
+// signed release bytes. Missing (ENOENT) managed panel or vault panel always
+// fails closed. For a signed old proof, verification uses that proof; for a
+// clean idle vault with no retained proof, the panel must match a verified
+// persisted per-version material set (or the verified persisted 0.4.0 floor).
+func (c *ProdMachineController) verifyClearPanels(v *vault, s record) ([]byte, error) {
+	pb, _, perr := v.read("panel", 0555)
+	if perr != nil {
+		return nil, fmt.Errorf("vault panel read failed (fail-closed); refuse clear: %w", perr)
+	}
+	mb, merr := readManagedPanelBinary(c.paths.panelBinPath())
+	if merr != nil {
+		return nil, fmt.Errorf("managed panel read failed (fail-closed); refuse clear: %w", merr)
+	}
+	if !bytes.Equal(mb, pb) {
+		return nil, errors.New("installed panel differs from vault panel; incomplete component swap")
+	}
+	if len(s.Old.Raw) > 0 {
+		if len(s.Old.SHA) == 64 && digest(pb) != s.Old.SHA {
+			return nil, errors.New("vault panel digest differs from signed old image; incomplete swap")
+		}
+		if _, cerr := s.Old.check(prodReleaseKeys(), pb, "0.0.0", runtime.GOARCH); cerr != nil {
+			return nil, errors.New("vault panel does not verify as signed old image; incomplete swap")
+		}
+		return pb, nil
+	}
+	mats, ferr := findPersistedVersionMaterialsForPanel(v, pb)
+	if errors.Is(ferr, errNoPersistedVersionPanel) {
+		floor, floerr := VerifyPersistedRollbackFloor(v)
+		if floerr == nil && bytes.Equal(floor.PanelBytes, pb) {
+			return pb, nil
+		}
+	}
+	if ferr != nil {
+		return nil, fmt.Errorf("cannot verify clean-idle panel against persisted signed material: %w", ferr)
+	}
+	if mats.PanelSHA != digest(pb) || len(mats.PanelBytes) == 0 {
+		return nil, errors.New("clean-idle panel does not match persisted signed material")
+	}
+	return pb, nil
+}
+
 func (c *ProdMachineController) ClearManualFailure() error {
 	return c.clearManualFailureWithExpected("", clearManualBeforeUnlinkHook)
 }
@@ -778,27 +830,39 @@ func (c *ProdMachineController) clearManualFailureWithExpected(expectedJob strin
 	if serr != nil {
 		return serr // seal IO / permission / corrupt content -> fail closed
 	}
+	cleanIdle := s.Phase == idle && s.Job == "" && !sealOK
 	if s.Phase != manual {
-		// idle with leftover seal from an interrupted previous clear is still
-		// allowed to finish cleanup. Clean idle with an audit record for the
-		// SAME expected job is the idempotent retry after a partially completed
-		// CLI clear (e.g. operations.json unlock failed): return success.
-		if s.Phase == idle && !sealOK && s.Job == "" && expectedJob != "" && clearAuditMatchesJob(v, expectedJob) {
-			return nil
-		}
-		if !(s.Phase == idle && sealOK) {
+		if !cleanIdle {
 			return errors.New("state is not failed_manual_required")
+		}
+		// Clean idle may be cleared ONLY by an explicit targeted --job request
+		// (the local root CLI path). The Web API never calls this path.
+		if expectedJob == "" {
+			return errors.New("clean idle manual clear requires explicit expected job id")
+		}
+		if s.ManualJob != "" && s.ManualJob != expectedJob {
+			return fmt.Errorf("expected failed job %s does not match retained job %s", expectedJob, s.ManualJob)
 		}
 	}
 	if expectedJob != "" && s.Phase == manual && s.Job != expectedJob {
 		return fmt.Errorf("expected failed job %s does not match vault job %s", expectedJob, s.Job)
 	}
+	if s.Phase == manual && s.Job == "" {
+		return errors.New("manual state missing job binding")
+	}
 	if err := clearManualProbeDead(s.Worker.Proc); err != nil {
 		return err
 	}
 	// Confirm no live worker instance remains for this job/nonce.
-	if s.Job != "" && s.Nonce != "" {
-		if _, live := findUpgraderWorker(c.paths.Upgrader, s.Job, s.Nonce); live {
+	jobForLive := s.Job
+	if jobForLive == "" {
+		jobForLive = s.ManualJob
+	}
+	if jobForLive == "" && cleanIdle {
+		jobForLive = expectedJob
+	}
+	if jobForLive != "" && s.Nonce != "" {
+		if _, live := findUpgraderWorker(c.paths.Upgrader, jobForLive, s.Nonce); live {
 			return errors.New("live upgrader instance still running for failed job")
 		}
 	}
@@ -816,45 +880,22 @@ func (c *ProdMachineController) clearManualFailureWithExpected(expectedJob strin
 			return errors.New("incomplete restore artifact present; refuse clear")
 		}
 	}
-	if pb, _, perr := v.read("panel", 0555); perr != nil {
-		// Legacy test fixtures with no signed proof and no panel file may omit
-		// the panel; any I/O/permission/type error or a missing panel when a
-		// real signed proof exists is fail-closed.
-		if !errors.Is(perr, syscall.ENOENT) || len(s.Old.Raw) > 0 {
-			return fmt.Errorf("vault panel read failed (fail-closed); refuse clear: %w", perr)
-		}
-	} else {
-		if len(s.Old.Raw) == 0 {
-			return errors.New("cannot verify vault panel against missing signed old proof")
-		}
-		if _, cerr := s.Old.check(prodReleaseKeys(), pb, "0.0.0", runtime.GOARCH); cerr != nil {
-			return errors.New("vault panel does not verify as signed old image; incomplete swap")
-		}
+	if _, perr := c.verifyClearPanels(v, s); perr != nil {
+		return perr
 	}
 	if s.Backup.Ino != 0 {
 		backupBytes, backupID, berr := v.read(s.backup(), 0555)
 		if berr != nil || backupID != s.Backup {
 			return fmt.Errorf("post-recovery backup missing/unsafe; refuse clear: %w", berr)
 		}
-		if len(s.Old.Raw) == 0 || digest(backupBytes) != s.Old.SHA {
+		if len(s.Old.Raw) == 0 {
+			return errors.New("post-recovery backup cannot be verified without signed old proof; refuse clear")
+		}
+		if digest(backupBytes) != s.Old.SHA {
 			return errors.New("post-recovery backup content does not match signed old image; refuse clear")
 		}
 		if _, cerr := s.Old.check(prodReleaseKeys(), backupBytes, "0.0.0", runtime.GOARCH); cerr != nil {
 			return fmt.Errorf("post-recovery backup signature verification failed; refuse clear: %w", cerr)
-		}
-	}
-	if c.paths.PanelBin != "" {
-		if f, oerr := os.OpenFile(c.paths.PanelBin, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0); oerr == nil {
-			b, rerr := io.ReadAll(io.LimitReader(f, binaryLimit+1))
-			cerr := f.Close()
-			if rerr != nil || cerr != nil || int64(len(b)) > binaryLimit {
-				return fmt.Errorf("managed panel read failed; refuse clear")
-			}
-			if len(s.Old.SHA) == 64 && digest(b) != s.Old.SHA {
-				return errors.New("installed panel differs from signed old image; incomplete component swap")
-			}
-		} else if !errors.Is(oerr, syscall.ENOENT) {
-			return fmt.Errorf("managed panel stat/read failed; refuse clear: %w", oerr)
 		}
 	}
 	name := "failed-" + s.Nonce
@@ -864,6 +905,32 @@ func (c *ProdMachineController) clearManualFailureWithExpected(expectedJob strin
 		if err != nil {
 			return fmt.Errorf("failed seal vanished during clear: %w", err)
 		}
+	}
+	// Idempotent retry after a partially completed CLI clear: vault is already
+	// clean idle and the audit already records this same job. Verify panel and
+	// safety preconditions above first, then finish any leftover clean-state
+	// cleanup without duplicating the audit record.
+	if cleanIdle && clearAuditMatchesJob(v, expectedJob) {
+		if s.ManualJob != "" || s.Nonce != "" {
+			if err := v.save(record{Phase: idle}); err != nil {
+				return err
+			}
+			if err := v.dir.Sync(); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	auditJob := s.Job
+	if auditJob == "" {
+		auditJob = s.ManualJob
+	}
+	if auditJob == "" {
+		auditJob = expectedJob
+	}
+	prevPhase := string(manual)
+	if cleanIdle {
+		prevPhase = string(idle)
 	}
 	// 0. Persist the redacted audit INTENT/RECORD durably FIRST, while holding
 	// the exclusive vault lock and BEFORE releasing the manual lock state. An
@@ -876,16 +943,34 @@ func (c *ProdMachineController) clearManualFailureWithExpected(expectedJob strin
 		NewPhase      string `json:"new_phase"`
 		NonceSHA256   string `json:"nonce_sha256_prefix"`
 		ClearedAt     string `json:"cleared_at"`
-	}{"manual-clear-audit-v1", "clear-manual-failure-vault", s.Job, string(manual), string(idle), digest([]byte(s.Nonce))[:16], time.Now().UTC().Format(time.RFC3339Nano)})
+	}{"manual-clear-audit-v1", "clear-manual-failure-vault", auditJob, prevPhase, string(idle), digest([]byte(s.Nonce))[:16], time.Now().UTC().Format(time.RFC3339Nano)})
 	if err := AtomicInstallAt(v.dir, "manual-clear-audit.json", audit, 0600); err != nil {
 		return fmt.Errorf("vault manual failure clear audit persist failed (lock retained): %w", err)
 	}
 	if err := v.dir.Sync(); err != nil {
 		return fmt.Errorf("vault manual failure clear audit sync failed (lock retained): %w", err)
 	}
-	// 1. Persist + fsync clean idle (Job=="") FIRST. Nonce anchor retained only
-	// until seal removal so an intervening power cut cannot lose the manual lock.
-	clean := record{Phase: idle, Nonce: s.Nonce}
+	if cleanIdle {
+		// Already idle; only drop any retained crash-recovery metadata after the
+		// audit is durable. There is no seal to unlink on this path.
+		if s.ManualJob != "" || s.Nonce != "" {
+			if err := v.save(record{Phase: idle}); err != nil {
+				return err
+			}
+			if err := v.dir.Sync(); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	// 1. Persist + fsync clean idle. ManualJob+Nonce are retained ONLY until
+	// seal removal so an intervening power cut cannot lose the manual lock or
+	// its verifiable job identity; v.load restores them to manual state.
+	clean := s
+	clean.Phase = idle
+	clean.Job = ""
+	clean.ManualJob = s.Job
+	clean.Checksum = ""
 	if err := v.save(clean); err != nil {
 		return err
 	}
@@ -904,7 +989,7 @@ func (c *ProdMachineController) clearManualFailureWithExpected(expectedJob strin
 			return err
 		}
 	}
-	// Drop the temporary Nonce anchor once seal is gone (clean canonical idle).
+	// Drop the temporary ManualJob+Nonce anchor once seal is gone (clean canonical idle).
 	if err := v.save(record{Phase: idle}); err != nil {
 		return err
 	}

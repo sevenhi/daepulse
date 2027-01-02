@@ -90,28 +90,8 @@ func TestAfterPreparedJobFileAndInstanceCollision(t *testing.T) {
 }
 
 func TestClearManualFailureForJobStrictAndAudited(t *testing.T) {
-	base := t.TempDir()
-	_ = os.Chmod(base, 0700)
-	vaultDir := filepath.Join(base, "vault")
-	v, err := makeTestVaultAt(t, vaultDir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	s := validManualRecord()
-	s.Worker = executor{Proc: process{Boot: readBootID(), PID: 99999999, Ticks: 1}, UUID: randomID()}
-	if err := v.save(s); err != nil {
-		v.close()
-		t.Fatal(err)
-	}
-	if _, err := v.create("failed-"+s.Nonce, []byte(manual), 0600); err != nil {
-		v.close()
-		t.Fatal(err)
-	}
-	v.close()
-	c := NewProdMachineController(ProductionPaths{
-		VaultDir: vaultDir, PanelBin: filepath.Join(base, "panel-bin"),
-		Upgrader: filepath.Join(base, "missing-upgrader"),
-	})
+	setup, s := g2SeedManualVault(t)
+	c := NewProdMachineController(setup.paths)
 	if err := c.ClearManualFailureForJob(""); err == nil {
 		t.Fatal("missing expected job must be rejected")
 	}
@@ -119,7 +99,7 @@ func TestClearManualFailureForJobStrictAndAudited(t *testing.T) {
 	if err := c.ClearManualFailureForJob(wrong); err == nil {
 		t.Fatal("wrong expected job must be rejected")
 	}
-	if _, err := os.Stat(filepath.Join(vaultDir, "manual-clear-audit.json")); !errors.Is(err, os.ErrNotExist) {
+	if _, err := os.Stat(filepath.Join(setup.vaultDir, "manual-clear-audit.json")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("rejected clear must not write audit: %v", err)
 	}
 	if st, err := c.SnapshotRO(); err != nil || st.Phase != string(manual) || st.Job != s.Job {
@@ -128,7 +108,7 @@ func TestClearManualFailureForJobStrictAndAudited(t *testing.T) {
 	if err := c.ClearManualFailureForJob(s.Job); err != nil {
 		t.Fatalf("matching job clear failed: %v", err)
 	}
-	audit, err := os.ReadFile(filepath.Join(vaultDir, "manual-clear-audit.json"))
+	audit, err := os.ReadFile(filepath.Join(setup.vaultDir, "manual-clear-audit.json"))
 	if err != nil {
 		t.Fatalf("missing vault audit record: %v", err)
 	}

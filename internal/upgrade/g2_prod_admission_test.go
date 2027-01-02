@@ -597,6 +597,23 @@ func TestG2D6DriftZeroWriteAndTruthfulAuthOrigin(t *testing.T) {
 	if after := g2TreeSnapshot(t, s.vaultDir); !g2EqualSnapshot(before, after) {
 		t.Fatal("origin failure wrote to vault")
 	}
+	// A validated request must carry a non-empty actual Origin; the handler's
+	// validated actual origin (for example https://192.168.1.1 used by the 202
+	// admission tests) is passed through unchanged rather than replaced by a
+	// fixed loopback constant.
+	checks, reserve = 0, 0
+	emptyOrigin := g2BaseAdmitRequest(g2Job('a'), "upgrade", target.mats.PanelSHA)
+	emptyOrigin.Origin = ""
+	emptyOrigin.OriginOK = true
+	emptyOrigin.CheckEnablement = func() error { checks++; return nil }
+	emptyOrigin.ReserveJournal = func() (bool, error) { reserve++; return true, nil }
+	res = c.AdmitProduction(context.Background(), httptest.NewRecorder(), emptyOrigin)
+	if res.Status != 403 || res.ErrorCode != "ERR_ORIGIN" || res.Committed || checks != 1 || reserve != 0 {
+		t.Fatalf("empty origin result=%+v checks=%d reserve=%d", res, checks, reserve)
+	}
+	if after := g2TreeSnapshot(t, s.vaultDir); !g2EqualSnapshot(before, after) {
+		t.Fatal("empty origin failure wrote to vault")
+	}
 }
 
 func TestG2IdentifierContractServerSessionAndJob(t *testing.T) {
@@ -661,7 +678,9 @@ func TestG2ConsecutiveUpgradesThenOfflineRollbackUsesVersionR(t *testing.T) {
 	s.prepareVault(t, nil, "", nil)
 
 	updateCurrent := func(v g2Version) {
-		writeReleaseMaterialDir(t, s.paths.MaterialDir, v.fx)
+		// Simulate only the installed panel settlement; intentionally do NOT
+		// rewrite the external MaterialDir. Current-version R materials must be
+		// loaded automatically from the vault's persisted versioned store.
 		if err := os.WriteFile(s.panelBin, v.mats.PanelBytes, 0755); err != nil {
 			t.Fatal(err)
 		}
@@ -733,9 +752,15 @@ func TestG2ConsecutiveUpgradesThenOfflineRollbackUsesVersionR(t *testing.T) {
 
 	// Step 1: 0.4.0 -> 0.4.1
 	runUpgrade(g2Job('d'), v041, v040.fx.version, v041.fx.version)
-	// Step 2: 0.4.1 -> 0.4.2 (after simulated panel settle)
+	// Step 2: 0.4.1 -> 0.4.2 (after simulated panel settle). MaterialDir is
+	// deliberately left at 0.4.0: resolveCurrentMaterials must automatically
+	// load 0.4.1's persisted version material (including R) from the vault.
 	updateCurrent(v041)
 	settleVault(v041, "", nil)
+	staged, serr := VerifyProductionMaterialDir(s.paths.MaterialDir, "")
+	if serr != nil || staged.Version != v040.fx.version {
+		t.Fatalf("test precondition: staged MaterialDir must remain stale 0.4.0, got %q err=%v", staged.Version, serr)
+	}
 	runUpgrade(g2Job('e'), v042, v041.fx.version, v042.fx.version)
 
 	// Step 3: offline rollback 0.4.2 -> 0.4.1 must authenticate with 0.4.1's

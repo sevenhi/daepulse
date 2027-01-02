@@ -402,6 +402,9 @@ func (v *vault) load() (record, error) {
 	}
 	if v.sealed(s) {
 		s.Phase = manual
+		if s.Job == "" {
+			s.Job = s.ManualJob
+		}
 	}
 	return s, nil
 }
@@ -409,7 +412,7 @@ func (v *vault) load() (record, error) {
 // A separate, monotonic veto can only restrict access. It never competes
 // with the state writer or needs the wedged executor to release flock.
 func (v *vault) sealed(s record) bool {
-	if s.Job == "" {
+	if s.Job == "" && s.ManualJob == "" {
 		return false
 	}
 	_, _, e := v.read("failed-"+s.Nonce, 0600)
