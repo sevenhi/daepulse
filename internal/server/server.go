@@ -29,7 +29,7 @@ import (
 	"github.com/sevenhi/daepulse/internal/telemetry"
 )
 
-const Version = "0.4.1"
+const Version = "0.4.2"
 
 type Server struct {
 	cfg           *config.Config
