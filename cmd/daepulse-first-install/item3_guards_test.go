@@ -111,7 +111,7 @@ func TestReservedPathsArchiveManifestRestoreRejected(t *testing.T) {
 			t.Fatalf("isReservedStateRel(%q) must be true", rel)
 		}
 	}
-	for _, okRel := range []string{"state.json", "studio/routing-ab.json", "quality/policy.json"} {
+	for _, okRel := range []string{"state.json", "telemetry/config.json", "quality/policy.json"} {
 		if isReservedStateRel(okRel) {
 			t.Fatalf("isReservedStateRel(%q) must be false", okRel)
 		}

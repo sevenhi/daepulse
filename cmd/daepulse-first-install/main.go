@@ -19,6 +19,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"sort"
 	"strings"
 	"syscall"
 	"unsafe"
@@ -45,6 +46,7 @@ const (
 	permELF        uint32 = 0755
 	permInit       uint32 = 0755
 	permState      uint32 = 0600
+	permReadOnly   uint32 = 0400
 	permBackup     uint32 = 0700
 	permDir        uint32 = 0700
 	defaultDataDir        = "/etc/daepulse"
@@ -72,8 +74,9 @@ var fixedTargetPerms = map[string]uint32{
 }
 
 // privateStateRelPaths lists exact panel private state files backed up/restored.
-// Directory trees (quality/runs, telemetry/*, studio/route-*) are collected via
-// privateStateRelPathsGlob below. operations.json is NEVER included.
+// Directory trees (quality/runs, telemetry/*) are collected via
+// privateStateDirSpecs below. operations.json is NEVER included, and protected
+// dae/rule files are excluded by isForbiddenDaeOrRuleRel in the whitelist.
 var privateStateRelPaths = []string{
 	"state.json",
 	"audit.jsonl",
@@ -84,24 +87,20 @@ var privateStateRelPaths = []string{
 	filepath.Join("quality", "exit.key"),
 	filepath.Join("quality", "watch.json"),
 	filepath.Join("studio", "state.json"),
-	filepath.Join("studio", "rules.json"),
-	filepath.Join("studio", "previous.dae"),
-	filepath.Join("studio", "route-history.json"),
-	filepath.Join("studio", "route-pending.json"),
 	filepath.Join("telemetry", "config.json"),
 	filepath.Join("telemetry", "snapshots.jsonl"),
 }
 
 // privateStateDirSpecs collects all regular non-symlink files directly inside
-// state subdirectories (quality/runs/<id>.json, telemetry/* snapshots, studio
-// route-* files) without ever crossing symlinks.
+// state subdirectories (quality/runs/<id>.json and telemetry/* snapshots)
+// without ever crossing symlinks. dae configs/rule snapshots under studio
+// (rules.json, previous.dae, route-*, routing-*) are intentionally absent and
+// are strictly forbidden from backup/restore.
 var privateStateDirSpecs = []struct {
 	dir    string
 	prefix string
 }{
 	{filepath.Join("quality", "runs"), ""},
-	{filepath.Join("studio"), "route-"},
-	{filepath.Join("studio"), "routing-"},
 	{"telemetry", ""},
 }
 
@@ -119,60 +118,21 @@ func validInstallID(id string) bool {
 	return installIDRE.MatchString(id) && !strings.Contains(id, "..")
 }
 
-// collectPrivateStateFiles enumerates all private state files (relative to
-// dataDir) to back up or reconcile.
-func collectPrivateStateFiles(dataDir string) ([]string, error) {
-	out := append([]string(nil), privateStateRelPaths...)
-	seen := map[string]bool{}
-	for _, r := range out {
-		seen[r] = true
-	}
-	for _, spec := range privateStateDirSpecs {
-		dirPath := filepath.Join(dataDir, spec.dir)
-		entries, err := os.ReadDir(dirPath)
-		if err != nil {
-			if errors.Is(err, syscall.ENOENT) {
-				continue
-			}
-			return nil, err
-		}
-		for _, e := range entries {
-			name := e.Name()
-			if spec.prefix != "" && !strings.HasPrefix(name, spec.prefix) {
-				continue
-			}
-			rel := filepath.Join(spec.dir, name)
-			if name == opsFileName || rel == opsFileName || strings.Contains(name, "operations.json") {
-				continue
-			}
-			// Skip symlinks / non-regular entries safely via Lstat.
-			fi, lerr := os.Lstat(filepath.Join(dirPath, name))
-			if lerr != nil || !fi.Mode().IsRegular() {
-				continue
-			}
-			if !seen[rel] {
-				seen[rel] = true
-				out = append(out, rel)
-			}
-		}
-	}
-	return out, nil
-}
-
 // snapshotTreeFingerprints hashes current target + all existing private state
-// files (keyed by relative path, with "target" for the installed ELF) so we can
-// detect unexpected external mutation during install/rollback operations.
+// files across both whitelisted layouts (keyed by relative path, with "target"
+// for the installed ELF) so we can detect unexpected external mutation during
+// install/rollback operations.
 func snapshotTreeFingerprints(targetPath, dataDir string) (map[string]string, error) {
 	out := map[string]string{}
 	if b, _, _, err := readFileChecked(targetPath); err == nil {
 		out["target"] = shaHex(b)
 	}
-	rels, err := collectPrivateStateFiles(dataDir)
+	entries, err := scanPrivateStateEntries(dataDir)
 	if err != nil {
 		return nil, err
 	}
-	for _, rel := range rels {
-		if b, _, _, err := readFileChecked(filepath.Join(dataDir, rel)); err == nil {
+	for rel, e := range entries {
+		if b, err := readStateEntryChecked(e); err == nil {
 			out[rel] = shaHex(b)
 		}
 	}
@@ -284,12 +244,50 @@ func runFull(mode, target, src, backupDir, expectedSHA, confirm, rootPrefix, dat
 		return 64, fmt.Errorf("unsupported --mode %q", mode)
 	}
 
+	// Dual-layout conflict precheck is strictly read-only and runs BEFORE any
+	// lock-file, backup-dir, marker, state or target write.
+	var preScanEntries map[string]stateFileEntry
+	if mode == modeInstall || mode == modeRollback {
+		ents, serr := scanPrivateStateEntries(effectiveData)
+		if serr != nil {
+			return 1, serr
+		}
+		preScanEntries = ents
+	}
+
 	parentDir := filepath.Dir(effectiveTarget)
+	base := filepath.Base(effectiveTarget)
 	pdir, err := upgrade.OpenDirWalkNoFollow(parentDir, 0700, 0755)
 	if err != nil {
 		return 1, fmt.Errorf("open target dir safely: %w", err)
 	}
 	defer pdir.Close()
+
+	// Validate install payload and aggregate capacity by shared st_dev BEFORE
+	// any lock-file or backup-dir mutation (old artifact + new payload + state
+	// backup + read-only policy copy + rollback reserve bytes/inodes).
+	var installPayload []byte
+	var installSum string
+	if mode == modeInstall {
+		if src == "" {
+			return 64, errors.New("--src is required for install")
+		}
+		installPayload, _, _, err = readFileChecked(src)
+		if err != nil {
+			return 1, fmt.Errorf("read src: %w", err)
+		}
+		installSum = shaHex(installPayload)
+		if installSum != expectedSHA {
+			return 1, fmt.Errorf("src sha256 %s != expected %s", installSum, expectedSHA)
+		}
+		oldSize, oerr := targetExistingSize(pdir, base)
+		if oerr != nil {
+			return 1, fmt.Errorf("measure existing target before capacity preflight: %w", oerr)
+		}
+		if cerr := preflightCapacityDemands(installCapacityDemands(parentDir, effectiveData, int64(len(installPayload)), oldSize, preScanEntries)); cerr != nil {
+			return 1, fmt.Errorf("filesystem capacity preflight: %w", cerr)
+		}
+	}
 
 	// Acquire the shared maintenance flock BEFORE any backup dir creation, marker
 	// verification, target replacement or unlink. Lock busy -> non-zero fail-closed.
@@ -334,6 +332,22 @@ func runFull(mode, target, src, backupDir, expectedSHA, confirm, rootPrefix, dat
 			}
 		}
 	}()
+
+	if mode == modeInstall {
+		// Re-scan/re-measure under the maintenance lock before creating any
+		// backup directory to keep the st_dev aggregate accurate.
+		freshEntries, serr := scanPrivateStateEntries(effectiveData)
+		if serr != nil {
+			return 1, serr
+		}
+		oldSize, oerr := targetExistingSize(pdir, base)
+		if oerr != nil {
+			return 1, fmt.Errorf("measure existing target before capacity preflight: %w", oerr)
+		}
+		if cerr := preflightCapacityDemands(installCapacityDemands(parentDir, effectiveData, int64(len(installPayload)), oldSize, freshEntries)); cerr != nil {
+			return 1, fmt.Errorf("filesystem capacity preflight: %w", cerr)
+		}
+	}
 
 	// Generation-isolated backup root: <backup-root>/backups/<install_id>.
 	// Rollback is strictly read-only on backup directories: never MkdirAtDir or
@@ -433,17 +447,8 @@ func runFull(mode, target, src, backupDir, expectedSHA, confirm, rootPrefix, dat
 	}
 
 	if mode == modeInstall {
-		if src == "" {
-			return 64, errors.New("--src is required for install")
-		}
-		payload, _, _, err := readFileChecked(src)
-		if err != nil {
-			return 1, fmt.Errorf("read src: %w", err)
-		}
-		sum := shaHex(payload)
-		if sum != expectedSHA {
-			return 1, fmt.Errorf("src sha256 %s != expected %s", sum, expectedSHA)
-		}
+		payload := installPayload
+		sum := installSum
 		// Generation marker binds BOTH install_id and payload sha (canonical JSON).
 		marker, _ := json.Marshal(generationMarkerDoc{InstallID: installID, PayloadSHA: sum})
 		if existing, rerr := upgrade.ReadFileAtNoFollow(bdir, "generation.marker", 4096, uint32(os.Geteuid()), permState); rerr == nil {
@@ -466,6 +471,8 @@ func runFull(mode, target, src, backupDir, expectedSHA, confirm, rootPrefix, dat
 			return 1, fmt.Errorf("read original backup manifest: %w", omErr)
 		}
 		origManifest := map[string]string{}
+		var policyReuseBefore policySnapshot
+		policyReuseCheck := false
 		if origExists {
 			origManifest = origManifestRaw
 			backupSHA, ok := origManifest["__target__"]
@@ -486,6 +493,12 @@ func runFull(mode, target, src, backupDir, expectedSHA, confirm, rootPrefix, dat
 				}
 			}
 			fmt.Printf("backup_reused=true original_sha256=%s\n", backupSHA)
+			pbs, pberr := capturePolicySnapshot(effectiveData)
+			if pberr != nil {
+				return 1, fmt.Errorf("capture policy before reentry install: %w", pberr)
+			}
+			policyReuseBefore = pbs
+			policyReuseCheck = true
 		} else {
 			originalSnap := map[string]string{}
 			originalSnap["__installed_sha__"] = sum
@@ -510,6 +523,11 @@ func runFull(mode, target, src, backupDir, expectedSHA, confirm, rootPrefix, dat
 			for k, v := range stateManifest {
 				originalSnap[k] = v
 			}
+			layoutSHA, lerr := readStateLayoutDigest(bdir)
+			if lerr != nil {
+				return 1, fmt.Errorf("read state layout metadata digest: %w", lerr)
+			}
+			originalSnap[stateLayoutSHAKey] = layoutSHA
 			rawOm, _ := json.Marshal(originalSnap)
 			if err := upgrade.AtomicInstallAt(bdir, "original.json", rawOm, permState); err != nil {
 				return 1, err
@@ -536,7 +554,6 @@ func runFull(mode, target, src, backupDir, expectedSHA, confirm, rootPrefix, dat
 		if err := upgrade.FsyncDir(rootBdir); err != nil {
 			return 1, err
 		}
-		base := filepath.Base(effectiveTarget)
 		if err := upgrade.AtomicInstallAt(pdir, base, payload, wantPerm); err != nil {
 			return 1, fmt.Errorf("atomic install: %w", err)
 		}
@@ -568,6 +585,33 @@ func runFull(mode, target, src, backupDir, expectedSHA, confirm, rootPrefix, dat
 		// unexpected concurrent mutation between snapshot and completion).
 		if err := verifyBackedUpStateFingerprints(bdir, effectiveData); err != nil {
 			return 1, err
+		}
+		// quality/policy.json boundary: read-only evidence + before/after
+		// comparison only; install never overwrites or restores it.
+		if policyReuseCheck {
+			after, aerr := capturePolicySnapshot(effectiveData)
+			if aerr != nil {
+				return 1, aerr
+			}
+			if !policySnapshotsEqual(policyReuseBefore, after) {
+				return 1, fmt.Errorf("%w: before=%s after=%s", ErrPolicyMutated, policyReuseBefore.SHA256, after.SHA256)
+			}
+			fmt.Printf("policy_preserved=true present=%t", after.Present)
+			if after.Present {
+				fmt.Printf(" layout=%s sha256=%s", after.Layout, after.SHA256)
+			}
+			fmt.Println()
+		} else {
+			if err := finalizePolicyEvidenceAfterInstall(bdir, effectiveData); err != nil {
+				return 1, err
+			}
+			if pol, ok, perr := readPolicyEvidence(bdir); perr == nil && ok && pol.After != nil {
+				fmt.Printf("policy_preserved=true present=%t", pol.After.Present)
+				if pol.After.Present {
+					fmt.Printf(" layout=%s sha256=%s", pol.After.Layout, pol.After.SHA256)
+				}
+				fmt.Println()
+			}
 		}
 		// 4. Explicit first-install operations.json high-water init (only if absent).
 		if err := ensureFirstInstallOpsHighWater(effectiveData, gotUID); err != nil {
@@ -608,7 +652,6 @@ func runFull(mode, target, src, backupDir, expectedSHA, confirm, rootPrefix, dat
 	if !ok {
 		return 1, fmt.Errorf("%w: missing __target__ in original manifest", ErrFingerprint)
 	}
-	base := filepath.Base(effectiveTarget)
 	markerBForRollback, rerr := upgrade.ReadFileAtNoFollow(bdir, "generation.marker", 4096, uint32(os.Geteuid()), permState)
 	mIDrb, markerSHA, perrMarker := parseGenerationMarker(markerBForRollback)
 	if rerr != nil || perrMarker != nil || mIDrb != installID || (!rollbackPendingSameID && markerSHA != act.PayloadSHA) {
@@ -742,6 +785,31 @@ func runFull(mode, target, src, backupDir, expectedSHA, confirm, rootPrefix, dat
 	// FIRST ROLLBACK or E.1 SAME-install_id PENDING COMPENSATION:
 	// Compensate in reverse order of the interrupted install steps. Each step
 	// is fail-closed and idempotent (already-original state is skipped).
+	rollbackPolicyBefore, pberr := capturePolicySnapshot(effectiveData)
+	if pberr != nil {
+		return 1, fmt.Errorf("capture policy before rollback: %w", pberr)
+	}
+	stateRestoreBytes, stateRestoreInodes, uerr := stateArchiveCapacityUsage(bdir, origManifest)
+	if uerr != nil {
+		return 1, fmt.Errorf("measure rollback state capacity: %w", uerr)
+	}
+	var targetBackupSize int64
+	if origTarget != targetAbsentMark {
+		backupBytes, _, berr := upgrade.ReadFileAtNoFollowAnyUID(bdir, "target-"+origTarget, 64<<20)
+		if berr != nil {
+			return 1, fmt.Errorf("measure rollback target backup: %w", berr)
+		}
+		targetBackupSize = int64(len(backupBytes))
+	}
+	if cerr := preflightCapacityDemands(rollbackCapacityDemands(parentDir, effectiveData, targetBackupSize, stateRestoreBytes, stateRestoreInodes)); cerr != nil {
+		return 1, fmt.Errorf("rollback filesystem capacity preflight: %w", cerr)
+	}
+	// Read-only dual-layout migration preflight BEFORE any live write (including
+	// target restore): restoring a backup entry into a layout that differs from
+	// an existing same-name live entry must fail closed with zero mutations.
+	if err := preflightRestoreStateLayout(bdir, effectiveData); err != nil {
+		return 1, err
+	}
 	if origTarget == targetAbsentMark {
 		// Original target never existed: remove ONLY after verifying current
 		// sha == __installed_sha__ (64 lowercase hex AND cross-checked with
@@ -792,6 +860,18 @@ func runFull(mode, target, src, backupDir, expectedSHA, confirm, rootPrefix, dat
 	if err := verifyBackedUpStateFingerprints(bdir, effectiveData); err != nil {
 		return 1, err
 	}
+	rollbackPolicyAfter, paerr := capturePolicySnapshot(effectiveData)
+	if paerr != nil {
+		return 1, fmt.Errorf("capture policy after rollback: %w", paerr)
+	}
+	if !policySnapshotsEqual(rollbackPolicyBefore, rollbackPolicyAfter) {
+		return 1, fmt.Errorf("%w: before=%s after=%s", ErrPolicyMutated, rollbackPolicyBefore.SHA256, rollbackPolicyAfter.SHA256)
+	}
+	fmt.Printf("policy_preserved=true present=%t", rollbackPolicyAfter.Present)
+	if rollbackPolicyAfter.Present {
+		fmt.Printf(" layout=%s sha256=%s", rollbackPolicyAfter.Layout, rollbackPolicyAfter.SHA256)
+	}
+	fmt.Println()
 	afterOps, afterOpsExists, opsAfterErr := readOpsFingerprint(opsPath)
 	if opsAfterErr != nil {
 		return 1, fmt.Errorf("post-rollback operations.json fingerprint read failed: %w", opsAfterErr)
@@ -845,7 +925,7 @@ func readFileChecked(path string) ([]byte, uint32, uint32, error) {
 		return nil, 0, 0, err
 	}
 	defer dir.Close()
-	fd, err := syscall.Openat(int(dir.Fd()), filepath.Base(path), syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	fd, err := syscall.Openat(int(dir.Fd()), filepath.Base(path), syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, 0, 0, err
 	}
@@ -1168,6 +1248,9 @@ func crossCheckOriginalManifest(bdir *os.File, orig map[string]string) error {
 		if !isStrictHex64(v) || isReservedStateRel(k) {
 			return fmt.Errorf("%w: state-manifest.json reserved key or bad sha %s", ErrFingerprint, k)
 		}
+		if !isWhitelistedStateRel(k) {
+			return fmt.Errorf("%w: state-manifest.json key %s", ErrStatePathOutOfBounds, k)
+		}
 		if orig[k] != v {
 			return fmt.Errorf("%w: original.json and state-manifest.json disagree for %s", ErrFingerprint, k)
 		}
@@ -1179,9 +1262,31 @@ func crossCheckOriginalManifest(bdir *os.File, orig map[string]string) error {
 		if isReservedStateRel(k) {
 			return fmt.Errorf("%w: reserved state key %s in original.json", ErrFingerprint, k)
 		}
+		if !isWhitelistedStateRel(k) {
+			return fmt.Errorf("%w: original.json key %s", ErrStatePathOutOfBounds, k)
+		}
 		if _, ok := sm[k]; !ok {
 			return fmt.Errorf("%w: state-manifest.json missing key %s recorded in original.json", ErrFingerprint, k)
 		}
+	}
+	if _, err := readStateLayoutMetadata(bdir, sm); err != nil {
+		return err
+	}
+	rawLayout, lerr := upgrade.ReadFileAtNoFollow(bdir, stateLayoutFile, 16<<20, uint32(os.Geteuid()), permState)
+	if lerr == nil {
+		want, has := orig[stateLayoutSHAKey]
+		if !has || !isStrictHex64(want) {
+			return fmt.Errorf("%w: state-layout.json exists without valid original.json %s binding", ErrFingerprint, stateLayoutSHAKey)
+		}
+		if shaHex(rawLayout) != want {
+			return fmt.Errorf("%w: state-layout.json digest mismatch with original.json %s", ErrFingerprint, stateLayoutSHAKey)
+		}
+	} else if errors.Is(lerr, syscall.ENOENT) {
+		if _, has := orig[stateLayoutSHAKey]; has {
+			return fmt.Errorf("%w: state-layout.json missing but original.json binds %s", ErrFingerprint, stateLayoutSHAKey)
+		}
+	} else {
+		return fmt.Errorf("read state-layout.json during manifest cross-check: %w", lerr)
 	}
 	return nil
 }
@@ -1284,9 +1389,19 @@ func verifyBackupArchiveIntegrity(bdir *os.File) error {
 	if json.Unmarshal(raw, &manifest) != nil {
 		return ErrFingerprint
 	}
+	if _, err := readStateLayoutMetadata(bdir, manifest); err != nil {
+		return err
+	}
+	if len(manifest) > stateMaxTotalFiles {
+		return fmt.Errorf("%w: state archive file count %d exceeds limit %d", ErrStateLimitExceeded, len(manifest), stateMaxTotalFiles)
+	}
+	var totalBytes uint64
 	for rel, sum := range manifest {
 		if isReservedStateRel(rel) {
 			return fmt.Errorf("%w: reserved path %s in state archive manifest", ErrOpsExcluded, rel)
+		}
+		if !isWhitelistedStateRel(rel) {
+			return fmt.Errorf("%w: path %s in state archive manifest", ErrStatePathOutOfBounds, rel)
 		}
 		if !isStrictHex64(sum) {
 			return fmt.Errorf("%w: non-canonical sha for %s", ErrFingerprint, rel)
@@ -1295,11 +1410,18 @@ func verifyBackupArchiveIntegrity(bdir *os.File) error {
 		if err != nil || shaHex(b) != sum {
 			return fmt.Errorf("%w: archived state backup %s tampered", ErrFingerprint, rel)
 		}
+		totalBytes = saturatingAdd(totalBytes, uint64(len(b)))
+		if totalBytes > stateMaxTotalBytes {
+			return fmt.Errorf("%w: archived state total bytes exceeds limit %d", ErrStateLimitExceeded, stateMaxTotalBytes)
+		}
 	}
 	// Also verify no UNRECORDED files sit inside the backup state/ archive.
 	actual, err := collectArchiveStateFiles(stateRoot, "")
 	if err != nil {
 		return err
+	}
+	if len(actual) > stateMaxTotalFiles {
+		return fmt.Errorf("%w: archived state file count %d exceeds limit %d", ErrStateLimitExceeded, len(actual), stateMaxTotalFiles)
 	}
 	if len(actual) != len(manifest) {
 		return fmt.Errorf("%w: archived state file count %d != manifest count %d", ErrFingerprint, len(actual), len(manifest))
@@ -1308,6 +1430,9 @@ func verifyBackupArchiveIntegrity(bdir *os.File) error {
 		if _, ok := manifest[rel]; !ok {
 			return fmt.Errorf("%w: unrecorded file %s in state archive", ErrFingerprint, rel)
 		}
+	}
+	if err := verifyReadOnlyPolicyBackup(bdir); err != nil {
+		return err
 	}
 	return nil
 }
@@ -1347,33 +1472,74 @@ func collectArchiveStateFiles(dir *os.File, prefix string) ([]string, error) {
 // backupPrivateState saves existing private state files into bdir/state/...
 // and returns the relative-path -> sha256 manifest map.
 func backupPrivateState(bdir *os.File, dataDir string) (map[string]string, error) {
-	rels, err := collectPrivateStateFiles(dataDir)
+	entries, err := scanPrivateStateEntries(dataDir)
 	if err != nil {
 		return nil, err
 	}
+	// Capture read-only policy evidence from the scanned entry (never archive
+	// or modify quality/policy.json).
+	var policyBefore policySnapshot
+	var policyBytes []byte
+	policyFound := false
+	if pe, ok := entries[policyRel]; ok {
+		pb, perr := readStateEntryChecked(pe)
+		if perr != nil {
+			return nil, fmt.Errorf("read policy evidence %s: %w", policyRel, perr)
+		}
+		policyBefore = policySnapshotFromEntry(pe, pb)
+		policyBytes = pb
+		policyFound = true
+	} else {
+		policyBefore = policySnapshot{Present: false, Rel: policyRel}
+	}
 	manifest := map[string]string{}
-	for _, rel := range rels {
+	layouts := map[string]string{}
+	for _, rel := range sortedStateRels(entries) {
+		if isPolicyStateRel(rel) {
+			// quality/policy.json is read-only evidence only; never archive it.
+			continue
+		}
 		if isReservedStateRel(rel) {
 			// Protected runtime files (operations.json, enablement.json,
-			// .first-install.lock) are NEVER archived into state backups; skip
-			// them during collection so a live protected file does not abort
-			// backup, while manifest/archive/restore paths HARD-REJECT them.
+			// .first-install.lock) are NEVER archived into state backups.
 			continue
 		}
-		src := filepath.Join(dataDir, rel)
-		b, _, _, err := readFileChecked(src)
-		if errors.Is(err, syscall.ENOENT) {
-			continue
-		}
-		if err != nil {
-			return nil, fmt.Errorf("backup state %s: %w", rel, err)
+		e := entries[rel]
+		b, rerr := readStateEntryChecked(e)
+		if rerr != nil {
+			return nil, fmt.Errorf("backup state %s: %w", rel, rerr)
 		}
 		if err := writeStateInBackup(bdir, rel, b); err != nil {
 			return nil, err
 		}
 		manifest[rel] = shaHex(b)
+		layouts[rel] = e.Layout
 	}
-	raw, _ := json.Marshal(manifest)
+	// Rescan after reading/writing to detect any concurrent live state changes.
+	afterEntries, err := scanPrivateStateEntries(dataDir)
+	if err != nil {
+		return nil, err
+	}
+	if err := verifyStateScanUnchanged(entries, afterEntries); err != nil {
+		return nil, err
+	}
+	// Also verify policy content itself did not change between evidence read and
+	// the post-scan snapshot.
+	if policyFound {
+		afterPolicy, ok := afterEntries[policyRel]
+		if !ok {
+			return nil, fmt.Errorf("%w: policy disappeared during backup", ErrStateScanChanged)
+		}
+		afterBytes, rerr := readStateEntryChecked(afterPolicy)
+		if rerr != nil {
+			return nil, rerr
+		}
+		if !policySnapshotsEqual(policyBefore, policySnapshotFromEntry(afterPolicy, afterBytes)) {
+			return nil, fmt.Errorf("%w: policy changed during backup", ErrStateScanChanged)
+		}
+	} else if _, ok := afterEntries[policyRel]; ok {
+		return nil, fmt.Errorf("%w: policy appeared during backup", ErrStateScanChanged)
+	}
 	// Always materialize bdir/state (0700) even when zero private state files
 	// were present, so archive verification/reuse/rollback see a consistent dir.
 	stateDir, derr := upgrade.MkdirAtDir(bdir, "state", permDir)
@@ -1381,7 +1547,26 @@ func backupPrivateState(bdir *os.File, dataDir string) (map[string]string, error
 		return nil, derr
 	}
 	_ = stateDir.Close()
+	layoutRaw, _ := json.Marshal(layouts)
+	if err := upgrade.AtomicInstallAt(bdir, stateLayoutFile, layoutRaw, permState); err != nil {
+		return nil, err
+	}
+	raw, _ := json.Marshal(manifest)
 	if err := upgrade.AtomicInstallAt(bdir, "state-manifest.json", raw, permState); err != nil {
+		return nil, err
+	}
+	evidence := policyEvidence{
+		Schema: 1, Rel: policyRel, Boundary: "/etc/daepulse/data/quality/policy.json", Before: policyBefore,
+	}
+	if policyFound {
+		if err := writeReadOnlyPolicyBackup(bdir, policyBytes); err != nil {
+			return nil, err
+		}
+		evidence.BackupFile = policyBackupFile
+		evidence.BackupSHA256 = policyBefore.SHA256
+		evidence.BackupMode = permReadOnly
+	}
+	if err := writePolicyEvidence(bdir, evidence); err != nil {
 		return nil, err
 	}
 	return manifest, nil
@@ -1395,11 +1580,28 @@ func verifyBackedUpStateFingerprints(bdir *os.File, dataDir string) error {
 	if err != nil || !ok {
 		return fmt.Errorf("read original backup manifest failed: %v", err)
 	}
+	stateManifest := map[string]string{}
 	for rel, sum := range want {
 		if rel == "__target__" || strings.HasPrefix(rel, "__") {
 			continue
 		}
-		b, _, _, err := readFileChecked(filepath.Join(dataDir, rel))
+		stateManifest[rel] = sum
+	}
+	layouts, err := readStateLayoutMetadata(bdir, stateManifest)
+	if err != nil {
+		return err
+	}
+	for rel, sum := range stateManifest {
+		if isPolicyStateRel(rel) {
+			// Policy is evidence-only and never restored/overwritten; old
+			// backups may contain a policy archive entry that maps to legacy.
+			continue
+		}
+		dst, perr := stateLivePath(dataDir, layouts[rel], rel)
+		if perr != nil {
+			return perr
+		}
+		b, _, _, err := readFileChecked(dst)
 		if err != nil || shaHex(b) != sum {
 			return fmt.Errorf("%w: state file %s fingerprint mismatch (err=%v)", ErrFingerprint, rel, err)
 		}
@@ -1410,6 +1612,12 @@ func verifyBackedUpStateFingerprints(bdir *os.File, dataDir string) error {
 func writeStateInBackup(bdir *os.File, rel string, data []byte) error {
 	if isReservedStateRel(rel) {
 		return ErrOpsExcluded
+	}
+	if isPolicyStateRel(rel) {
+		return ErrPolicyProtected
+	}
+	if !isWhitelistedStateRel(rel) {
+		return fmt.Errorf("%w: %s", ErrStatePathOutOfBounds, rel)
 	}
 	dirPath := filepath.Join("state", filepath.Dir(rel))
 	parts := splitCleanParts(dirPath)
@@ -1457,6 +1665,42 @@ func readSubdirFileChain(root *os.File, parts []string, maxBytes int64, perm uin
 	return readSubdirFileChain(next, parts[1:], maxBytes, perm)
 }
 
+// preflightRestoreStateLayout validates (read-only) that restoring the backup's
+// recorded state layouts cannot collide with same-name live state in the
+// opposite layout. It performs no writes and is called before target/state
+// mutation on rollback and E.1 compensation.
+func preflightRestoreStateLayout(bdir *os.File, dataDir string) error {
+	raw, err := upgrade.ReadFileAtNoFollow(bdir, "state-manifest.json", 16<<20, uint32(os.Geteuid()), permState)
+	if err != nil {
+		return fmt.Errorf("read state-manifest.json before restore preflight: %w", err)
+	}
+	manifest := map[string]string{}
+	if json.Unmarshal(raw, &manifest) != nil {
+		return ErrFingerprint
+	}
+	layouts, err := readStateLayoutMetadata(bdir, manifest)
+	if err != nil {
+		return err
+	}
+	liveEntries, err := scanPrivateStateEntries(dataDir)
+	if err != nil {
+		return err
+	}
+	for rel := range manifest {
+		if strings.HasPrefix(rel, "__") || isPolicyStateRel(rel) {
+			continue
+		}
+		if !isWhitelistedStateRel(rel) {
+			return fmt.Errorf("%w: %s", ErrStatePathOutOfBounds, rel)
+		}
+		layout := layouts[rel]
+		if live, exists := liveEntries[rel]; exists && live.Layout != layout {
+			return fmt.Errorf("%w: restoring %s to %s layout conflicts with live %s layout", ErrStateLayoutConflict, rel, layout, live.Layout)
+		}
+	}
+	return nil
+}
+
 func restorePrivateState(bdir *os.File, dataDir string) error {
 	// Open backup root state dir; missing backup state dir is fine for fresh install.
 	stateRoot, err := upgrade.OpenDirAt(bdir, "state")
@@ -1475,24 +1719,81 @@ func restorePrivateState(bdir *os.File, dataDir string) error {
 	if json.Unmarshal(raw, &manifest) != nil {
 		return ErrFingerprint
 	}
+	layouts, err := readStateLayoutMetadata(bdir, manifest)
+	if err != nil {
+		return err
+	}
+	type restoreItem struct {
+		rel    string
+		layout string
+		dst    string
+		b      []byte
+	}
+	if len(manifest) > stateMaxTotalFiles {
+		return fmt.Errorf("%w: state manifest file count %d exceeds limit %d", ErrStateLimitExceeded, len(manifest), stateMaxTotalFiles)
+	}
+	// Read-only dual-layout precheck BEFORE any live state or target write:
+	// restoring into a layout that already has the same relative path in the
+	// opposite layout would create a conflicting dual-layout state.
+	liveEntries, lerr := scanPrivateStateEntries(dataDir)
+	if lerr != nil {
+		return lerr
+	}
+	var items []restoreItem
+	totalBytes := uint64(0)
+	// Prevalidate every manifest entry and read/verify the archive before any
+	// live state mutation. Policy entries (present only in legacy 0.4.0
+	// backups) are intentionally skipped and never overwritten/deleted.
 	for rel, sum := range manifest {
 		if isReservedStateRel(rel) {
 			return ErrOpsExcluded
 		}
+		if !isWhitelistedStateRel(rel) {
+			return fmt.Errorf("%w: %s", ErrStatePathOutOfBounds, rel)
+		}
 		if !isStrictHex64(sum) {
 			return ErrFingerprint
 		}
-		b, err := readBackupStateFile(stateRoot, rel)
-		if err != nil {
-			return fmt.Errorf("read backup state %s: %w", rel, err)
+		if isPolicyStateRel(rel) {
+			continue
+		}
+		b, rerr := readBackupStateFile(stateRoot, rel)
+		if rerr != nil {
+			return fmt.Errorf("read backup state %s: %w", rel, rerr)
 		}
 		if shaHex(b) != sum {
 			return fmt.Errorf("%w: backup manifest sha mismatch for %s", ErrFingerprint, rel)
 		}
-		dst := filepath.Join(dataDir, rel)
-		if err := atomicWriteStatePath(dst, b); err != nil {
-			return fmt.Errorf("restore state %s: %w", rel, err)
+		totalBytes = saturatingAdd(totalBytes, uint64(len(b)))
+		if totalBytes > stateMaxTotalBytes {
+			return fmt.Errorf("%w: restore state total bytes exceeds limit %d", ErrStateLimitExceeded, stateMaxTotalBytes)
 		}
+		layout := layouts[rel]
+		if live, exists := liveEntries[rel]; exists && live.Layout != layout {
+			return fmt.Errorf("%w: restoring %s to %s layout conflicts with live %s layout", ErrStateLayoutConflict, rel, layout, live.Layout)
+		}
+		dst, perr := stateLivePath(dataDir, layout, rel)
+		if perr != nil {
+			return perr
+		}
+		items = append(items, restoreItem{rel: rel, layout: layout, dst: dst, b: b})
+	}
+	policyBefore, err := capturePolicySnapshot(dataDir)
+	if err != nil {
+		return fmt.Errorf("capture policy before state restore: %w", err)
+	}
+	sort.Slice(items, func(i, j int) bool { return items[i].rel < items[j].rel })
+	for _, it := range items {
+		if err := atomicWriteStatePath(it.dst, it.b); err != nil {
+			return fmt.Errorf("restore state %s: %w", it.rel, err)
+		}
+	}
+	policyAfter, err := capturePolicySnapshot(dataDir)
+	if err != nil {
+		return fmt.Errorf("capture policy after state restore: %w", err)
+	}
+	if !policySnapshotsEqual(policyBefore, policyAfter) {
+		return fmt.Errorf("%w: policy changed during state restore", ErrPolicyMutated)
 	}
 	return nil
 }
@@ -1505,16 +1806,23 @@ func readBackupStateFile(root *os.File, rel string) ([]byte, error) {
 	if len(parts) == 0 {
 		return nil, ErrUnsafePath
 	}
-	return readSubdirFileChain(root, parts, 16<<20, permState)
+	return readSubdirFileChain(root, parts, stateMaxFileBytes, permState)
 }
 
 // atomicWriteStatePath writes 0600 file via pinned dirfd chain, creating missing
 // private subdirectories 0700 as needed, then reopens to verify exact 0600 + sha.
 func atomicWriteStatePath(dst string, data []byte) error {
+	if len(data) > stateMaxFileBytes {
+		return fmt.Errorf("%w: state data size=%d exceeds per-file limit %d", ErrStateLimitExceeded, len(data), stateMaxFileBytes)
+	}
 	dirPath := filepath.Dir(dst)
 	base := filepath.Base(dst)
 	if base == opsFileName || base == maintLockName || base == "enablement.json" {
 		return ErrOpsExcluded
+	}
+	cleanSlash := filepath.ToSlash(filepath.Clean(dst))
+	if cleanSlash == "/"+policyRel || strings.HasSuffix(cleanSlash, "/"+policyRel) {
+		return ErrPolicyProtected
 	}
 	// Walk from /etc or root prefix safely component by component.
 	absClean := filepath.Clean(dirPath)

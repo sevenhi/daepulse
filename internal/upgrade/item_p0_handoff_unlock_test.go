@@ -290,32 +290,38 @@ func TestInstallShInitOnlyConfigAndLanOpenBusinessRoutes(t *testing.T) {
 	if got := e.procdPanelCommandArgsForInit(initStock); !strings.Contains(strings.Join(got, " "), "-addr") {
 		t.Fatalf("stock OpenWrt init form must include -addr, got %v", got)
 	}
-	// Torn config path in literal CONF= (different from configPath) refused.
+	// Torn config path in literal CONF= (different from configPath) refused,
+	// validating initWrong itself (not the earlier initScript) with the typed
+	// ErrInitCommandForm class so no unrelated error can pass for success.
 	initWrong := filepath.Join(base, "init-wrong-conf.sh")
 	os.WriteFile(initWrong, []byte("CONF=/etc/other/dir/other.yaml\nprocd_set_param command \"$PROG\" -config \"$CONF\"\n"), 0755)
-	if err := e.validateInitCommandForm(); err != nil {
-		t.Fatalf("for install.sh variable CONF string without literal abs path must not false-positive, got %v", err)
+	if err := (&prodRecoverEnv{initScript: initWrong, configPath: cfgP, dataDir: "/etc/daepulse"}).validateInitCommandForm(); !errors.Is(err, ErrInitCommandForm) {
+		t.Fatalf("wrong CONF= init must fail with ErrInitCommandForm, got %v", err)
 	}
 	initWrong2 := filepath.Join(base, "init-wrong2.sh")
 	os.WriteFile(initWrong2, []byte("CONF="+filepath.Join(base, "other.yaml")+"\nprocd_set_param command \"$PROG\" -config \"$CONF\"\n"), 0755)
-	if err := (&prodRecoverEnv{initScript: initWrong2, configPath: cfgP}).validateInitCommandForm(); err == nil {
-		t.Fatal("literal CONF= pointing at different config path than configPath must be rejected")
+	if err := (&prodRecoverEnv{initScript: initWrong2, configPath: cfgP}).validateInitCommandForm(); !errors.Is(err, ErrInitCommandForm) {
+		t.Fatalf("literal CONF= pointing at different config path must fail with ErrInitCommandForm, got %v", err)
 	}
 
-	// 2. Business route acceptance: lan_open 200 JSON vs 401 non-barrier vs 423/503/ERR_BARRIER_ rejection.
+	// 2. Business route acceptance: lan_open 200 real response JSON vs 401
+	// non-barrier vs 423/503/ERR_BARRIER_ rejection.
+	overviewOK := []byte(`{"connected":true,"dae_version":"2026.12.05","api":null,"runtime":{"state":"running"},"memory":{},"direct_stats":{"enabled":true,"attached":true,"up_bytes":0,"down_bytes":0,"last_error":null},"groups":[],"outbounds":[],"rankings":{"top_exits":[],"top_domains":[],"top_devices":[]},"known_devices":[],"telemetry_enabled":false}`)
+	componentOK := `{"name":"daepulse","installed_version":"0.4.0","installed_version_status":"installed","latest_version":"","latest_version_status":"not_checked","status":"not_checked","checksum_material_available":false,"arch":"arm64","os":"linux","binary":{"path":"/usr/bin/daepulse","exists":true,"size_bytes":1},"backup":{"directory":"/etc/daepulse/backups/daepulse","prefix":"daepulse-","exists":false,"count":0,"items":[]},"disk_free_bytes":null}`
+	updatesOK := []byte(`{"latest_version":"","check_status":"not_checked","checksum_material_available":false,"rate_limited":false,"cooldown_remaining_seconds":0,"daepulse":` + componentOK + `,"dae":` + componentOK + `}`)
 	cases := []struct {
 		name  string
 		reply map[string]reply
 		want  bool
 	}{
-		{"lan_open 200 JSON on both", map[string]reply{"/api/overview": {Code: 200, Body: []byte(`{"ok":true}`)}, "/api/system/updates": {Code: 200, Body: []byte(`{"updates":[]}`)}}, true},
+		{"lan_open 200 real JSON on both", map[string]reply{"/api/overview": {Code: 200, Body: overviewOK}, "/api/system/updates": {Code: 200, Body: updatesOK}}, true},
 		{"auth 401 non-barrier on both", map[string]reply{"/api/overview": {Code: 401, Body: []byte(`{"detail":"login required"}`)}, "/api/system/updates": {Code: 401, Body: []byte(`{"detail":"login required"}`)}}, true},
-		{"mixed 200 and 401", map[string]reply{"/api/overview": {Code: 200, Body: []byte(`{"ok":true}`)}, "/api/system/updates": {Code: 401, Body: []byte(`{"detail":"x"}`)}}, true},
+		{"mixed 200 and 401", map[string]reply{"/api/overview": {Code: 200, Body: overviewOK}, "/api/system/updates": {Code: 401, Body: []byte(`{"detail":"x"}`)}}, true},
 		{"423 locked rejected", map[string]reply{"/api/overview": {Code: 423}, "/api/system/updates": {Code: 423}}, false},
 		{"503 service unavailable rejected", map[string]reply{"/api/overview": {Code: 503}, "/api/system/updates": {Code: 503}}, false},
-		{"one 423 rejected", map[string]reply{"/api/overview": {Code: 200, Body: []byte(`{"ok":1}`)}, "/api/system/updates": {Code: 423}}, false},
+		{"one 423 rejected", map[string]reply{"/api/overview": {Code: 200, Body: overviewOK}, "/api/system/updates": {Code: 423}}, false},
 		{"401 with ERR_BARRIER_AUTH_REQUIRED rejected", map[string]reply{"/api/overview": {Code: 401, Body: []byte(`{"error_code":"ERR_BARRIER_AUTH_REQUIRED"}`)}, "/api/system/updates": {Code: 401, Body: []byte(`{"error_code":"ERR_BARRIER_AUTH_REQUIRED"}`)}}, false},
-		{"200 with ERR_BARRIER_ body rejected", map[string]reply{"/api/overview": {Code: 200, Body: []byte(`{"error_code":"ERR_BARRIER_UNVERIFIED"}`)}, "/api/system/updates": {Code: 200, Body: []byte(`{"ok":1}`)}}, false},
+		{"200 with ERR_BARRIER_ body rejected", map[string]reply{"/api/overview": {Code: 200, Body: []byte(`{"error_code":"ERR_BARRIER_UNVERIFIED"}`)}, "/api/system/updates": {Code: 200, Body: updatesOK}}, false},
 		{"200 empty or non-JSON body rejected", map[string]reply{"/api/overview": {Code: 200, Body: nil}, "/api/system/updates": {Code: 200, Body: []byte("not-json")}}, false},
 	}
 	for _, tc := range cases {
