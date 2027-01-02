@@ -4,8 +4,10 @@ package upgrade
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -24,16 +26,50 @@ type ProductionPaths struct {
 	PanelBin   string
 	Upgrader   string
 	InitScript string
+	// MaterialDir is the operator-staged signed material directory for the
+	// current release (13 release assets + receipt.json). FloorMaterialDir is
+	// the independently preserved signed 0.4.0 release material used to land
+	// the rollback floor. Empty values default relative to VaultDir for test
+	// roots and to /etc/daepulse/upgrade/{material,material-0.4.0} in production.
+	MaterialDir      string
+	FloorMaterialDir string
 }
 
 func DefaultProductionPaths() ProductionPaths {
 	return ProductionPaths{
-		VaultDir:   ProductionVaultDir,
-		Enablement: ProductionEnablementPath,
-		PanelBin:   "/usr/bin/daepulse",
-		Upgrader:   EnablementTargetUpgraderPath,
-		InitScript: EnablementTargetInitPath,
+		VaultDir:         ProductionVaultDir,
+		Enablement:       ProductionEnablementPath,
+		PanelBin:         "/usr/bin/daepulse",
+		Upgrader:         EnablementTargetUpgraderPath,
+		InitScript:       EnablementTargetInitPath,
+		MaterialDir:      "/etc/daepulse/upgrade/material",
+		FloorMaterialDir: "/etc/daepulse/upgrade/material-0.4.0",
 	}
+}
+
+const (
+	defaultMaterialDir      = "/etc/daepulse/upgrade/material"
+	defaultFloorMaterialDir = "/etc/daepulse/upgrade/material-0.4.0"
+)
+
+func (p ProductionPaths) materialDir() string {
+	if p.MaterialDir != "" {
+		return p.MaterialDir
+	}
+	if p.VaultDir != "" && p.VaultDir != ProductionVaultDir {
+		return filepath.Join(filepath.Dir(p.VaultDir), "material")
+	}
+	return defaultMaterialDir
+}
+
+func (p ProductionPaths) floorMaterialDir() string {
+	if p.FloorMaterialDir != "" {
+		return p.FloorMaterialDir
+	}
+	if p.VaultDir != "" && p.VaultDir != ProductionVaultDir {
+		return filepath.Join(filepath.Dir(p.VaultDir), "material-0.4.0")
+	}
+	return defaultFloorMaterialDir
 }
 
 // ErrInFlightMismatch indicates a --job/--nonce pair that does NOT match the
@@ -481,8 +517,11 @@ func rerrIfFatal(err error) error {
 }
 
 // RunJob strictly binds (job, nonce): requires an existing active in-flight job
-// on disk with EXACTLY matching Job and Nonce. Never starts a new task from an
-// open/idle/manual state.
+// on disk with EXACTLY matching Job and Nonce. For a prepared production job it
+// acts as the S95/procd worker: writes the pre-ACK handoff (lock-free by
+// machine contract while the parent holds the lock), waits for the parent's
+// armed transition, then drives execute. If the worker respawns after ACK it
+// falls back to strict recovery using the same job/nonce identity.
 func (c *ProdMachineController) RunJob(ctx context.Context, job, nonce string, timeout time.Duration) (bool, ProdStatus, error) {
 	ok, st, err := c.HasInFlightMatching("", job, nonce)
 	if err != nil {
@@ -491,7 +530,151 @@ func (c *ProdMachineController) RunJob(ctx context.Context, job, nonce string, t
 	if !ok {
 		return false, st, ErrInFlightMismatch
 	}
-	return c.RecoverInFlight(ctx, st.Job, st.Nonce, timeout)
+	if job == "" && nonce == "" {
+		// Legacy boot/worker recovery without identity: recover matched in-flight job.
+		return c.RecoverInFlight(ctx, st.Job, st.Nonce, timeout)
+	}
+	// Worker invocation must supply the full exact identity; a partial/mismatched
+	// identity is never treated as a fresh or recoverable job.
+	if job != st.Job || nonce != st.Nonce {
+		return false, st, ErrInFlightMismatch
+	}
+	if !identifier.MatchString(job) || !identifier.MatchString(nonce) {
+		return false, st, ErrInFlightMismatch
+	}
+	if timeout <= 0 || timeout > 120*time.Second {
+		timeout = 60 * time.Second
+	}
+	deadline := time.Now().Add(timeout)
+	env := newProdRecoverEnv(c.paths)
+	m := c.newMachine(nil, env)
+	self := prodSelfExecutorFor(job, nonce)
+	a := ack{job, nonce, self}
+	acked := false
+	for {
+		if ctx != nil && ctx.Err() != nil {
+			return true, st, ctx.Err()
+		}
+		if time.Now().After(deadline) {
+			return true, st, fmt.Errorf("RunJob timeout for %s", job)
+		}
+		v, oerr := c.openRWVaultExisting()
+		if oerr != nil {
+			return true, st, oerr
+		}
+		cur, lerr := v.load()
+		v.close()
+		if lerr != nil {
+			return true, st, lerr
+		}
+		if cur.Job != job || cur.Nonce != nonce {
+			return true, st, ErrInFlightMismatch
+		}
+		switch cur.Phase {
+		case prepared:
+			if !acked {
+				v2, oerr := c.openRWVaultExisting()
+				if oerr != nil {
+					return true, st, oerr
+				}
+				m.v = v2
+				_, aerr := m.acknowledge(a)
+				v2.close()
+				if aerr == nil {
+					acked = true
+				} else if errors.Is(aerr, denied) {
+					// If the ACK already exists from this same worker identity
+					// (procd respawn during handshake), continue waiting for armed.
+					if !c.ackMatches(job, nonce, self) {
+						return true, st, fmt.Errorf("worker acknowledge denied: %w", aerr)
+					}
+					acked = true
+				} else {
+					return true, st, aerr
+				}
+			}
+		case armed:
+			if cur.Worker != self {
+				// Respawned worker process changed PID; recover under strict identity.
+				return c.RecoverInFlight(ctx, job, nonce, time.Until(deadline))
+			}
+			v2, oerr := c.openRWVaultExisting()
+			if oerr != nil {
+				return true, st, oerr
+			}
+			m.v = v2
+			eerr := m.execute(a)
+			v2.close()
+			if eerr == nil {
+				nst, _ := c.SnapshotRO()
+				return true, nst, nil
+			}
+			if errors.Is(eerr, busy) || errors.Is(eerr, vaultLockBusy) {
+				// Parent still holds the lock while flushing 202/grace; retry.
+				time.Sleep(100 * time.Millisecond)
+				continue
+			}
+			if errors.Is(eerr, denied) {
+				// State may have advanced (terminal) or worker identity changed.
+				nowSt, serr := c.SnapshotRO()
+				if serr == nil && nowSt.Job == job && nowSt.Nonce == nonce {
+					if nowSt.Phase == string(armed) {
+						return c.RecoverInFlight(ctx, job, nonce, time.Until(deadline))
+					}
+					if !phaseIsActiveInFlight(phase(nowSt.Phase)) || nowSt.Phase == string(manual) {
+						return true, nowSt, nil
+					}
+				}
+			}
+			return true, st, eerr
+		case switching, verifying, rolling, restoring, boot:
+			return c.RecoverInFlight(ctx, job, nonce, time.Until(deadline))
+		case manual:
+			return true, ProdStatus{Phase: string(manual), Job: job, Nonce: nonce, VaultOpen: true}, errors.New("job requires manual recovery")
+		default:
+			// Terminal phase: nothing more to execute.
+			nst, _ := c.SnapshotRO()
+			return true, nst, nil
+		}
+		select {
+		case <-ctx.Done():
+			return true, st, ctx.Err()
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+}
+
+func (c *ProdMachineController) ackMatches(job, nonce string, x executor) bool {
+	v, lf, err := c.openVaultLocked(syscall.LOCK_SH)
+	if err != nil {
+		return false
+	}
+	defer func() {
+		_ = syscall.Flock(int(lf.Fd()), syscall.LOCK_UN)
+		v.close()
+	}()
+	raw, _, rerr := v.read("handoff."+job+".ack", 0600)
+	if rerr != nil {
+		return false
+	}
+	var a ack
+	return json.Unmarshal(raw, &a) == nil && a == (ack{job, nonce, x})
+}
+
+func prodSelfExecutorFor(job, nonce string) executor {
+	bid := readBootIDBounded()
+	if bid == "" {
+		bid = "unknown-boot"
+	}
+	t := int64(1)
+	if p, err := procProcess(os.Getpid()); err == nil && p.Ticks > 0 {
+		t = p.Ticks
+	}
+	uuid := randomID()
+	if identifier.MatchString(job) && identifier.MatchString(nonce) {
+		uuid = workerUUIDFor(job, nonce)
+	}
+	return executor{Proc: process{Boot: bid, PID: int64(os.Getpid()), Ticks: t}, UUID: uuid}
 }
 
 func prodSelfExecutor() executor {
@@ -545,10 +728,21 @@ func clearManualProbeDead(p process) error {
 }
 
 func (c *ProdMachineController) ClearManualFailure() error {
-	return c.clearManualFailureWithHook(clearManualBeforeUnlinkHook)
+	return c.clearManualFailureWithExpected("", clearManualBeforeUnlinkHook)
+}
+
+func (c *ProdMachineController) ClearManualFailureForJob(expectedJob string) error {
+	if !identifier.MatchString(expectedJob) {
+		return errors.New("clear-manual-failure requires full 32-hex expected job id")
+	}
+	return c.clearManualFailureWithExpected(expectedJob, clearManualBeforeUnlinkHook)
 }
 
 func (c *ProdMachineController) clearManualFailureWithHook(hook func() error) error {
+	return c.clearManualFailureWithExpected("", hook)
+}
+
+func (c *ProdMachineController) clearManualFailureWithExpected(expectedJob string, hook func() error) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	v, err := c.openRWVaultExisting()
@@ -576,8 +770,59 @@ func (c *ProdMachineController) clearManualFailureWithHook(hook func() error) er
 			return errors.New("state is not failed_manual_required")
 		}
 	}
+	if expectedJob != "" && s.Phase == manual && s.Job != expectedJob {
+		return fmt.Errorf("expected failed job %s does not match vault job %s", expectedJob, s.Job)
+	}
 	if err := clearManualProbeDead(s.Worker.Proc); err != nil {
 		return err
+	}
+	// Confirm no live worker instance remains for this job/nonce.
+	if s.Job != "" && s.Nonce != "" {
+		if _, live := findUpgraderWorker(c.paths.Upgrader, s.Job, s.Nonce); live {
+			return errors.New("live upgrader instance still running for failed job")
+		}
+	}
+	// Confirm no incomplete component swap remains: no restore artifact and any
+	// staged vault panel / managed target must still be the signed old image.
+	if s.Restore.Ino != 0 {
+		return errors.New("incomplete restore/swap marker present; refuse clear")
+	}
+	if names, derr := os.ReadDir(fmt.Sprintf("/proc/self/fd/%d", v.fd())); derr == nil {
+		for _, ent := range names {
+			if strings.HasPrefix(ent.Name(), "restore-") {
+				return errors.New("incomplete restore artifact present; refuse clear")
+			}
+		}
+		if pb, _, perr := v.read("panel", 0555); perr == nil && len(s.Old.Raw) > 0 {
+			if _, cerr := s.Old.check(productionKeys(), pb, "0.0.0", runtime.GOARCH); cerr != nil {
+				return errors.New("vault panel does not verify as signed old image; incomplete swap")
+			}
+		} else if perr == nil && len(s.Old.Raw) == 0 {
+			return errors.New("cannot verify vault panel against missing signed old proof")
+		}
+	}
+	if s.Backup.Ino != 0 {
+		backupBytes, backupID, berr := v.read(s.backup(), 0555)
+		if berr != nil || backupID != s.Backup {
+			return fmt.Errorf("post-recovery backup missing/unsafe; refuse clear: %w", berr)
+		}
+		if len(s.Old.Raw) == 0 || digest(backupBytes) != s.Old.SHA {
+			return errors.New("post-recovery backup content does not match signed old image; refuse clear")
+		}
+		if _, cerr := s.Old.check(productionKeys(), backupBytes, "0.0.0", runtime.GOARCH); cerr != nil {
+			return fmt.Errorf("post-recovery backup signature verification failed; refuse clear: %w", cerr)
+		}
+	}
+	if c.paths.PanelBin != "" {
+		if f, oerr := os.OpenFile(c.paths.PanelBin, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0); oerr == nil {
+			b, _ := io.ReadAll(io.LimitReader(f, binaryLimit+1))
+			_ = f.Close()
+			if len(s.Old.SHA) == 64 && digest(b) != s.Old.SHA {
+				return errors.New("installed panel differs from signed old image; incomplete component swap")
+			}
+		} else if !errors.Is(oerr, syscall.ENOENT) {
+			return fmt.Errorf("managed panel stat/read failed; refuse clear: %w", oerr)
+		}
 	}
 	name := "failed-" + s.Nonce
 	var sealID fileID
@@ -616,6 +861,20 @@ func (c *ProdMachineController) clearManualFailureWithHook(hook func() error) er
 	back, err := v.load()
 	if err != nil || back.Phase != idle || back.Job != "" {
 		return fmt.Errorf("post-ClearManualFailure reload verification failed: phase=%s job=%q err=%v", back.Phase, back.Job, err)
+	}
+	// Persist a redacted audit record (opaque job id + phase transition + time;
+	// nonce only as a salted digest, no tokens/keys/secrets).
+	audit, _ := json.Marshal(struct {
+		Schema        string `json:"schema"`
+		Action        string `json:"action"`
+		Job           string `json:"job_id"`
+		PreviousPhase string `json:"previous_phase"`
+		NewPhase      string `json:"new_phase"`
+		NonceSHA256   string `json:"nonce_sha256_prefix"`
+		ClearedAt     string `json:"cleared_at"`
+	}{"manual-clear-audit-v1", "clear-manual-failure-vault", s.Job, string(manual), string(idle), digest([]byte(s.Nonce))[:16], time.Now().UTC().Format(time.RFC3339Nano)})
+	if err := AtomicInstallAt(v.dir, "manual-clear-audit.json", audit, 0600); err != nil {
+		return fmt.Errorf("vault manual failure cleared but audit persist failed: %w", err)
 	}
 	_ = v.dir.Sync()
 	return nil

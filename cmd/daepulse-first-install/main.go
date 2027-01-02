@@ -789,7 +789,17 @@ func runFull(mode, target, src, backupDir, expectedSHA, confirm, rootPrefix, dat
 	if pberr != nil {
 		return 1, fmt.Errorf("capture policy before rollback: %w", pberr)
 	}
-	stateRestoreBytes, stateRestoreInodes, uerr := stateArchiveCapacityUsage(bdir, origManifest)
+	stateManifest := map[string]string{}
+	for rel, sum := range origManifest {
+		if !strings.HasPrefix(rel, "__") {
+			stateManifest[rel] = sum
+		}
+	}
+	stateLayouts, lerr := readStateLayoutMetadata(bdir, stateManifest)
+	if lerr != nil {
+		return 1, lerr
+	}
+	legacyRestoreBytes, legacyRestoreInodes, dataRestoreBytes, dataRestoreInodes, uerr := stateArchiveCapacityUsageByLayout(bdir, stateManifest, stateLayouts)
 	if uerr != nil {
 		return 1, fmt.Errorf("measure rollback state capacity: %w", uerr)
 	}
@@ -801,7 +811,7 @@ func runFull(mode, target, src, backupDir, expectedSHA, confirm, rootPrefix, dat
 		}
 		targetBackupSize = int64(len(backupBytes))
 	}
-	if cerr := preflightCapacityDemands(rollbackCapacityDemands(parentDir, effectiveData, targetBackupSize, stateRestoreBytes, stateRestoreInodes)); cerr != nil {
+	if cerr := preflightCapacityDemands(rollbackCapacityDemandsForLayouts(parentDir, effectiveData, targetBackupSize, legacyRestoreBytes, legacyRestoreInodes, dataRestoreBytes, dataRestoreInodes)); cerr != nil {
 		return 1, fmt.Errorf("rollback filesystem capacity preflight: %w", cerr)
 	}
 	// Read-only dual-layout migration preflight BEFORE any live write (including
@@ -1296,7 +1306,7 @@ func crossCheckOriginalManifest(bdir *os.File, orig map[string]string) error {
 // targetSHAOpenatNoFollow opens target under pdir with O_NOFOLLOW and streams
 // its SHA-256 from the opened FD, returning (sha, dev, ino, err).
 func targetSHAOpenatNoFollow(pdir *os.File, base string) (string, uint64, uint64, error) {
-	fd, err := syscall.Openat(int(pdir.Fd()), base, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	fd, err := syscall.Openat(int(pdir.Fd()), base, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
 	if err != nil {
 		return "", 0, 0, err
 	}

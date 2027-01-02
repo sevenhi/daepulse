@@ -49,7 +49,17 @@ type upgradeStatus struct {
 }
 type upgradeController interface {
 	status(job string) upgradeStatus
+}
+
+// legacyUpgradeController is the test/VM in-process admission seam.
+type legacyUpgradeController interface {
 	accept(job, action, target string, parts map[string][]byte) bool
+}
+
+// productionAdmissionController is implemented by prodServerController and
+// delegates to internal/upgrade machine.admit with full proof/gate/lock flow.
+type productionAdmissionController interface {
+	acceptProduction(w http.ResponseWriter, r *http.Request, job, action, target, session string, parts map[string][]byte, checkEnablement func() error) upgrade.ProdAdmitResult
 }
 type confirmation struct {
 	session                      [32]byte
@@ -321,7 +331,14 @@ func (a *upgradeAPI) serve(w http.ResponseWriter, r *http.Request, action string
 	}
 	view := a.snapshot("")
 	if view.Phase == "failed_manual_required" || view.Phase == "unknown" || a.journal == nil {
-		upgradeError(w, 423, "ERR_MANUAL_REQUIRED")
+		// Production admission contract maps mutex conflict/manual lock to 409;
+		// legacy VM/in-process controllers keep their historical 423 seam.
+		_, isProdAdmission := a.controller.(productionAdmissionController)
+		if isProdAdmission && platformExecutionEnabled {
+			upgradeError(w, 409, "ERR_MANUAL_REQUIRED")
+		} else {
+			upgradeError(w, 423, "ERR_MANUAL_REQUIRED")
+		}
 		return
 	}
 	now := time.Now()
@@ -404,7 +421,8 @@ func (a *upgradeAPI) serve(w http.ResponseWriter, r *http.Request, action string
 			upgradeError(w, status, "ERR_BUNDLE")
 			return
 		}
-		if hex.EncodeToString(parts["binary"]) != target {
+		digestBytes := sha256.Sum256(parts["binary"])
+		if hex.EncodeToString(digestBytes[:]) != target {
 			if cerr := abortPreparing("aborted_recovered"); cerr != nil {
 				upgradeError(w, 503, "ERR_OPERATION_UNKNOWN")
 				return
@@ -413,7 +431,35 @@ func (a *upgradeAPI) serve(w http.ResponseWriter, r *http.Request, action string
 			return
 		}
 	}
-	if !a.controller.accept(c.job, action, target, parts) {
+	if pc, ok := a.controller.(productionAdmissionController); ok {
+		// Production admission owns the 202 response (including full body
+		// write/flush and post-flush grace tightening). Never write a second
+		// response here.
+		if platformExecutionEnabled {
+			res := pc.acceptProduction(w, r, c.job, action, target, hex.EncodeToString(session[:]), parts, a.verifyLocalEnablement)
+			if res.Status == 202 || res.Committed {
+				return
+			}
+			if res.LeavePreparing {
+				if cerr := abortPreparing("failed_manual_required"); cerr != nil {
+					upgradeError(w, 503, "ERR_OPERATION_UNKNOWN")
+					return
+				}
+			} else {
+				if cerr := abortPreparing("aborted_rejected"); cerr != nil {
+					upgradeError(w, 503, "ERR_OPERATION_UNKNOWN")
+					return
+				}
+			}
+			if res.ErrorCode == "" {
+				res.ErrorCode = "ERR_BUSY"
+			}
+			upgradeError(w, res.Status, res.ErrorCode)
+			return
+		}
+		// platformExecutionEnabled is false only on non-arm64/test builds; keep
+		// the admission seam disabled there so visible transitional tests can
+		// still exercise journal rejection.
 		if cerr := abortPreparing("aborted_rejected"); cerr != nil {
 			upgradeError(w, 503, "ERR_OPERATION_UNKNOWN")
 			return
@@ -421,7 +467,23 @@ func (a *upgradeAPI) serve(w http.ResponseWriter, r *http.Request, action string
 		upgradeError(w, 409, "ERR_BUSY")
 		return
 	}
-	writeJSON(w, 202, map[string]string{"job_id": c.job})
+	if lc, ok := a.controller.(legacyUpgradeController); ok {
+		if !lc.accept(c.job, action, target, parts) {
+			if cerr := abortPreparing("aborted_rejected"); cerr != nil {
+				upgradeError(w, 503, "ERR_OPERATION_UNKNOWN")
+				return
+			}
+			upgradeError(w, 409, "ERR_BUSY")
+			return
+		}
+		writeJSON(w, 202, map[string]string{"job_id": c.job})
+		return
+	}
+	if cerr := abortPreparing("aborted_rejected"); cerr != nil {
+		upgradeError(w, 503, "ERR_OPERATION_UNKNOWN")
+		return
+	}
+	upgradeError(w, 503, "ERR_UPGRADE_EXECUTION_DISABLED")
 }
 
 // manualFailureClearer is implemented by controllers that support local manual
@@ -452,7 +514,7 @@ func (a *upgradeAPI) clearManualFailure() error {
 }
 
 const overhead = 256 << 10
-const bundleLimit = 64<<20 + 64<<10 + 4<<10 + overhead
+const bundleLimit = 64<<20 + 64<<10 + 4<<10 + 8<<10 + overhead
 
 type countedBody struct {
 	io.Reader
@@ -474,7 +536,10 @@ func readBundle(w http.ResponseWriter, r *http.Request) (map[string][]byte, int)
 	}
 	body := &countedBody{Reader: http.MaxBytesReader(w, r.Body, bundleLimit)}
 	reader := multipart.NewReader(body, params["boundary"])
-	limits := map[string]int64{"binary": 64 << 20, "manifest": 64 << 10, "signature": 4 << 10}
+	limits := map[string]int64{
+		"binary": 64 << 20, "manifest": 64 << 10, "signature": 4 << 10,
+		"recovery_auth": 64 << 10, "recovery_auth_sig": 4 << 10,
+	}
 	parts := map[string][]byte{}
 	var payload int64
 	failure := func(err error) (map[string][]byte, int) {
@@ -497,18 +562,8 @@ func readBundle(w http.ResponseWriter, r *http.Request) (map[string][]byte, int)
 		if limit == 0 || parts[name] != nil || part.Header.Get("Content-Encoding") != "" || part.Header.Get("Content-Transfer-Encoding") != "" {
 			return nil, 400
 		}
-		// The mock receives the ELF digest only. Never stage or retain executable bytes.
-		var data []byte
-		var size int64
-		limited := io.LimitReader(part, limit+1)
-		if name == "binary" {
-			h := sha256.New()
-			size, err = io.Copy(h, limited)
-			data = h.Sum(nil)
-		} else {
-			data, err = io.ReadAll(limited)
-			size = int64(len(data))
-		}
+		data, err := io.ReadAll(io.LimitReader(part, limit+1))
+		size := int64(len(data))
 		payload += size
 		if size > limit || body.n-payload > overhead+4096 {
 			return nil, 413
@@ -524,7 +579,17 @@ func readBundle(w http.ResponseWriter, r *http.Request) (map[string][]byte, int)
 	if body.n-payload > overhead {
 		return nil, 413
 	}
-	if len(parts) != 3 {
+	if len(parts) < 3 || len(parts) > 5 {
+		return nil, 400
+	}
+	for _, req := range []string{"binary", "manifest", "signature"} {
+		if len(parts[req]) == 0 {
+			return nil, 400
+		}
+	}
+	// recovery_auth / recovery_auth_sig are optional pairs; a lone half is a
+	// malformed bundle. Target binding is checked by the production verifier.
+	if (len(parts["recovery_auth"]) == 0) != (len(parts["recovery_auth_sig"]) == 0) {
 		return nil, 400
 	}
 	return parts, 0

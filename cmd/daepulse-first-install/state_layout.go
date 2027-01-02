@@ -590,25 +590,33 @@ func verifyReadOnlyPolicyBackup(bdir *os.File) error {
 	if !ok {
 		return nil
 	}
+	recordsBackup := ev.BackupFile != "" || ev.BackupSHA256 != "" || ev.BackupMode != 0
+	// Metadata that records ANY policy-backup field commits the backup to the
+	// independent 0400 copy. A missing/unreadable copy must fail immediately
+	// instead of being mistaken for "no policy was present".
+	if recordsBackup {
+		if ev.BackupFile != policyBackupFile || ev.BackupSHA256 != ev.Before.SHA256 ||
+			ev.BackupMode != permReadOnly || ev.Before.Present == false {
+			return fmt.Errorf("%w: policy-evidence backup metadata mismatch", ErrFingerprint)
+		}
+		b, rerr := upgrade.ReadFileAtNoFollow(bdir, policyBackupFile, stateMaxFileBytes, uint32(os.Geteuid()), permReadOnly)
+		if rerr != nil {
+			return fmt.Errorf("%w: read-only policy backup missing/unsafe: %v", ErrFingerprint, rerr)
+		}
+		if int64(len(b)) != ev.Before.Size || shaHex(b) != ev.Before.SHA256 {
+			return fmt.Errorf("%w: read-only policy backup content mismatch", ErrFingerprint)
+		}
+		return nil
+	}
 	if !ev.Before.Present {
-		// A copy without evidence is unexpected for new backups; verify it is
-		// absent or still a read-only regular copy rather than ignoring tampering.
+		// No backup metadata means no policy existed before install. An
+		// unexpected copy is still verified read-only if present.
 		if _, rerr := upgrade.ReadFileAtNoFollow(bdir, policyBackupFile, stateMaxFileBytes, uint32(os.Geteuid()), permReadOnly); rerr != nil && !errors.Is(rerr, syscall.ENOENT) {
 			return fmt.Errorf("%w: unexpected policy backup copy: %v", ErrFingerprint, rerr)
 		}
 		return nil
 	}
-	if ev.BackupFile != policyBackupFile || ev.BackupSHA256 != ev.Before.SHA256 || ev.BackupMode != permReadOnly {
-		return fmt.Errorf("%w: policy-evidence backup metadata mismatch", ErrFingerprint)
-	}
-	b, err := upgrade.ReadFileAtNoFollow(bdir, policyBackupFile, stateMaxFileBytes, uint32(os.Geteuid()), permReadOnly)
-	if err != nil {
-		return fmt.Errorf("%w: read-only policy backup missing/unsafe: %v", ErrFingerprint, err)
-	}
-	if int64(len(b)) != ev.Before.Size || shaHex(b) != ev.Before.SHA256 {
-		return fmt.Errorf("%w: read-only policy backup content mismatch", ErrFingerprint)
-	}
-	return nil
+	return fmt.Errorf("%w: policy evidence records present policy without backup metadata", ErrFingerprint)
 }
 
 func policyEvidenceDocName() string { return policyEvidenceDoc }
@@ -735,6 +743,16 @@ func saturatingAdd(a, b uint64) uint64 {
 	return a + b
 }
 
+// validateStatfsCounts rejects abnormal filesystem counters where a filesystem
+// reports zero total inodes but positive free inodes; capacity math must fail
+// closed rather than treating that as ample free inode space.
+func validateStatfsCounts(files, ffree uint64) error {
+	if files == 0 && ffree > 0 {
+		return fmt.Errorf("abnormal fstatfs inode counts: files=0 ffree=%d", ffree)
+	}
+	return nil
+}
+
 // filesystemCapacityAt measures available blocks and inodes using Go Fstat,
 // Fstatat and Fstatfs on a directory FD. If path does not exist yet, it walks
 // up to the nearest existing ancestor directory.
@@ -750,6 +768,9 @@ func filesystemCapacityAt(path string) (filesystemCapacity, error) {
 			}
 			var fs syscall.Statfs_t
 			if err := syscall.Fstatfs(int(dir.Fd()), &fs); err != nil {
+				return filesystemCapacity{}, err
+			}
+			if err := validateStatfsCounts(fs.Files, fs.Ffree); err != nil {
 				return filesystemCapacity{}, err
 			}
 			bsize := uint64(fs.Bsize)
@@ -780,6 +801,23 @@ type capacityDemand struct {
 	Path   string
 	Bytes  uint64
 	Inodes uint64
+}
+
+// roundUpBlock rounds a byte demand up to the filesystem block size so a
+// preflight never accepts a demand that cannot be allocated in whole blocks.
+func roundUpBlock(n, blockSize uint64) uint64 {
+	if n == 0 || blockSize == 0 {
+		return n
+	}
+	rem := n % blockSize
+	if rem == 0 {
+		return n
+	}
+	add := blockSize - rem
+	if n > ^uint64(0)-add {
+		return ^uint64(0)
+	}
+	return n + add
 }
 
 type capacityLookupFunc func(string) (filesystemCapacity, error)
@@ -832,9 +870,10 @@ func preflightCapacityDemands(demands []capacityDemand) error {
 		if !a.hasDemand {
 			continue
 		}
-		if a.cap.AvailBytes < a.needBytes || a.cap.AvailInodes < a.needInodes {
+		needBytes := roundUpBlock(a.needBytes, a.cap.BlockSize)
+		if a.cap.AvailBytes < needBytes || a.cap.AvailInodes < a.needInodes {
 			return fmt.Errorf("%w: filesystem dev=%d avail_bytes=%d need_bytes=%d avail_inodes=%d need_inodes=%d",
-				ErrInsufficientSpace, a.cap.Dev, a.cap.AvailBytes, a.needBytes, a.cap.AvailInodes, a.needInodes)
+				ErrInsufficientSpace, a.cap.Dev, a.cap.AvailBytes, needBytes, a.cap.AvailInodes, a.needInodes)
 		}
 	}
 	return nil
@@ -869,9 +908,10 @@ func preflightFilesystemSpace(paths []string, needBytes, needInodes uint64) erro
 		return errors.New("no filesystem paths supplied for capacity preflight")
 	}
 	for _, cap := range seen {
-		if cap.AvailBytes < needBytes || cap.AvailInodes < needInodes {
+		rounded := roundUpBlock(needBytes, cap.BlockSize)
+		if cap.AvailBytes < rounded || cap.AvailInodes < needInodes {
 			return fmt.Errorf("%w: filesystem dev=%d avail_bytes=%d need_bytes=%d avail_inodes=%d need_inodes=%d",
-				ErrInsufficientSpace, cap.Dev, cap.AvailBytes, needBytes, cap.AvailInodes, needInodes)
+				ErrInsufficientSpace, cap.Dev, cap.AvailBytes, rounded, cap.AvailInodes, needInodes)
 		}
 	}
 	return nil
@@ -952,6 +992,35 @@ func stateArchiveCapacityUsage(bdir *os.File, manifest map[string]string) (state
 	return stateBytes, stateInodes, nil
 }
 
+// stateEntriesCapacityUsageByLayout splits scanned private state by source
+// layout so a standalone /etc/daepulse/data mount is charged its own st_dev.
+func stateEntriesCapacityUsageByLayout(entries map[string]stateFileEntry) (legacyBytes, legacyInodes, dataBytes, dataInodes, policyBytes, policyInodes uint64) {
+	var legacyRels, dataRels []string
+	for rel, e := range entries {
+		if rel == policyRel {
+			if e.Size > 0 {
+				policyBytes = uint64(e.Size)
+			}
+			policyInodes = 1
+			continue
+		}
+		if e.Layout == stateLayoutData {
+			if e.Size > 0 {
+				dataBytes = saturatingAdd(dataBytes, uint64(e.Size))
+			}
+			dataRels = append(dataRels, rel)
+		} else {
+			if e.Size > 0 {
+				legacyBytes = saturatingAdd(legacyBytes, uint64(e.Size))
+			}
+			legacyRels = append(legacyRels, rel)
+		}
+	}
+	legacyInodes = uint64(len(legacyRels)) + stateRelDirCount(legacyRels)
+	dataInodes = uint64(len(dataRels)) + stateRelDirCount(dataRels)
+	return
+}
+
 // installCapacityDemands aggregates by target filesystem at preflight time:
 // old target backup copy + new payload + state backup + read-only policy copy +
 // rollback reserve (second target/state copy) + fixed metadata reserves.
@@ -962,19 +1031,32 @@ func installCapacityDemands(parentDir, effectiveData string, payloadLen, oldTarg
 	if oldTargetSize < 0 {
 		oldTargetSize = 0
 	}
-	stateBytes, stateInodes, policyBytes, policyInodes := stateEntriesCapacityUsage(entries)
+	legacyBytes, legacyInodes, dataBytes, dataInodes, policyBytes, policyInodes := stateEntriesCapacityUsageByLayout(entries)
+	stateBytes, stateInodes, _, _ := stateEntriesCapacityUsage(entries)
 	oldBytes := uint64(oldTargetSize)
 	newBytes := uint64(payloadLen)
-	return []capacityDemand{
+	dataRoot := filepath.Join(effectiveData, stateLayoutData)
+	demands := []capacityDemand{
 		{Path: parentDir, Bytes: oldBytes, Inodes: 1},               // old artifact backup copy
 		{Path: parentDir, Bytes: oldBytes, Inodes: 1},               // rollback reserve: restore original target
 		{Path: parentDir, Bytes: newBytes, Inodes: 1},               // new target atomic temporary file
 		{Path: parentDir, Bytes: stateBytes, Inodes: stateInodes},   // private state backup archive
 		{Path: parentDir, Bytes: policyBytes, Inodes: policyInodes}, // independent read-only policy copy
 		{Path: parentDir, Bytes: capacityMetadataReserveBytes, Inodes: capacityMetadataReserveInodes},
-		{Path: effectiveData, Bytes: stateBytes, Inodes: stateInodes}, // rollback reserve: restore live state
-		{Path: effectiveData, Bytes: capacityDataReserveBytes, Inodes: capacityDataReserveInodes},
 	}
+	if legacyInodes > 0 || (dataInodes == 0 && legacyBytes == 0) {
+		demands = append(demands,
+			capacityDemand{Path: effectiveData, Bytes: legacyBytes, Inodes: legacyInodes}, // rollback reserve: restore legacy live state
+			capacityDemand{Path: effectiveData, Bytes: capacityDataReserveBytes, Inodes: capacityDataReserveInodes},
+		)
+	}
+	if dataInodes > 0 || dataBytes > 0 {
+		demands = append(demands,
+			capacityDemand{Path: dataRoot, Bytes: dataBytes, Inodes: dataInodes}, // standalone data-layout mount
+			capacityDemand{Path: dataRoot, Bytes: capacityDataReserveBytes, Inodes: capacityDataReserveInodes},
+		)
+	}
+	return demands
 }
 
 // rollbackCapacityDemands aggregates target restore + live private state
@@ -989,6 +1071,76 @@ func rollbackCapacityDemands(parentDir, effectiveData string, targetBackupSize i
 		{Path: effectiveData, Bytes: stateBytes, Inodes: stateInodes},
 		{Path: effectiveData, Bytes: capacityDataReserveBytes, Inodes: capacityDataReserveInodes},
 	}
+}
+
+// stateArchiveCapacityUsageByLayout validates and sums archived state entries
+// split by recorded layout. It enforces the same per-file/total limits as the
+// legacy aggregate helper.
+func stateArchiveCapacityUsageByLayout(bdir *os.File, manifest map[string]string, layouts map[string]string) (legacyBytes, legacyInodes, dataBytes, dataInodes uint64, err error) {
+	stateRoot, oerr := upgrade.OpenDirAt(bdir, "state")
+	if oerr != nil {
+		if errors.Is(oerr, syscall.ENOENT) {
+			return 0, 0, 0, 0, nil
+		}
+		return 0, 0, 0, 0, oerr
+	}
+	defer stateRoot.Close()
+	var legacyRels, dataRels []string
+	var totalFiles int
+	var totalBytes uint64
+	for rel := range manifest {
+		if strings.HasPrefix(rel, "__") || rel == policyRel {
+			continue
+		}
+		totalFiles++
+		if totalFiles > stateMaxTotalFiles {
+			return 0, 0, 0, 0, fmt.Errorf("%w: state manifest file count exceeds limit %d", ErrStateLimitExceeded, stateMaxTotalFiles)
+		}
+		b, rerr := readBackupStateFile(stateRoot, rel)
+		if rerr != nil {
+			return 0, 0, 0, 0, rerr
+		}
+		totalBytes = saturatingAdd(totalBytes, uint64(len(b)))
+		if totalBytes > stateMaxTotalBytes {
+			return 0, 0, 0, 0, fmt.Errorf("%w: archived state total bytes exceeds limit %d", ErrStateLimitExceeded, stateMaxTotalBytes)
+		}
+		if layouts[rel] == stateLayoutData {
+			dataBytes = saturatingAdd(dataBytes, uint64(len(b)))
+			dataRels = append(dataRels, rel)
+		} else {
+			legacyBytes = saturatingAdd(legacyBytes, uint64(len(b)))
+			legacyRels = append(legacyRels, rel)
+		}
+	}
+	legacyInodes = uint64(len(legacyRels)) + stateRelDirCount(legacyRels)
+	dataInodes = uint64(len(dataRels)) + stateRelDirCount(dataRels)
+	return legacyBytes, legacyInodes, dataBytes, dataInodes, nil
+}
+
+// rollbackCapacityDemandsForLayouts charges legacy entries to effectiveData and
+// data-layout entries to <effectiveData>/data (which may be an independent mount).
+func rollbackCapacityDemandsForLayouts(parentDir, effectiveData string, targetBackupSize int64, legacyBytes, legacyInodes, dataBytes, dataInodes uint64) []capacityDemand {
+	if targetBackupSize < 0 {
+		targetBackupSize = 0
+	}
+	demands := []capacityDemand{
+		{Path: parentDir, Bytes: uint64(targetBackupSize), Inodes: 1},
+		{Path: parentDir, Bytes: capacityMetadataReserveBytes, Inodes: capacityMetadataReserveInodes},
+	}
+	if legacyInodes > 0 || dataInodes == 0 {
+		demands = append(demands,
+			capacityDemand{Path: effectiveData, Bytes: legacyBytes, Inodes: legacyInodes},
+			capacityDemand{Path: effectiveData, Bytes: capacityDataReserveBytes, Inodes: capacityDataReserveInodes},
+		)
+	}
+	if dataInodes > 0 || dataBytes > 0 {
+		dataRoot := filepath.Join(effectiveData, stateLayoutData)
+		demands = append(demands,
+			capacityDemand{Path: dataRoot, Bytes: dataBytes, Inodes: dataInodes},
+			capacityDemand{Path: dataRoot, Bytes: capacityDataReserveBytes, Inodes: capacityDataReserveInodes},
+		)
+	}
+	return demands
 }
 
 func targetExistingSize(pdir *os.File, base string) (int64, error) {

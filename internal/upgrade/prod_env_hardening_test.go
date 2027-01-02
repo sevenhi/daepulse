@@ -87,6 +87,9 @@ func TestValidateInitCommandFormStrict(t *testing.T) {
 		{"multiple command lines", formB("CONF="+cfgP, "procd_set_param command \"$PROG\" -config \"$CONF\"\n\tprocd_set_param command \"$PROG\" -config \"$CONF\"")},
 		{"missing -config in Form B", formB("CONF="+cfgP, `procd_set_param command "$PROG"`)},
 		{"shell control operator in command", formB("CONF="+cfgP, `procd_set_param command "$PROG" -config "$CONF"; true`)},
+		{"no-space compound assignment", formB("X=1&&CONF="+cfgP+"\nCONF="+cfgP, `procd_set_param command "$PROG" -config "$CONF"`)},
+		{"semicolon compound assignment", formB("X=1;CONF="+cfgP+"\nCONF="+cfgP, `procd_set_param command "$PROG" -config "$CONF"`)},
+		{"single-quoted dollar literal in command", formB("CONF="+cfgP, `procd_set_param command "$PROG" -config '$CONF'`)},
 	}
 	for _, tc := range bad {
 		initP := writeTempFile(t, base, "init-bad-"+strings.ReplaceAll(tc.name, " ", "-"), tc.body)

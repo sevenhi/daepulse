@@ -3,6 +3,7 @@
 package server
 
 import (
+	"net/http"
 	"os"
 
 	"github.com/sevenhi/daepulse/internal/upgrade"
@@ -51,7 +52,12 @@ func buildProductionUpgradeAPI() *upgradeAPI {
 	}
 }
 
-type prodServerController struct{}
+type prodServerController struct {
+	// armed is installed by Server.routes for production builds; it closes the
+	// writer gate middleware immediately after takeover/ACK and before 202 is
+	// flushed, without blocking on in-flight writers.
+	armed func()
+}
 
 func (prodServerController) status(string) upgradeStatus {
 	mc := upgrade.NewProdMachineController(upgrade.DefaultProductionPaths())
@@ -62,13 +68,37 @@ func (prodServerController) status(string) upgradeStatus {
 	return upgradeStatus{Phase: st.Phase, Job: st.Job, From: st.From, To: st.To}
 }
 
-// accept is intentionally FALSE in A2-2 transitional wiring: fresh business
-// admission from the panel is NOT yet connected to machine.admit (which needs
-// signed proof + gate token). With production journal wired, upgrade.go records
-// the rejected attempt as `aborted_rejected` in operations.json (keeping the ID
-// in phases for anti-replay, marking phase finished so busy is released) and
-// returns HTTP 409 (zero 202). If journal persistence fails it returns 503 and
-// never leaves a stuck `preparing` placeholder.
-func (prodServerController) accept(job, action, target string, parts map[string][]byte) bool {
-	return false
+// acceptProduction is the real production admission path: UpgradeGate ticket +
+// readBundle raw material + P/R signature verification + signed 0.4.0 floor +
+// D6 recheck + machine.admit state machine and S95/procd worker launch.
+func (p prodServerController) acceptProduction(w http.ResponseWriter, r *http.Request, job, action, target, session string, parts map[string][]byte, checkEnablement func() error) upgrade.ProdAdmitResult {
+	paths := prodVaultCleanIdlePaths()
+	mc := upgrade.NewProdMachineController(paths)
+	reqAction := action
+	if action == "offline" {
+		reqAction = "upgrade"
+	}
+	req := upgrade.ProdAdmitRequest{
+		Job: reqActionJob(job), Action: reqAction, Target: target, Session: session,
+		Origin: r.Header.Get("Origin"), Authenticated: true, OnArmed: p.armed,
+		CheckEnablement: checkEnablement,
+	}
+	if action == "offline" {
+		req.Parts = parts
+	}
+	return mc.AdmitProduction(r.Context(), w, req)
+}
+
+func reqActionJob(job string) string { return job }
+
+// wireUpgradeWriterGate installs the server's non-blocking writer gate close
+// callback on the production admission controller only in production builds.
+func wireUpgradeWriterGate(a *upgradeAPI, closeGate func()) {
+	if a == nil || closeGate == nil {
+		return
+	}
+	if pc, ok := a.controller.(prodServerController); ok {
+		pc.armed = closeGate
+		a.controller = pc
+	}
 }

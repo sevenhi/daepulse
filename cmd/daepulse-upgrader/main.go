@@ -4,6 +4,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 
 	"github.com/sevenhi/daepulse/internal/upgrade"
@@ -13,6 +14,7 @@ import (
 // platformExecEnabled mirrors it; tests on amd64 may set it true to exercise the
 // arm64 local-enablement gate without touching host filesystem paths.
 var platformExecEnabled = UpgradeExecutionEnabled
+var productionIdentifier = regexp.MustCompile("^[0-9a-f]{32}$")
 
 var (
 	errMode     = errors.New("expected exactly one supported --mode")
@@ -63,11 +65,15 @@ func parseMode(args []string) (string, error) {
 	return mode, nil
 }
 
-// parseProductionArgs accepts --mode=X plus optional --job=<id> and --nonce=<n>
-// (only allowed for --mode=run). Any other flag or positional argument is errMode.
+// parseProductionArgs accepts --mode=X plus optional --job/--nonce (both
+// `--flag=value` and two-token `--flag value` forms). Identity flags are
+// allowed for --mode=run and --mode=boot-recover; --mode=clear-manual-failure
+// REQUIRES an explicit full 32-hex --job matching the failed operation (missing
+// or malformed values are rejected). Any other flag/positional is errMode.
 func parseProductionArgs(args []string) (mode, job, nonce string, err error) {
 	modeSeen := false
-	for _, a := range args {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
 		switch {
 		case strings.HasPrefix(a, "--mode="):
 			if modeSeen || len(a) <= len("--mode=") {
@@ -80,16 +86,30 @@ func parseProductionArgs(args []string) (mode, job, nonce string, err error) {
 			default:
 				return "", "", "", errMode
 			}
+		case a == "--mode":
+			return "", "", "", errMode
 		case strings.HasPrefix(a, "--job="):
 			if job != "" || len(a) <= len("--job=") {
 				return "", "", "", errMode
 			}
 			job = strings.TrimPrefix(a, "--job=")
+		case a == "--job":
+			if job != "" || i+1 >= len(args) || args[i+1] == "" {
+				return "", "", "", errMode
+			}
+			i++
+			job = args[i]
 		case strings.HasPrefix(a, "--nonce="):
 			if nonce != "" || len(a) <= len("--nonce=") {
 				return "", "", "", errMode
 			}
 			nonce = strings.TrimPrefix(a, "--nonce=")
+		case a == "--nonce":
+			if nonce != "" || i+1 >= len(args) || args[i+1] == "" {
+				return "", "", "", errMode
+			}
+			i++
+			nonce = args[i]
 		default:
 			return "", "", "", errMode
 		}
@@ -97,11 +117,22 @@ func parseProductionArgs(args []string) (mode, job, nonce string, err error) {
 	if !modeSeen {
 		return "", "", "", errMode
 	}
-	// Identity flags: optional on run/boot-recover, never on apply/rollback/
-	// clear-manual-failure. Any non-empty supplied job/nonce is exact-matched
-	// against on-disk state by the production controller.
-	if (job != "" || nonce != "") && mode != "run" && mode != "boot-recover" {
+	// Identity flags: optional on run/boot-recover, never on apply/rollback.
+	if (job != "" || nonce != "") && mode != "run" && mode != "boot-recover" && mode != "clear-manual-failure" {
 		return "", "", "", errMode
+	}
+	if job != "" && !productionIdentifier.MatchString(job) {
+		return "", "", "", errMode
+	}
+	if nonce != "" && !productionIdentifier.MatchString(nonce) {
+		return "", "", "", errMode
+	}
+	if mode == "clear-manual-failure" {
+		// Mandatory expected failed job; no nonce (only failed_manual_required
+		// job identity may be released).
+		if job == "" || nonce != "" {
+			return "", "", "", errMode
+		}
 	}
 	return mode, job, nonce, nil
 }

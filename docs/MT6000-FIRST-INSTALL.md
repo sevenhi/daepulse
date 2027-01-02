@@ -97,11 +97,13 @@ CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -o daepulse-first-insta
 ./mt6000-first-install --mode=inspect --target=/usr/bin/daepulse
 
 # D1/D3 安装（必须显式给出与目标完全一致的确认参数 + 预期 sha256 + 批次 install_id）：
+# --src 指向已通过 ./mt6000-first-install 离线核验的物料目录内 ./daepulse-linux-arm64；
 # 备份按 <target-dir>/backups/<install_id>/ 隔离代次（0700，双 fsync，state-manifest.json 记录每个私有状态文件指纹，
 # state-layout.json 记录每个条目来源布局）；
 # 支持 <DATA_DIR>/ 与 <DATA_DIR>/data/ 双布局，同一相对键双布局冲突在任何写盘前 fail-closed，还原前同样先做冲突预检；
-# 私有状态归档涵盖 state.json、audit.jsonl、subscriptions/*、quality/{scores,exit.key,watch}.json、
-# quality/runs/*、studio/state.json、telemetry/*（绝不包含 operations.json）；
+# 私有状态归档涵盖 state.json、audit.jsonl、subscriptions/sources.json、subscriptions/nodes_cache.json、
+# quality/scores.json、quality/exit.key（32 字节原始本机密钥文件，非 JSON）、quality/watch.json、
+# quality/runs/index.json 与 quality/runs/<run-id>.json、studio/state.json、telemetry/*（绝不包含 operations.json）；
 # quality/policy.json 为只读证据边界：不进入 state-manifest/还原，安装/回滚默认不覆盖，原件另存独立 0400 只读副本 policy-backup.json；
 # dae/规则文件（任意 *.dae、rules.json、studio/route-*、studio/routing-* 等）严禁备份/恢复/覆盖；
 # 统一状态上限：单文件 16MiB、总文件数 1024、总字节 64MiB；容量预检按共享 st_dev 聚合旧制品+私有状态+回滚保留的字节与 inode；
@@ -110,7 +112,7 @@ CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -o daepulse-first-insta
 ./mt6000-first-install \
   --mode=install \
   --target=/usr/bin/daepulse \
-  --src=<PKG_DIR>/payload/daepulse \
+  --src=./daepulse-linux-arm64 \
   --install-id=<INSTALL_ID> \
   --expected-sha256=<NEW_BIN_SHA256_HEX> \
   --confirm-target=/usr/bin/daepulse
@@ -129,3 +131,39 @@ CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -o daepulse-first-insta
 ```
 
 回退完成后按 procd 正常重启并观察 `ubus call service list` 状态。清理契约：任何一步哈希、权限、容量、布局冲突或指纹校验失败均 fail-closed，立即停止并保留现场；绝不自动重试、自动覆盖、自动删除备份目录/`policy-backup.json` 只读副本/`pending-generation.json`/锁文件，也绝不自动恢复或回写 `quality/policy.json`；仅在人工核验并完成显式批准的独立运维处置后，才可按受控流程手动清理。
+
+## 7. 生产升级器替换后的 `enablement.json`（D6）重绑定与离线复核
+
+`/etc/daepulse/upgrade/enablement.json` 是唯一的本机 D6 启用凭证（root:root `0600`，所在目录 `0700`），严格 4 字段规范 JSON（无未知字段/重复键/大小写变体/尾随数据）：
+
+```json
+{"schema":1,"install_id":"<INSTALL_ID>","upgrader_sha256":"<UPGRADER_SHA256>","upgrader_init_sha256":"<INIT_SHA256>"}
+```
+
+它只绑定两个交付物的当前磁盘 SHA-256：`/usr/libexec/daepulse-upgrader` 与 `/etc/init.d/daepulse-upgrader`（不绑定面板二进制）。首装工具不会生成或改写该凭证。任何一次升级器二进制或 S95 init 脚本被替换（包括受控 SSH 原子安装 0.4.1、手工替换或回退）后，旧凭证立即失效，面板写端点会在认证后返回 `503 ERR_LOCAL_ENABLEMENT_REQUIRED`（匿名始终先 `401`），`daepulse-upgrader` 的新任务写准入同样 fail-closed。重绑定必须在设备本机以 root 离线完成，绝不通过面板/网页接口：
+
+1. 确认升级器与 init 已是最终落盘文件且 mode 为 `0755`、`root:root`、非符号链接、`nlink=1`，并记录其 SHA-256：
+   ```sh
+   sha256sum /usr/libexec/daepulse-upgrader /etc/init.d/daepulse-upgrader
+   ```
+2. 在 `/etc/daepulse/upgrade`（`0700`）内用固定 4 字段规范 JSON 原子写入新的 `enablement.json`（`root:root` `0600`，只含上述字段，`schema` 必须为数字 `1`），随后 `sync`；不得改动/删除 `/etc/daepulse/upgrade/upgrade.lock`、`/etc/daepulse/upgrade/vault` 或 `operations.json`。
+3. 离线复核 D6 与滚动回退地板物料，确认两者彼此独立：
+   - 复核 `/etc/daepulse/upgrade/material-0.4.0`（固定 13 件签名资产 + `receipt.json`）与 `/etc/daepulse/upgrade/vault` 内 `floor-*`、`original-panel`、`original-upgrader`、`original-init`、`floor-meta.json` 仍可由 P 签名的 `release-manifest.json`/`.sig` 与 R 签名的 `recovery-auth.json`/`.sig` 离线重新验证，且不存在指向 `/usr/bin/daepulse` 等的硬链接（每个文件 `nlink=1`、独立 0400 副本）。
+   - 复核 `/etc/daepulse/upgrade/material` 中待升级目标物料的 P/R 签名与 `receipt.json`；目标元数据（`admit-<job>-*`）仅在有效准入后由面板写入，绝不信任本机自报摘要。
+4. 复核面板认证请求：匿名请求仍为 `401`；D6 缺失/无效/与磁盘摘要不匹配时认证后写请求为 `503 ERR_LOCAL_ENABLEMENT_REQUIRED` 且不产生锁、任务、job 文件、下载或任何状态写入；锁冲突或手工锁仍为 `409`/手工锁拒绝状态；恢复入口 `--mode=boot-recover` 与在盘匹配的 `--mode=run` 不依赖 D6。
+
+## 8. 条件性 `clear-manual-failure` 清理流程（仅本机 root，绝不提供网页解锁）
+
+`failed_manual_required` 仅允许通过本机 root CLI 按**精确失败 job** 清理，面板不暴露任何网页/API 解锁入口。清理不会删除 `upgrade.lock`、`operations.lock`、`failed-<nonce>` 之外的失败证据或任何历史操作 ID；`operations.json`/vault 中 `job_id` 均以终态保留以防重放，且绝不启用或改写 `enablement.json`。
+
+仅当同时满足以下条件时才执行（任一不满足必须保持锁定并人工核验现场）：
+
+1. 通过面板只读 `status` 与本机 vault 记录确认当前为 `failed_manual_required`，且失败 job 为完整 32 位小写 hex `<FAILED_JOB_ID>`；不接受缺失、短名或模糊前缀。
+2. 确认对应升级器/worker 进程已不存在（无 `--mode=run --job <FAILED_JOB_ID> --nonce ...` 实例、`ubus call service list` 中无对应 `upgrader-<job12>-<nonce12>` 实例）；记录中的 worker PID/ticks 已死亡且进程探测无 I/O 错误。
+3. 确认没有未完成组件替换：vault 无 `restore-*` 残留、`record.Restore` 为空；vault `panel` 与托管目标 `/usr/bin/daepulse`（若存在）仍是 P 签名的旧镜像（若记录含备份则备份仍可读且校验通过）；无过程中断的交换文件。
+4. 先核验 D6 与回退地板状态只读一致，然后仅执行一次精确命令：
+   ```sh
+   /usr/libexec/daepulse-upgrader --mode=clear-manual-failure --job=<FAILED_JOB_ID>
+   ```
+   该命令在同一把 `upgrade.lock` 内复核上述条件，仅将 vault 的失败记录恢复为干净 idle（保留 lock 文件本身），并将 `operations.json` 中**仅此 job** 的 `failed_manual_required` 原子映射为 `aborted_recovered`（保留全部历史 job ID，拒绝并保留任何其他无关失败记录），同时写入脱敏审计记录 `/etc/daepulse/upgrade/vault/manual-clear-audit.json` 与 `/etc/daepulse/upgrade/manual-clear-audit.json`（仅 opaque job_id、阶段转换、脱敏 nonce 摘要与 UTC 时间，不含 token/密钥/nonce 明文）。
+5. 清理完成后重新读取 `status`，确认当前为 `idle`、可重新发起正常 token 流程；如仍有其他 `failed_manual_required` 或条件不满足，清理必须失败且不得继续手工删除锁文件或伪造状态。

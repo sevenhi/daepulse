@@ -244,7 +244,7 @@ func TestCLIClearedVaultManualPanelUnlockNoRestartLockout(t *testing.T) {
 
 	// Also verify real shared CLI->journal sync helper clears persisted manual
 	// phase when called directly on this directory:
-	if err := upgrade.ClearOpsManualFailureAt(dir, uid); err != nil {
+	if err := upgrade.ClearOpsManualFailureAt(dir, uid, manualID); err != nil {
 		t.Fatalf("ClearOpsManualFailureAt: %v", err)
 	}
 	// Re-seed manual lock to test panel-side read-only vault probe sync path:

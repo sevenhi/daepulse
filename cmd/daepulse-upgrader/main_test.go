@@ -104,10 +104,13 @@ func TestClosedCLI(t *testing.T) {
 			t.Fatalf("arm64 fresh run without enablement must fail errLocalEn, got %v", err)
 		}
 	} else {
-		for _, mode := range []string{"apply", "rollback", "run", "boot-recover", "clear-manual-failure"} {
+		for _, mode := range []string{"apply", "rollback", "run", "boot-recover"} {
 			if production([]string{"--mode=" + mode}) != errDisabled {
 				t.Fatal(mode)
 			}
+		}
+		if production([]string{"--mode=clear-manual-failure", "--job=11111111111111111111111111111111"}) != errDisabled {
+			t.Fatal("clear-manual-failure")
 		}
 	}
 	for _, args := range [][]string{nil, {"--mode=apply", "--root=/tmp"}, {"--mode=apply", "--mode=run"}, {"--mode=../run"}, {"--mode=run/file"}, {"--mode=unknown"}, {"--mode", "run"}} {
@@ -239,7 +242,7 @@ func TestProductionLocalEnablementGate(t *testing.T) {
 		t.Fatalf("boot-recover without enablement must reach recovery controller, got %v", err)
 	}
 	// ClearManualFailure on absent manual phase returns non-nil state error (NOT errLocalEn).
-	if err := production([]string{"--mode=clear-manual-failure"}); errors.Is(err, errLocalEn) {
+	if err := production([]string{"--mode=clear-manual-failure", "--job=11111111111111111111111111111111"}); errors.Is(err, errLocalEn) {
 		t.Fatalf("clear-manual-failure must not be blocked by enablement, got %v", err)
 	}
 	if recRecover.recovered != 1 || recRecover.cleared != 1 {
