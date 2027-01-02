@@ -649,41 +649,218 @@ func (e *prodRecoverEnv) supervisedWithoutPendingStop() bool {
 //     `-config` on its procd command line, its config path must match the init's
 //     CONF (checked against e.configPath via basename/CONF binding when the
 //     literal path is resolvable) — we never demand -addr/-data-dir from it.
+//
+// ErrInitCommandForm classifies init-script command/config validation failures.
+var ErrInitCommandForm = errors.New("init command form invalid")
+
+func isShellNameStart(c byte) bool {
+	return c == '_' || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+}
+
+func isShellNameChar(c byte) bool {
+	return isShellNameStart(c) || (c >= '0' && c <= '9')
+}
+
+// splitInitAssignmentLine recognizes a bare shell NAME=value line (no leading
+// keyword). It returns ok=false for non-assignment lines.
+func splitInitAssignmentLine(line string) (name, value string, ok bool) {
+	if line == "" || !isShellNameStart(line[0]) {
+		return "", "", false
+	}
+	i := 1
+	for i < len(line) && isShellNameChar(line[i]) {
+		i++
+	}
+	if i >= len(line) || line[i] != '=' {
+		return "", "", false
+	}
+	return line[:i], line[i+1:], true
+}
+
+// strictConfPathValue accepts only a single unquoted absolute path token with
+// no concatenation, expansion, command substitution, globbing, or comments.
+func strictConfPathValue(val string) bool {
+	if val == "" || len(val) > 4096 || !filepath.IsAbs(val) {
+		return false
+	}
+	for i := 0; i < len(val); i++ {
+		c := val[i]
+		ok := c == '/' || c == '.' || c == '-' || c == '_' ||
+			(c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+		if !ok {
+			return false
+		}
+	}
+	return filepath.Clean(val) == val
+}
+
+// splitInitCommandWords tokenizes a procd command line using only plain words,
+// single quotes, and double quotes. Shell control operators, comments, command
+// substitution, and escapes are rejected so validation cannot be bypassed by
+// shell parsing differences.
+func splitInitCommandWords(line string) ([]string, error) {
+	var words []string
+	var b strings.Builder
+	inWord := false
+	flush := func() {
+		if inWord {
+			words = append(words, b.String())
+			b.Reset()
+			inWord = false
+		}
+	}
+	for i := 0; i < len(line); {
+		c := line[i]
+		switch c {
+		case ' ', '\t':
+			flush()
+			i++
+		case '\'', '"':
+			quote := c
+			inWord = true
+			i++
+			closed := false
+			for i < len(line) {
+				ch := line[i]
+				i++
+				if ch == quote {
+					closed = true
+					break
+				}
+				if ch == '`' {
+					return nil, fmt.Errorf("command substitution not allowed")
+				}
+				if quote == '"' && ch == '$' && i < len(line) && line[i] == '(' {
+					return nil, fmt.Errorf("command substitution not allowed")
+				}
+				b.WriteByte(ch)
+			}
+			if !closed {
+				return nil, fmt.Errorf("unterminated quote")
+			}
+		default:
+			if c == '`' || (c == '$' && i+1 < len(line) && line[i+1] == '(') {
+				return nil, fmt.Errorf("command substitution not allowed")
+			}
+			if strings.ContainsRune(";|&<>()#", rune(c)) {
+				return nil, fmt.Errorf("disallowed shell syntax")
+			}
+			inWord = true
+			b.WriteByte(c)
+			i++
+		}
+	}
+	flush()
+	return words, nil
+}
+
+// validateInitCommandForm verifies the init script's procd command against the
+// verified config path. Form A (stock OpenWrt init) must have a parsed -addr
+// token. Form B (install.sh) must have exactly one plain CONF=<abs path>
+// assignment equal to the approved clean absolute config path, with no
+// comments, prefixed/suffixed variable names, duplicates, concatenation, or
+// command substitution, and its parsed command must be exactly
+// `procd_set_param command <prog> -config "$CONF"`.
 func (e *prodRecoverEnv) validateInitCommandForm() error {
 	b, err := readAbsoluteFile(e.initScript, 1<<20)
 	if err != nil {
-		return err
+		return fmt.Errorf("%w: %v", ErrInitCommandForm, err)
 	}
 	s := string(b)
-	if !strings.Contains(s, "procd_set_param command") {
-		return nil
+	if strings.IndexByte(s, 0) >= 0 {
+		return fmt.Errorf("%w: init script contains NUL", ErrInitCommandForm)
 	}
-	if strings.Contains(s, "-addr") {
-		// Form A: forwards -addr (stock OpenWrt init).
-		return nil
-	}
-	// Form B (install.sh): command line carries -config and no -addr. Accept as
-	// long as the panel reads config from the same config file path.
-	if !strings.Contains(s, "-config") {
-		return fmt.Errorf("init script %s procd command supports neither -addr nor -config form", e.initScript)
-	}
-	// Check config path consistency: if the init script embeds a literal CONF= or
-	// -config <abs path>, ensure its basename/target matches e.configPath (when set).
-	if strings.TrimSpace(e.configPath) != "" {
-		if strings.Contains(s, e.configPath) {
-			return nil
+	var confValues []string
+	var commandLines []string
+	for _, raw := range strings.Split(s, "\n") {
+		line := strings.TrimSpace(strings.TrimSuffix(raw, "\r"))
+		if line == "" {
+			continue
 		}
-		// Extract CONF= assignment literal (install.sh writes CONF=${CONF_FILE} which
-		// install.sh substitutes to /etc/daepulse/config.yaml at install time).
-		for _, line := range strings.Split(s, "\n") {
-			line = strings.TrimSpace(line)
-			if strings.HasPrefix(line, "CONF=") {
-				val := strings.Trim(strings.TrimPrefix(line, "CONF="), `"'`)
-				if strings.HasPrefix(val, "/") && filepath.Clean(val) != filepath.Clean(e.configPath) {
-					return fmt.Errorf("init script CONF=%s differs from verified configPath=%s", val, e.configPath)
-				}
+		if strings.HasPrefix(line, "#") {
+			// Allow only the script shebang line; reject all other comments so
+			// commented constructs can neither satisfy nor spoof parsed tokens.
+			if !strings.HasPrefix(line, "#!") {
+				return fmt.Errorf("%w: comments are not allowed in Form B/A init scripts", ErrInitCommandForm)
 			}
+			continue
 		}
+		if strings.Contains(line, "#") {
+			return fmt.Errorf("%w: inline comments are not allowed in init scripts", ErrInitCommandForm)
+		}
+		if strings.HasPrefix(line, "procd_set_param") {
+			fields := strings.Fields(line)
+			if len(fields) >= 2 && fields[0] == "procd_set_param" && fields[1] == "command" {
+				commandLines = append(commandLines, line)
+			}
+			continue
+		}
+		if name, value, ok := splitInitAssignmentLine(line); ok {
+			if name == "CONF" {
+				confValues = append(confValues, value)
+			} else if strings.Contains(name, "CONF") {
+				return fmt.Errorf("%w: disallowed CONF-like variable %s", ErrInitCommandForm, name)
+			}
+			continue
+		}
+		if strings.Contains(line, "CONF=") {
+			return fmt.Errorf("%w: unsupported CONF= construct", ErrInitCommandForm)
+		}
+	}
+	if len(commandLines) == 0 {
+		return fmt.Errorf("%w: missing procd_set_param command", ErrInitCommandForm)
+	}
+	if len(commandLines) > 1 {
+		return fmt.Errorf("%w: multiple procd command lines", ErrInitCommandForm)
+	}
+	tokens, err := splitInitCommandWords(commandLines[0])
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrInitCommandForm, err)
+	}
+	if len(tokens) < 2 || tokens[0] != "procd_set_param" || tokens[1] != "command" {
+		return fmt.Errorf("%w: malformed procd command", ErrInitCommandForm)
+	}
+	hasAddr := false
+	configIdx := -1
+	configCount := 0
+	for i := 2; i < len(tokens); i++ {
+		switch tokens[i] {
+		case "-addr":
+			hasAddr = true
+		case "-config":
+			configCount++
+			configIdx = i
+		}
+	}
+	if hasAddr {
+		// Form A: stock OpenWrt init forwarding -addr/-data-dir.
+		if configCount != 0 {
+			return fmt.Errorf("%w: ambiguous -addr and -config form", ErrInitCommandForm)
+		}
+		return nil
+	}
+	// Form B (install.sh): exactly one -config "$CONF" with approved CONF=.
+	if configCount != 1 || len(tokens) != 5 || configIdx != 3 || tokens[2] == "" {
+		return fmt.Errorf("%w: unsupported Form B command shape", ErrInitCommandForm)
+	}
+	if tokens[4] != "$CONF" && tokens[4] != "${CONF}" {
+		return fmt.Errorf("%w: Form B command must reference $CONF", ErrInitCommandForm)
+	}
+	if len(confValues) == 0 {
+		return fmt.Errorf("%w: missing CONF= assignment", ErrInitCommandForm)
+	}
+	if len(confValues) > 1 {
+		return fmt.Errorf("%w: duplicate/conflicting CONF= assignments", ErrInitCommandForm)
+	}
+	approved := e.configPath
+	if approved == "" || !filepath.IsAbs(approved) || filepath.Clean(approved) != approved {
+		return fmt.Errorf("%w: config path is not a clean absolute path", ErrInitCommandForm)
+	}
+	if !strictConfPathValue(confValues[0]) {
+		return fmt.Errorf("%w: invalid CONF= assignment syntax", ErrInitCommandForm)
+	}
+	if confValues[0] != approved {
+		return fmt.Errorf("%w: init script CONF=%s differs from verified configPath=%s", ErrInitCommandForm, confValues[0], approved)
 	}
 	return nil
 }
@@ -822,12 +999,381 @@ func managedBusinessRoutesNormal(e *prodRecoverEnv) bool {
 		case 401:
 			// Normal auth middleware challenge (non-barrier).
 		case 200:
-			// lan_open normal business JSON response (non-empty JSON object).
-			var m map[string]any
-			if len(bytes.TrimSpace(r.Body)) == 0 || json.Unmarshal(r.Body, &m) != nil || m == nil || m["error_code"] != nil {
+			v, err := decodeStrictJSON(r.Body)
+			if err != nil {
+				return false
+			}
+			switch p {
+			case "/api/overview":
+				if !validOverviewResponse(v) {
+					return false
+				}
+			case "/api/system/updates":
+				if !validSystemUpdatesResponse(v) {
+					return false
+				}
+			default:
 				return false
 			}
 		default:
+			return false
+		}
+	}
+	return true
+}
+
+// decodeStrictJSON parses exactly one JSON value from data, rejecting duplicate
+// object keys at any nesting depth and any non-whitespace trailing content.
+func decodeStrictJSON(data []byte) (any, error) {
+	if len(data) == 0 || len(data) > 8<<20 || len(bytes.TrimSpace(data)) == 0 {
+		return nil, fmt.Errorf("empty or oversized JSON body")
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	v, err := decodeStrictJSONValue(dec, 0)
+	if err != nil {
+		return nil, err
+	}
+	if tok, err := dec.Token(); err != io.EOF {
+		if err != nil {
+			return nil, err
+		}
+		return nil, fmt.Errorf("trailing JSON content after %v", tok)
+	}
+	return v, nil
+}
+
+func decodeStrictJSONValue(dec *json.Decoder, depth int) (any, error) {
+	if depth > 64 {
+		return nil, fmt.Errorf("JSON nesting too deep")
+	}
+	tok, err := dec.Token()
+	if err != nil {
+		return nil, err
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok {
+		return tok, nil
+	}
+	switch delim {
+	case '{':
+		m := map[string]any{}
+		for dec.More() {
+			ktok, err := dec.Token()
+			if err != nil {
+				return nil, err
+			}
+			key, ok := ktok.(string)
+			if !ok {
+				return nil, fmt.Errorf("non-string object key")
+			}
+			if _, dup := m[key]; dup {
+				return nil, fmt.Errorf("duplicate JSON key %q", key)
+			}
+			val, err := decodeStrictJSONValue(dec, depth+1)
+			if err != nil {
+				return nil, err
+			}
+			m[key] = val
+		}
+		end, err := dec.Token()
+		if err != nil {
+			return nil, err
+		}
+		if end != json.Delim('}') {
+			return nil, fmt.Errorf("unterminated JSON object")
+		}
+		return m, nil
+	case '[':
+		arr := []any{}
+		for dec.More() {
+			val, err := decodeStrictJSONValue(dec, depth+1)
+			if err != nil {
+				return nil, err
+			}
+			arr = append(arr, val)
+		}
+		end, err := dec.Token()
+		if err != nil {
+			return nil, err
+		}
+		if end != json.Delim(']') {
+			return nil, fmt.Errorf("unterminated JSON array")
+		}
+		return arr, nil
+	default:
+		return nil, fmt.Errorf("unexpected JSON delimiter %q", delim)
+	}
+}
+
+func jsonStringField(m map[string]any, key string) (string, bool) {
+	v, ok := m[key]
+	if !ok {
+		return "", false
+	}
+	s, ok := v.(string)
+	return s, ok
+}
+
+func jsonBoolField(m map[string]any, key string) (bool, bool) {
+	v, ok := m[key]
+	if !ok {
+		return false, false
+	}
+	b, ok := v.(bool)
+	return b, ok
+}
+
+func jsonIntField(m map[string]any, key string) (int64, bool) {
+	v, ok := m[key]
+	if !ok {
+		return 0, false
+	}
+	n, ok := v.(json.Number)
+	if !ok {
+		return 0, false
+	}
+	i, err := strconv.ParseInt(n.String(), 10, 64)
+	if err != nil {
+		return 0, false
+	}
+	return i, true
+}
+
+func jsonArrayField(m map[string]any, key string) ([]any, bool) {
+	v, ok := m[key]
+	if !ok {
+		return nil, false
+	}
+	a, ok := v.([]any)
+	return a, ok
+}
+
+func jsonObjectField(m map[string]any, key string) (map[string]any, bool) {
+	v, ok := m[key]
+	if !ok {
+		return nil, false
+	}
+	o, ok := v.(map[string]any)
+	return o, ok
+}
+
+func optionalJSONString(m map[string]any, key string) bool {
+	v, ok := m[key]
+	if !ok {
+		return true
+	}
+	_, ok = v.(string)
+	return ok
+}
+
+// validOverviewResponse accepts only the real 200 response shapes emitted by
+// server.handleOverview: either the connected success object (with all
+// explicitly typed top-level sections) or the degraded connected=false object
+// carrying a non-empty error string. Nullable documented fields (dae_version/api
+// source values, direct_stats.last_error) are type-checked; core sections must
+// be present and non-null. Any error_code field is rejected.
+func validOverviewResponse(v any) bool {
+	m, ok := v.(map[string]any)
+	if !ok {
+		return false
+	}
+	if _, has := m["error_code"]; has {
+		return false
+	}
+	connected, ok := jsonBoolField(m, "connected")
+	if !ok {
+		return false
+	}
+	if _, ok := jsonBoolField(m, "telemetry_enabled"); !ok {
+		return false
+	}
+	if _, ok := jsonArrayField(m, "groups"); !ok {
+		return false
+	}
+	if _, ok := jsonArrayField(m, "outbounds"); !ok {
+		return false
+	}
+	rank, ok := jsonObjectField(m, "rankings")
+	if !ok {
+		return false
+	}
+	for _, k := range []string{"top_exits", "top_domains", "top_devices"} {
+		if _, ok := rank[k].([]any); !ok {
+			return false
+		}
+	}
+	if !connected {
+		errText, ok := jsonStringField(m, "error")
+		if !ok || strings.TrimSpace(errText) == "" {
+			return false
+		}
+		return true
+	}
+	daeVersion, ok := jsonStringField(m, "dae_version")
+	if !ok || strings.TrimSpace(daeVersion) == "" {
+		return false
+	}
+	if _, has := m["api"]; !has {
+		return false
+	}
+	if api := m["api"]; api != nil {
+		if _, ok := api.(string); !ok {
+			return false
+		}
+	}
+	runtimeObj, ok := jsonObjectField(m, "runtime")
+	if !ok {
+		return false
+	}
+	if state, ok := jsonStringField(runtimeObj, "state"); !ok || state == "" {
+		return false
+	}
+	if _, ok := jsonObjectField(m, "memory"); !ok {
+		return false
+	}
+	ds, ok := jsonObjectField(m, "direct_stats")
+	if !ok {
+		return false
+	}
+	if _, ok := jsonBoolField(ds, "enabled"); !ok {
+		return false
+	}
+	if _, ok := jsonBoolField(ds, "attached"); !ok {
+		return false
+	}
+	if _, ok := jsonIntField(ds, "up_bytes"); !ok {
+		return false
+	}
+	if _, ok := jsonIntField(ds, "down_bytes"); !ok {
+		return false
+	}
+	if _, has := ds["last_error"]; !has {
+		return false
+	}
+	if le := ds["last_error"]; le != nil {
+		if _, ok := le.(string); !ok {
+			return false
+		}
+	}
+	if _, ok := jsonArrayField(m, "known_devices"); !ok {
+		return false
+	}
+	return true
+}
+
+func validComponentUpdate(v any) bool {
+	m, ok := v.(map[string]any)
+	if !ok {
+		return false
+	}
+	if _, has := m["error_code"]; has {
+		return false
+	}
+	for _, k := range []string{"name", "installed_version", "installed_version_status", "latest_version", "latest_version_status", "status", "arch", "os"} {
+		if _, ok := jsonStringField(m, k); !ok {
+			return false
+		}
+	}
+	if _, ok := jsonBoolField(m, "checksum_material_available"); !ok {
+		return false
+	}
+	if !optionalJSONString(m, "target_asset") || !optionalJSONString(m, "checksum_asset") {
+		return false
+	}
+	binaryObj, ok := jsonObjectField(m, "binary")
+	if !ok {
+		return false
+	}
+	if _, ok := jsonStringField(binaryObj, "path"); !ok {
+		return false
+	}
+	if _, ok := jsonBoolField(binaryObj, "exists"); !ok {
+		return false
+	}
+	if size, ok := jsonIntField(binaryObj, "size_bytes"); !ok || size < 0 {
+		return false
+	}
+	if !optionalJSONString(binaryObj, "modified_at") {
+		return false
+	}
+	backupObj, ok := jsonObjectField(m, "backup")
+	if !ok {
+		return false
+	}
+	if _, ok := jsonStringField(backupObj, "directory"); !ok {
+		return false
+	}
+	if _, ok := jsonStringField(backupObj, "prefix"); !ok {
+		return false
+	}
+	if _, ok := jsonBoolField(backupObj, "exists"); !ok {
+		return false
+	}
+	if count, ok := jsonIntField(backupObj, "count"); !ok || count < 0 {
+		return false
+	}
+	if !optionalJSONString(backupObj, "latest_at") {
+		return false
+	}
+	items, ok := jsonArrayField(backupObj, "items")
+	if !ok {
+		return false
+	}
+	for _, item := range items {
+		im, ok := item.(map[string]any)
+		if !ok {
+			return false
+		}
+		if size, ok := jsonIntField(im, "size_bytes"); !ok || size < 0 {
+			return false
+		}
+		if !optionalJSONString(im, "modified_at") {
+			return false
+		}
+	}
+	if _, has := m["disk_free_bytes"]; !has {
+		return false
+	}
+	if dfb := m["disk_free_bytes"]; dfb != nil {
+		if n, ok := jsonIntField(m, "disk_free_bytes"); !ok || n < 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// validSystemUpdatesResponse accepts only the real 200 response shape emitted
+// by server.handleSystemUpdates from systemupdates.Updates.
+func validSystemUpdatesResponse(v any) bool {
+	m, ok := v.(map[string]any)
+	if !ok {
+		return false
+	}
+	if _, has := m["error_code"]; has {
+		return false
+	}
+	if _, ok := jsonStringField(m, "latest_version"); !ok {
+		return false
+	}
+	if cs, ok := jsonStringField(m, "check_status"); !ok || cs == "" {
+		return false
+	}
+	if _, ok := jsonBoolField(m, "checksum_material_available"); !ok {
+		return false
+	}
+	if _, ok := jsonBoolField(m, "rate_limited"); !ok {
+		return false
+	}
+	if cd, ok := jsonIntField(m, "cooldown_remaining_seconds"); !ok || cd < 0 {
+		return false
+	}
+	if !optionalJSONString(m, "checked_at") {
+		return false
+	}
+	for _, k := range []string{"daepulse", "dae"} {
+		comp, ok := jsonObjectField(m, k)
+		if !ok || !validComponentUpdate(comp) {
 			return false
 		}
 	}
