@@ -719,6 +719,9 @@ var (
 	// prodClearReadDir (tests only) can override directory listing to inject
 	// read failures; failures always fail closed and keep the manual lock.
 	prodClearReadDir = os.ReadDir
+	// prodProbeStat (tests only) can override stat calls in the live-worker
+	// probe to inject indeterminate failures; failures always fail closed.
+	prodProbeStat = syscall.Stat
 )
 
 // clearAcceptedPhase reports whether p is a converged recovery terminal phase
@@ -745,6 +748,17 @@ func procPID(name string) (int, bool) {
 	return pid, pid > 0
 }
 
+func procCommMatchesUpgrader(pid int, wantComm string) (bool, error) {
+	raw, err := os.ReadFile(fmt.Sprintf("/proc/%d/comm", pid))
+	if err != nil {
+		if errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ESRCH) {
+			return false, nil
+		}
+		return false, err
+	}
+	return strings.TrimSpace(string(raw)) == wantComm, nil
+}
+
 // rejectLiveUpgraderWorker probes /proc for any live process running the
 // installed daepulse-upgrader executable. It runs even when the persisted
 // record has no Worker executor and fails closed on probe errors.
@@ -754,11 +768,12 @@ func (c *ProdMachineController) rejectLiveUpgraderWorker() error {
 		upgrader = EnablementTargetUpgraderPath
 	}
 	var want syscall.Stat_t
-	if err := syscall.Stat(upgrader, &want); err != nil {
-		if errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ENOTDIR) {
-			return nil
-		}
+	if err := prodProbeStat(upgrader, &want); err != nil {
 		return fmt.Errorf("upgrader binary stat failed (fail-closed); refuse clear: %w", err)
+	}
+	wantComm := filepath.Base(upgrader)
+	if len(wantComm) > 15 {
+		wantComm = wantComm[:15]
 	}
 	entries, err := os.ReadDir("/proc")
 	if err != nil {
@@ -772,10 +787,16 @@ func (c *ProdMachineController) rejectLiveUpgraderWorker() error {
 		if !ok || pid == os.Getpid() {
 			continue
 		}
+		candidate, cerr := procCommMatchesUpgrader(pid, wantComm)
+		if cerr != nil {
+			return fmt.Errorf("process probe comm read failed for pid %d (fail-closed); refuse clear: %w", pid, cerr)
+		}
+		if !candidate {
+			continue
+		}
 		var ex syscall.Stat_t
-		if err := syscall.Stat(fmt.Sprintf("/proc/%d/exe", pid), &ex); err != nil {
-			if errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ESRCH) ||
-				errors.Is(err, syscall.EACCES) || errors.Is(err, syscall.EPERM) {
+		if err := prodProbeStat(fmt.Sprintf("/proc/%d/exe", pid), &ex); err != nil {
+			if errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ESRCH) {
 				continue
 			}
 			return fmt.Errorf("process probe exe stat failed for pid %d (fail-closed); refuse clear: %w", pid, err)
@@ -956,7 +977,17 @@ func (c *ProdMachineController) clearManualFailureWithExpected(expectedJob strin
 		return perr
 	}
 	if s.Backup.Ino != 0 {
-		backupBytes, backupID, berr := v.read(s.backup(), 0555)
+		jobKey := s.Job
+		if jobKey == "" {
+			jobKey = s.ManualJob
+		}
+		if jobKey == "" {
+			return errors.New("post-recovery backup missing job binding; refuse clear")
+		}
+		if jobKey != expectedJob {
+			return fmt.Errorf("expected failed job %s does not match retained job %s", expectedJob, jobKey)
+		}
+		backupBytes, backupID, berr := v.read("backup-"+jobKey, 0555)
 		if berr != nil || backupID != s.Backup {
 			return fmt.Errorf("post-recovery backup missing/unsafe; refuse clear: %w", berr)
 		}

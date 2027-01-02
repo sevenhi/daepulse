@@ -5,6 +5,7 @@ package upgrade
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http/httptest"
 	"os"
@@ -16,10 +17,23 @@ import (
 	"time"
 )
 
+func g2EnsureUpgraderProbeTarget(t *testing.T, path string) {
+	t.Helper()
+	if _, err := os.Lstat(path); err == nil {
+		return
+	} else if !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("test-upgrader-probe-target\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func g2SeedManualVault(t *testing.T) (*g2AdmissionSetup, record) {
 	t.Helper()
 	w := newG2AdmissionWorld(t)
 	setup := w.setup(t, "0.4.0")
+	g2EnsureUpgraderProbeTarget(t, setup.paths.Upgrader)
 	v, err := makeTestVaultAt(t, setup.vaultDir)
 	if err != nil {
 		t.Fatal(err)
@@ -50,6 +64,7 @@ func g2SeedCleanIdlePersisted(t *testing.T) (*g2AdmissionSetup, record) {
 	t.Helper()
 	w := newG2AdmissionWorld(t)
 	setup := w.setup(t, "0.4.0")
+	g2EnsureUpgraderProbeTarget(t, setup.paths.Upgrader)
 	setup.prepareVault(t, []g2Version{w.versions["0.4.0"]}, "", nil)
 	rec := record{Phase: idle, Job: g2Job('c'), Nonce: strings.Repeat("d", 32)}
 	return setup, rec
@@ -59,6 +74,7 @@ func g2SeedRecoveredVault(t *testing.T) (*g2AdmissionSetup, record) {
 	t.Helper()
 	w := newG2AdmissionWorld(t)
 	setup := w.setup(t, "0.4.0")
+	g2EnsureUpgraderProbeTarget(t, setup.paths.Upgrader)
 	v, err := makeTestVaultAt(t, setup.vaultDir)
 	if err != nil {
 		t.Fatalf("open recovered vault: %v", err)
@@ -421,10 +437,13 @@ func TestG2LiveUpgraderProcessHelper(t *testing.T) {
 	time.Sleep(2 * time.Minute)
 }
 
-func g2StartLiveUpgraderProcess(t *testing.T, upgraderPath string) func() {
+func g2StartLiveUpgraderProcess(t *testing.T, upgraderPath string) (int, func()) {
 	t.Helper()
 	exe, err := os.Executable()
 	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(upgraderPath); err != nil && !os.IsNotExist(err) {
 		t.Fatal(err)
 	}
 	if err := os.Symlink(exe, upgraderPath); err != nil {
@@ -447,7 +466,7 @@ func g2StartLiveUpgraderProcess(t *testing.T, upgraderPath string) func() {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	return func() {
+	return cmd.Process.Pid, func() {
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
 	}
@@ -498,7 +517,7 @@ func TestG2RecoveredTerminalCLITargetedClear(t *testing.T) {
 	t.Run("live_worker_keeps_lock", func(t *testing.T) {
 		setup, rec := g2SeedRecoveredVault(t)
 		// rec.Worker is empty; the live-process probe must still fail closed.
-		stop := g2StartLiveUpgraderProcess(t, setup.paths.Upgrader)
+		_, stop := g2StartLiveUpgraderProcess(t, setup.paths.Upgrader)
 		stopped := false
 		defer func() {
 			if !stopped {
@@ -581,6 +600,7 @@ func TestG2RecoveredTerminalCLITargetedClear(t *testing.T) {
 func TestG2LostAckVaultRecoveredCLITargetedClearUnlocks(t *testing.T) {
 	w := newG2AdmissionWorld(t)
 	setup := w.setup(t, "0.4.0")
+	g2EnsureUpgraderProbeTarget(t, setup.paths.Upgrader)
 	setup.prepareVault(t, nil, "", nil)
 	v040, v041 := w.versions["0.4.0"], w.versions["0.4.1"]
 	g2InstallOnlineFetch(t, v041)
@@ -672,5 +692,208 @@ func TestG2LostAckVaultRecoveredCLITargetedClearUnlocks(t *testing.T) {
 	defer live.close()
 	if mats, _, _, lerr := loadPersistedVersionMaterialsWithKeys(live, v040.fx.version, w.pkeys, w.recPubs); lerr != nil || mats.PanelSHA != v040.mats.PanelSHA {
 		t.Fatalf("0.4.0 persisted material unavailable after clear: %v", lerr)
+	}
+}
+
+func TestG2RecoveredClearBackupInterruptedRetryUsesManualJob(t *testing.T) {
+	setup, rec := g2SeedRecoveredVault(t)
+	v, err := makeTestVaultAt(t, setup.vaultDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	backupID, err := v.create("backup-"+rec.Job, setup.current.mats.PanelBytes, 0555)
+	if err != nil {
+		v.close()
+		t.Fatal(err)
+	}
+	rec.Backup = backupID
+	if err := v.saveWithClock(rec, time.Now); err != nil {
+		v.close()
+		t.Fatal(err)
+	}
+	v.close()
+	if _, err := os.Stat(filepath.Join(setup.vaultDir, "failed-"+rec.Nonce)); !os.IsNotExist(err) {
+		t.Fatalf("recovered backup fixture must have no seal: %v", err)
+	}
+
+	c := NewProdMachineController(setup.paths)
+	interrupt := errors.New("simulated interruption after writing idle")
+	if err := c.clearManualFailureWithHook(func() error { return interrupt }); !errors.Is(err, interrupt) {
+		t.Fatalf("expected simulated interruption, got %v", err)
+	}
+	type rawState struct {
+		Phase     string
+		Job       string
+		ManualJob string `json:"manual_job"`
+		Nonce     string
+		Backup    fileID
+	}
+	readRaw := func() rawState {
+		t.Helper()
+		raw, err := os.ReadFile(filepath.Join(setup.vaultDir, stateName))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var st rawState
+		if err := json.Unmarshal(raw, &st); err != nil {
+			t.Fatal(err)
+		}
+		return st
+	}
+	interrupted := readRaw()
+	if interrupted.Phase != string(idle) || interrupted.Job != "" ||
+		interrupted.ManualJob != rec.Job || interrupted.Nonce != rec.Nonce ||
+		interrupted.Backup != rec.Backup {
+		t.Fatalf("unexpected interrupted intermediate state: %+v", interrupted)
+	}
+
+	if err := c.ClearManualFailureForJob(g2Job('e')); err == nil {
+		t.Fatal("wrong job retry must keep intermediate recovered backup lock")
+	}
+	if afterWrong := readRaw(); afterWrong != interrupted {
+		t.Fatalf("wrong job mutated interrupted intermediate state: got=%+v want=%+v", afterWrong, interrupted)
+	}
+
+	if err := c.ClearManualFailureForJob(rec.Job); err != nil {
+		t.Fatalf("same job retry after interrupted backup idle failed: %v", err)
+	}
+	g2CheckCleanCleared(t, setup.vaultDir, rec.Job)
+}
+
+func TestG2RejectLiveUpgraderWorkerIndeterminateFailsClosed(t *testing.T) {
+	t.Run("upgrader_path_missing_keeps_lock", func(t *testing.T) {
+		setup, rec := g2SeedRecoveredVault(t)
+		if err := os.Remove(setup.paths.Upgrader); err != nil {
+			t.Fatal(err)
+		}
+		c := NewProdMachineController(setup.paths)
+		if err := c.ClearManualFailureForJob(rec.Job); err == nil {
+			t.Fatal("missing upgrader path must fail closed and keep lock")
+		}
+		g2CheckRecoveredRetained(t, setup.vaultDir, rec)
+		g2EnsureUpgraderProbeTarget(t, setup.paths.Upgrader)
+		if err := c.ClearManualFailureForJob(rec.Job); err != nil {
+			t.Fatalf("clear after restoring upgrader path failed: %v", err)
+		}
+		g2CheckCleanCleared(t, setup.vaultDir, rec.Job)
+	})
+
+	for _, tc := range []struct {
+		name string
+		err  syscall.Errno
+	}{
+		{"upgrader_path_eacces_keeps_lock", syscall.EACCES},
+		{"upgrader_path_eio_keeps_lock", syscall.EIO},
+	} {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			setup, rec := g2SeedRecoveredVault(t)
+			saved := prodProbeStat
+			prodProbeStat = func(path string, st *syscall.Stat_t) error {
+				if path == setup.paths.Upgrader {
+					return tc.err
+				}
+				return saved(path, st)
+			}
+			t.Cleanup(func() { prodProbeStat = saved })
+			c := NewProdMachineController(setup.paths)
+			if err := c.ClearManualFailureForJob(rec.Job); err == nil {
+				t.Fatalf("upgrader path stat %v must fail closed and keep lock", tc.err)
+			}
+			prodProbeStat = saved
+			g2CheckRecoveredRetained(t, setup.vaultDir, rec)
+			if err := c.ClearManualFailureForJob(rec.Job); err != nil {
+				t.Fatalf("clear after restoring upgrader path stat failed: %v", err)
+			}
+			g2CheckCleanCleared(t, setup.vaultDir, rec.Job)
+		})
+	}
+
+	for _, tc := range []struct {
+		name string
+		err  syscall.Errno
+	}{
+		{"proc_exe_eacces_keeps_lock", syscall.EACCES},
+		{"proc_exe_eperm_keeps_lock", syscall.EPERM},
+		{"proc_exe_eio_keeps_lock", syscall.EIO},
+	} {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			setup, rec := g2SeedRecoveredVault(t)
+			pid, stop := g2StartLiveUpgraderProcess(t, setup.paths.Upgrader)
+			stopped := false
+			defer func() {
+				if !stopped {
+					stop()
+				}
+			}()
+			saved := prodProbeStat
+			injected := false
+			targetExe := fmt.Sprintf("/proc/%d/exe", pid)
+			prodProbeStat = func(path string, st *syscall.Stat_t) error {
+				if path == targetExe {
+					injected = true
+					return tc.err
+				}
+				return saved(path, st)
+			}
+			t.Cleanup(func() { prodProbeStat = saved })
+			c := NewProdMachineController(setup.paths)
+			if err := c.ClearManualFailureForJob(rec.Job); err == nil {
+				t.Fatalf("proc exe stat %v must fail closed and keep lock", tc.err)
+			}
+			if !injected {
+				t.Fatal("proc exe probe override was not exercised")
+			}
+			stop()
+			stopped = true
+			prodProbeStat = saved
+			g2CheckRecoveredRetained(t, setup.vaultDir, rec)
+			if err := c.ClearManualFailureForJob(rec.Job); err != nil {
+				t.Fatalf("clear after restoring proc exe stat failed: %v", err)
+			}
+			g2CheckCleanCleared(t, setup.vaultDir, rec.Job)
+		})
+	}
+
+	for _, tc := range []struct {
+		name string
+		err  syscall.Errno
+	}{
+		{"proc_exe_enoent_tolerated", syscall.ENOENT},
+		{"proc_exe_esrch_tolerated", syscall.ESRCH},
+	} {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			setup, rec := g2SeedRecoveredVault(t)
+			pid, stop := g2StartLiveUpgraderProcess(t, setup.paths.Upgrader)
+			stopped := false
+			defer func() {
+				if !stopped {
+					stop()
+				}
+			}()
+			saved := prodProbeStat
+			injected := false
+			targetExe := fmt.Sprintf("/proc/%d/exe", pid)
+			prodProbeStat = func(path string, st *syscall.Stat_t) error {
+				if path == targetExe {
+					injected = true
+					return tc.err
+				}
+				return saved(path, st)
+			}
+			t.Cleanup(func() { prodProbeStat = saved })
+			c := NewProdMachineController(setup.paths)
+			if err := c.ClearManualFailureForJob(rec.Job); err != nil {
+				t.Fatalf("short-lived proc exe %v must be tolerated: %v", tc.err, err)
+			}
+			if !injected {
+				t.Fatal("proc exe probe override was not exercised")
+			}
+			stop()
+			stopped = true
+			g2CheckCleanCleared(t, setup.vaultDir, rec.Job)
+		})
 	}
 }
