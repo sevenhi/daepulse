@@ -1202,11 +1202,18 @@ func acquireMaintenanceLock(rootClean, effectiveData, mode string) (func(), erro
 		_ = dir.Close()
 		return nil, errors.New("maintenance lock inode attribute/identity check failed")
 	}
-	_ = dir.Close()
 	if err := syscall.Flock(lfd, syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		_ = lf.Close()
+		_ = dir.Close()
 		return nil, fmt.Errorf("maintenance flock held by another process: %w", err)
 	}
+	if err := upgrade.VerifyReopenedIdentityAt(dir, maintLockName, lf); err != nil {
+		_ = syscall.Flock(lfd, syscall.LOCK_UN)
+		_ = lf.Close()
+		_ = dir.Close()
+		return nil, errors.New("maintenance lock inode changed after flock")
+	}
+	_ = dir.Close()
 	return func() {
 		_ = syscall.Flock(lfd, syscall.LOCK_UN)
 		_ = lf.Close()
@@ -1883,6 +1890,9 @@ func ensureFirstInstallOpsHighWater(dataDir string, uid uint32) error {
 		return err
 	}
 	defer syscall.Flock(lfd, syscall.LOCK_UN)
+	if err := upgrade.VerifyReopenedIdentityAt(dir, "operations.lock", lf); err != nil {
+		return err
+	}
 
 	existing, rerr := upgrade.ReadFileAtNoFollow(dir, opsFileName, 64<<10, uid, 0600)
 	if rerr == nil {

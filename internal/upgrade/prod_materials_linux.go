@@ -60,11 +60,11 @@ func productionMaterialFileNames() []string {
 // string, which could be substituted after dirfd verification). The opened
 // file must remain on the same device and pass strict regular/single-link/uid
 // checks before hashing/verification.
-func readStrictMaterialFile(dfd int, dirDev uint64, name string, max int64) ([]byte, error) {
+func readStrictMaterialFile(dfd int, dirSt syscall.Stat_t, name string, max int64) ([]byte, error) {
 	if !safeName.MatchString(name) || filepath.Base(name) != name {
 		return nil, denied
 	}
-	fd, err := syscall.Openat(dfd, name, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
+	fd, err := openConfinedEntryFD(dfd, name, syscall.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -72,7 +72,10 @@ func readStrictMaterialFile(dfd int, dirDev uint64, name string, max int64) ([]b
 	defer f.Close()
 	var st syscall.Stat_t
 	if syscall.Fstat(fd, &st) != nil || st.Mode&syscall.S_IFMT != syscall.S_IFREG || st.Nlink != 1 ||
-		uint32(st.Uid) != uint32(os.Geteuid()) || uint64(st.Dev) != dirDev || st.Size < 0 || st.Size > max {
+		uint32(st.Uid) != uint32(os.Geteuid()) || st.Size < 0 || st.Size > max {
+		return nil, fmt.Errorf("%w: material file %s unsafe", denied, name)
+	}
+	if err := verifySameMount(dirSt, st, dfd, fd); err != nil {
 		return nil, fmt.Errorf("%w: material file %s unsafe", denied, name)
 	}
 	b := make([]byte, st.Size)
@@ -95,12 +98,12 @@ func VerifyProductionMaterialDir(dir, expectVersion string) (ProductionReleaseMa
 	if dir == "" || !filepath.IsAbs(dir) || filepath.Clean(dir) != dir {
 		return out, errors.New("material directory must be a clean absolute path")
 	}
-	dfd, err := syscall.Open(dir, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	dirFile, err := openConfinedDir(dir)
 	if err != nil {
 		return out, err
 	}
-	dirFile := os.NewFile(uintptr(dfd), dir)
 	defer dirFile.Close()
+	dfd := int(dirFile.Fd())
 	var dst syscall.Stat_t
 	if syscall.Fstat(dfd, &dst) != nil || dst.Mode&syscall.S_IFMT != syscall.S_IFDIR ||
 		uint32(dst.Uid) != uint32(os.Geteuid()) || dst.Mode&0022 != 0 {
@@ -129,7 +132,7 @@ func VerifyProductionMaterialDir(dir, expectVersion string) (ProductionReleaseMa
 		if n == ReleaseManifestName || stringsHasJSON(n) {
 			limit = int64(1 << 20)
 		}
-		b, rerr := readStrictMaterialFile(dfd, uint64(dst.Dev), n, limit)
+		b, rerr := readStrictMaterialFile(dfd, dst, n, limit)
 		if rerr != nil {
 			return out, rerr
 		}
@@ -854,7 +857,7 @@ func findPersistedVersionMaterialsForPanel(v *vault, panel []byte) (ProductionRe
 }
 
 func readManagedPanelBinary(path string) ([]byte, error) {
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
+	f, err := openConfinedPathEntry(path, syscall.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, err
 	}

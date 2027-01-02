@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -59,13 +60,16 @@ func newVault() (*vault, error) {
 	if e != nil {
 		return nil, e
 	}
-	fd, e := syscall.Open(path, syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	if abs, aerr := filepath.Abs(path); aerr == nil {
+		path = abs
+	}
+	dirFile, e := openConfinedDir(path)
 	if e != nil {
 		return nil, e
 	}
-	v := &vault{dir: os.NewFile(uintptr(fd), path)}
+	v := &vault{dir: dirFile}
 	var st syscall.Stat_t
-	if syscall.Fstat(fd, &st) != nil || st.Mode&0777 != 0700 || st.Uid != uint32(os.Geteuid()) {
+	if syscall.Fstat(v.fd(), &st) != nil || st.Mode&0777 != 0700 || st.Uid != uint32(os.Geteuid()) {
 		v.dir.Close()
 		return nil, denied
 	}
@@ -91,7 +95,7 @@ func (v *vault) open(name string, flags int, mode uint32) (*os.File, fileID, err
 	if e != nil || !info.IsDir() || syscall.Fstat(v.fd(), &d) != nil || !vaultDirPerm(d) || info.Sys().(*syscall.Stat_t).Ino != d.Ino || info.Sys().(*syscall.Stat_t).Dev != v.dev || !safeName.MatchString(name) || strings.Contains(name, "..") {
 		return nil, fileID{}, denied
 	}
-	fd, e := syscall.Openat(v.fd(), name, flags|syscall.O_CLOEXEC|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, mode)
+	fd, e := openConfinedEntryFD(v.fd(), name, flags|syscall.O_NONBLOCK, mode)
 	if e != nil {
 		return nil, fileID{}, e
 	}
@@ -100,9 +104,13 @@ func (v *vault) open(name string, flags int, mode uint32) (*os.File, fileID, err
 		f.Close()
 		return nil, fileID{}, denied
 	}
-	if syscall.Fstat(fd, &s) != nil || s.Dev != v.dev || s.Uid != d.Uid || s.Nlink != 1 || s.Mode&syscall.S_IFMT != syscall.S_IFREG || s.Mode&07777 != mode {
+	if syscall.Fstat(fd, &s) != nil || s.Uid != d.Uid || s.Nlink != 1 || s.Mode&syscall.S_IFMT != syscall.S_IFREG || s.Mode&07777 != mode {
 		f.Close()
 		return nil, fileID{}, denied
+	}
+	if e := verifySameMount(d, s, v.fd(), fd); e != nil {
+		f.Close()
+		return nil, fileID{}, e
 	}
 	return f, fileID{s.Dev, s.Ino}, nil
 }
@@ -122,6 +130,10 @@ func (v *vault) acquire(mode int) (*os.File, error) {
 			return nil, vaultLockBusy
 		}
 		return nil, ferr
+	}
+	if e := VerifyReopenedIdentityAt(v.dir, lockName, f); e != nil {
+		f.Close()
+		return nil, denied
 	}
 	if e := lockSafetyCheck(f, v.dir); e != nil {
 		f.Close()
@@ -435,11 +447,11 @@ func (v *vault) locate(job string) locator {
 }
 func (v *vault) close() { v.pin.Close(); v.dir.Close() }
 func reopen(loc locator) (*vault, error) {
-	fd, e := syscall.Open(loc.Path, syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	dirFile, e := openConfinedDir(loc.Path)
 	if e != nil {
 		return nil, e
 	}
-	v := &vault{dir: os.NewFile(uintptr(fd), loc.Path), dev: loc.Root.Dev, lockID: loc.Lock}
+	v := &vault{dir: dirFile, dev: loc.Root.Dev, lockID: loc.Lock}
 	if v.locate(loc.Job) != loc {
 		v.dir.Close()
 		return nil, denied

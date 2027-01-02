@@ -117,53 +117,26 @@ func verifyVaultDirChain(vaultDir string) (*os.File, error) {
 	if !filepath.IsAbs(clean) || clean == "/" || clean != vaultDir {
 		return nil, denied
 	}
-	euid := uint32(os.Geteuid())
-	rootFD, err := syscall.Open("/", syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	dir, err := openConfinedDirStrict(clean)
 	if err != nil {
 		return nil, err
 	}
-	cur := os.NewFile(uintptr(rootFD), "/")
-	parts := strings.Split(strings.TrimPrefix(clean, "/"), "/")
-	for i, part := range parts {
-		if part == "" {
-			continue
-		}
-		nextFD, oerr := syscall.Openat(int(cur.Fd()), part, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
-		_ = cur.Close()
-		if oerr != nil {
-			return nil, oerr
-		}
-		cur = os.NewFile(uintptr(nextFD), clean)
-		var st syscall.Stat_t
-		if syscall.Fstat(nextFD, &st) != nil || st.Mode&syscall.S_IFMT != syscall.S_IFDIR {
-			_ = cur.Close()
-			return nil, denied
-		}
-		isLeaf := i == len(parts)-1
-		if isLeaf {
-			if uint32(st.Uid) != euid || st.Mode&07777 != 0700 {
-				_ = cur.Close()
-				return nil, fmt.Errorf("vault dir mode/uid unsafe (mode=%o uid=%d): %w", st.Mode&07777, st.Uid, denied)
-			}
-		} else {
-			// Ancestors: root-owned (or test euid), never group/world writable
-			// unless sticky bit set (e.g. /tmp).
-			if (uint32(st.Uid) != 0 && uint32(st.Uid) != euid) ||
-				(st.Mode&0022 != 0 && st.Mode&syscall.S_ISVTX == 0) ||
-				(st.Mode&0700 != 0700) {
-				_ = cur.Close()
-				return nil, fmt.Errorf("untrusted ancestor dir %s (uid=%d mode=%o): %w", part, st.Uid, st.Mode, denied)
-			}
-		}
+	var st syscall.Stat_t
+	if syscall.Fstat(int(dir.Fd()), &st) != nil || st.Mode&syscall.S_IFMT != syscall.S_IFDIR {
+		_ = dir.Close()
+		return nil, denied
 	}
-	return cur, nil
+	if uint32(st.Uid) != uint32(os.Geteuid()) || st.Mode&07777 != 0700 {
+		_ = dir.Close()
+		return nil, fmt.Errorf("vault dir mode/uid unsafe (mode=%o uid=%d): %w", st.Mode&07777, st.Uid, denied)
+	}
+	return dir, nil
 }
 
 // openPinnedVaultFile opens name inside a pinned vault dirfd with O_NONBLOCK and
 // validates regular file, nlink==1, uid, exact mode and dev+ino against fstatat.
 func openPinnedVaultFile(dir *os.File, name string, flags int, mode uint32) (*os.File, fileID, error) {
-	fullFlags := flags | syscall.O_NOFOLLOW | syscall.O_NONBLOCK | syscall.O_CLOEXEC
-	fd, err := syscall.Openat(int(dir.Fd()), name, fullFlags, mode)
+	fd, err := openConfinedEntryFD(int(dir.Fd()), name, flags|syscall.O_NONBLOCK, mode)
 	if err != nil {
 		return nil, fileID{}, err
 	}
@@ -206,9 +179,17 @@ func (c *ProdMachineController) openVaultLocked(how int) (*vault, *os.File, erro
 		_ = dir.Close()
 		return nil, nil, busy
 	}
-	// Re-verify lock inode identity while holding flock.
+	// Re-verify lock inode identity while holding flock, including a
+	// post-lock O_RDONLY reopen by (dirfd, name). Comparing the locked
+	// O_RDWR fd's live fstat with the reopened fd handles overlayfs copy-up.
 	var lst syscall.Stat_t
 	if syscall.Fstat(int(lf.Fd()), &lst) != nil || (fileID{lst.Dev, lst.Ino}) != lockID {
+		_ = syscall.Flock(int(lf.Fd()), syscall.LOCK_UN)
+		_ = lf.Close()
+		_ = dir.Close()
+		return nil, nil, denied
+	}
+	if err := VerifyReopenedIdentityAt(dir, lockName, lf); err != nil {
 		_ = syscall.Flock(int(lf.Fd()), syscall.LOCK_UN)
 		_ = lf.Close()
 		_ = dir.Close()

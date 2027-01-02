@@ -144,6 +144,9 @@ func ClearOpsManualFailureAt(dirPath string, wantUID uint32, expectedJob ...stri
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
+	if err := VerifyReopenedIdentityAt(dir, "operations.lock", lf); err != nil {
+		return ErrUnsafeFS
+	}
 
 	raw, rerr := ReadFileAtNoFollow(dir, "operations.json", 64<<10, wantUID, 0600)
 	if rerr != nil {

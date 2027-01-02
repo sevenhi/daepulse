@@ -164,6 +164,10 @@ func (s *ProductionOpsStore) lockOpsFileTimeout(how int, timeout time.Duration) 
 	for {
 		err := syscall.Flock(fd, how|syscall.LOCK_NB)
 		if err == nil {
+			if verr := upgrade.VerifyReopenedIdentityAt(s.dir, productionOpsLockName, f); verr != nil {
+				f.Close()
+				return nil, ErrOpsCorrupt
+			}
 			return f, nil
 		}
 		if err != syscall.EWOULDBLOCK && err != syscall.EAGAIN && err != syscall.EINTR {
