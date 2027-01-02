@@ -721,6 +721,72 @@ var (
 	prodClearReadDir = os.ReadDir
 )
 
+// clearAcceptedPhase reports whether p is a converged recovery terminal phase
+// from which the local root CLI may explicitly clear a manual/operation lock.
+func clearAcceptedPhase(p phase) bool {
+	switch p {
+	case manual, idle, recovered, dead:
+		return true
+	}
+	return p == phase("aborted_rejected")
+}
+
+func procPID(name string) (int, bool) {
+	if name == "" {
+		return 0, false
+	}
+	pid := 0
+	for _, c := range name {
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+		pid = pid*10 + int(c-'0')
+	}
+	return pid, pid > 0
+}
+
+// rejectLiveUpgraderWorker probes /proc for any live process running the
+// installed daepulse-upgrader executable. It runs even when the persisted
+// record has no Worker executor and fails closed on probe errors.
+func (c *ProdMachineController) rejectLiveUpgraderWorker() error {
+	upgrader := c.paths.Upgrader
+	if upgrader == "" {
+		upgrader = EnablementTargetUpgraderPath
+	}
+	var want syscall.Stat_t
+	if err := syscall.Stat(upgrader, &want); err != nil {
+		if errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ENOTDIR) {
+			return nil
+		}
+		return fmt.Errorf("upgrader binary stat failed (fail-closed); refuse clear: %w", err)
+	}
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return fmt.Errorf("process probe /proc read failed (fail-closed); refuse clear: %w", err)
+	}
+	for _, ent := range entries {
+		if !ent.IsDir() {
+			continue
+		}
+		pid, ok := procPID(ent.Name())
+		if !ok || pid == os.Getpid() {
+			continue
+		}
+		var ex syscall.Stat_t
+		if err := syscall.Stat(fmt.Sprintf("/proc/%d/exe", pid), &ex); err != nil {
+			if errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ESRCH) ||
+				errors.Is(err, syscall.EACCES) || errors.Is(err, syscall.EPERM) {
+				continue
+			}
+			return fmt.Errorf("process probe exe stat failed for pid %d (fail-closed); refuse clear: %w", pid, err)
+		}
+		if ex.Dev == want.Dev && ex.Ino == want.Ino {
+			return errors.New("live daepulse-upgrader worker process is still running; refuse clear")
+		}
+	}
+	return nil
+}
+
 func clearAuditMatchesJob(v *vault, expectedJob string) bool {
 	raw, _, err := v.read("manual-clear-audit.json", 0600)
 	if err != nil {
@@ -795,7 +861,14 @@ func (c *ProdMachineController) verifyClearPanels(v *vault, s record) ([]byte, e
 }
 
 func (c *ProdMachineController) ClearManualFailure() error {
-	return c.clearManualFailureWithExpected("", clearManualBeforeUnlinkHook)
+	st, err := c.SnapshotRO()
+	if err != nil {
+		return err
+	}
+	if st.Job == "" {
+		return errors.New("clear-manual-failure requires explicit expected job id")
+	}
+	return c.ClearManualFailureForJob(st.Job)
 }
 
 func (c *ProdMachineController) ClearManualFailureForJob(expectedJob string) error {
@@ -806,7 +879,14 @@ func (c *ProdMachineController) ClearManualFailureForJob(expectedJob string) err
 }
 
 func (c *ProdMachineController) clearManualFailureWithHook(hook func() error) error {
-	return c.clearManualFailureWithExpected("", hook)
+	st, err := c.SnapshotRO()
+	if err != nil {
+		return err
+	}
+	if st.Job == "" {
+		return errors.New("manual clear requires explicit expected job id")
+	}
+	return c.clearManualFailureWithExpected(st.Job, hook)
 }
 
 func (c *ProdMachineController) clearManualFailureWithExpected(expectedJob string, hook func() error) error {
@@ -830,11 +910,19 @@ func (c *ProdMachineController) clearManualFailureWithExpected(expectedJob strin
 	if serr != nil {
 		return serr // seal IO / permission / corrupt content -> fail closed
 	}
+	if !clearAcceptedPhase(s.Phase) {
+		return fmt.Errorf("state phase %s is not a clearable terminal phase", s.Phase)
+	}
 	cleanIdle := s.Phase == idle && s.Job == "" && !sealOK
-	if s.Phase != manual {
-		if !cleanIdle {
-			return errors.New("state is not failed_manual_required")
-		}
+	// Strict job binding: whenever the persisted state still carries a job id,
+	// the caller's explicit expected job must match it exactly.
+	if s.Job != "" && s.Job != expectedJob {
+		return fmt.Errorf("expected failed job %s does not match vault job %s", expectedJob, s.Job)
+	}
+	if s.Phase == manual && s.Job == "" {
+		return errors.New("manual state missing job binding")
+	}
+	if cleanIdle {
 		// Clean idle may be cleared ONLY by an explicit targeted --job request
 		// (the local root CLI path). The Web API never calls this path.
 		if expectedJob == "" {
@@ -844,40 +932,24 @@ func (c *ProdMachineController) clearManualFailureWithExpected(expectedJob strin
 			return fmt.Errorf("expected failed job %s does not match retained job %s", expectedJob, s.ManualJob)
 		}
 	}
-	if expectedJob != "" && s.Phase == manual && s.Job != expectedJob {
-		return fmt.Errorf("expected failed job %s does not match vault job %s", expectedJob, s.Job)
-	}
-	if s.Phase == manual && s.Job == "" {
-		return errors.New("manual state missing job binding")
-	}
 	if err := clearManualProbeDead(s.Worker.Proc); err != nil {
 		return err
 	}
-	// Confirm no live worker instance remains for this job/nonce.
-	jobForLive := s.Job
-	if jobForLive == "" {
-		jobForLive = s.ManualJob
+	// Confirm no live daepulse-upgrader worker instance remains, even when the
+	// persisted record has no Worker executor (e.g. aborted_recovered).
+	if err := c.rejectLiveUpgraderWorker(); err != nil {
+		return err
 	}
-	if jobForLive == "" && cleanIdle {
-		jobForLive = expectedJob
-	}
-	if jobForLive != "" && s.Nonce != "" {
-		if _, live := findUpgraderWorker(c.paths.Upgrader, jobForLive, s.Nonce); live {
-			return errors.New("live upgrader instance still running for failed job")
-		}
-	}
-	// Confirm no incomplete component swap remains: no restore artifact and any
-	// staged vault panel / managed target must still be the signed old image.
-	if s.Restore.Ino != 0 {
-		return errors.New("incomplete restore/swap marker present; refuse clear")
-	}
+	// Confirm neither restore nor stage residue remains. Stale inode fields in
+	// the terminal record are harmless once the corresponding file is gone.
 	names, derr := prodClearReadDir(fmt.Sprintf("/proc/self/fd/%d", v.fd()))
 	if derr != nil {
 		return fmt.Errorf("vault directory read failed (fail-closed); refuse clear: %w", derr)
 	}
 	for _, ent := range names {
-		if strings.HasPrefix(ent.Name(), "restore-") {
-			return errors.New("incomplete restore artifact present; refuse clear")
+		name := ent.Name()
+		if strings.HasPrefix(name, "restore-") || strings.HasPrefix(name, "new-") || strings.HasPrefix(name, "stage-") {
+			return errors.New("incomplete restore/stage artifact present; refuse clear")
 		}
 	}
 	if _, perr := c.verifyClearPanels(v, s); perr != nil {
@@ -928,10 +1000,7 @@ func (c *ProdMachineController) clearManualFailureWithExpected(expectedJob strin
 	if auditJob == "" {
 		auditJob = expectedJob
 	}
-	prevPhase := string(manual)
-	if cleanIdle {
-		prevPhase = string(idle)
-	}
+	prevPhase := string(s.Phase)
 	// 0. Persist the redacted audit INTENT/RECORD durably FIRST, while holding
 	// the exclusive vault lock and BEFORE releasing the manual lock state. An
 	// audit write failure therefore leaves state+seal untouched (safe retry).

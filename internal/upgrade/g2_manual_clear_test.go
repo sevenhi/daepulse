@@ -5,12 +5,15 @@ package upgrade
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 )
 
 func g2SeedManualVault(t *testing.T) (*g2AdmissionSetup, record) {
@@ -50,6 +53,52 @@ func g2SeedCleanIdlePersisted(t *testing.T) (*g2AdmissionSetup, record) {
 	setup.prepareVault(t, []g2Version{w.versions["0.4.0"]}, "", nil)
 	rec := record{Phase: idle, Job: g2Job('c'), Nonce: strings.Repeat("d", 32)}
 	return setup, rec
+}
+
+func g2SeedRecoveredVault(t *testing.T) (*g2AdmissionSetup, record) {
+	t.Helper()
+	w := newG2AdmissionWorld(t)
+	setup := w.setup(t, "0.4.0")
+	v, err := makeTestVaultAt(t, setup.vaultDir)
+	if err != nil {
+		t.Fatalf("open recovered vault: %v", err)
+	}
+	rec := validManualRecord()
+	rec.Phase = recovered
+	rec.Worker = executor{}
+	rec.Old = setup.current.mats.PanelProof
+	rec.Next = w.versions["0.4.1"].mats.PanelProof
+	// A real finish(recovered) cleanup leaves the historical Stage inode in the
+	// terminal record after removing new-<job>; only actual file residue blocks.
+	rec.Stage = fileID{Dev: 1, Ino: 2}
+	id, err := v.create("panel", setup.current.mats.PanelBytes, 0555)
+	if err != nil {
+		v.close()
+		t.Fatalf("create recovered panel: %v", err)
+	}
+	rec.Original = id
+	if err := v.saveWithClock(rec, time.Now); err != nil {
+		v.close()
+		t.Fatalf("save recovered state: %v", err)
+	}
+	v.close()
+	return setup, rec
+}
+
+func g2CheckRecoveredRetained(t *testing.T, vaultDir string, s record) {
+	t.Helper()
+	v, err := makeTestVaultAt(t, vaultDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.close()
+	got, err := v.load()
+	if err != nil || got.Phase != recovered || got.Job != s.Job || got.Nonce != s.Nonce {
+		t.Fatalf("recovered terminal lock must be retained: got=%+v err=%v", got, err)
+	}
+	if _, err := os.Stat(filepath.Join(vaultDir, "manual-clear-audit.json")); !os.IsNotExist(err) {
+		t.Fatalf("failed clear wrote audit: %v", err)
+	}
 }
 
 func g2CheckManualRetained(t *testing.T, vaultDir string, s record) {
@@ -365,13 +414,171 @@ func TestG2ClearOpsManualWrongJobAuditAndRetry(t *testing.T) {
 	}
 }
 
-// TestG2LostAckVaultIdleCLITargetedClearUnlocks covers the lost-ACK recovery
-// deadlock: admission times out without ACK, operations.json remains
-// failed_manual_required, while the vault has recovered to verified clean idle
-// with the panel and persisted version materials intact. A local root CLI
-// targeted --job clear must audit then release operations.json (vault clear +
-// ops clear), preserving anti-replay for the old id and allowing a new job.
-func TestG2LostAckVaultIdleCLITargetedClearUnlocks(t *testing.T) {
+func TestG2LiveUpgraderProcessHelper(t *testing.T) {
+	if os.Getenv("DAEPULSE_G2_LIVE_UPGRADER_HELPER") != "1" {
+		return
+	}
+	time.Sleep(2 * time.Minute)
+}
+
+func g2StartLiveUpgraderProcess(t *testing.T, upgraderPath string) func() {
+	t.Helper()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(exe, upgraderPath); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(upgraderPath, "-test.run=^TestG2LiveUpgraderProcessHelper$", "-test.count=1")
+	cmd.Env = append(os.Environ(), "DAEPULSE_G2_LIVE_UPGRADER_HELPER=1")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		if _, err := os.Stat(fmt.Sprintf("/proc/%d/exe", cmd.Process.Pid)); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+			t.Fatal("live upgrader process not visible in /proc")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	return func() {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+	}
+}
+func TestG2RecoveredTerminalCLITargetedClear(t *testing.T) {
+	t.Run("same_job_clears_and_unlocks", func(t *testing.T) {
+		setup, rec := g2SeedRecoveredVault(t)
+		opsDir, uid := g2SeedOpsManual(t, map[string]string{rec.Job: "failed_manual_required"})
+		c := NewProdMachineController(setup.paths)
+		if err := c.ClearManualFailureForJob(rec.Job); err != nil {
+			t.Fatalf("recovered terminal clear with same job failed: %v", err)
+		}
+		g2CheckCleanCleared(t, setup.vaultDir, rec.Job)
+		raw, err := os.ReadFile(filepath.Join(setup.vaultDir, "manual-clear-audit.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var audit struct {
+			Action        string `json:"action"`
+			Job           string `json:"job_id"`
+			PreviousPhase string `json:"previous_phase"`
+		}
+		if err := json.Unmarshal(raw, &audit); err != nil || audit.Action != "clear-manual-failure-vault" ||
+			audit.Job != rec.Job || audit.PreviousPhase != string(recovered) {
+			t.Fatalf("unexpected recovered clear audit: %s err=%v", raw, err)
+		}
+		if err := ClearOpsManualFailureAt(opsDir, uid, rec.Job); err != nil {
+			t.Fatalf("ops unlock after recovered clear failed: %v", err)
+		}
+		if phases := g2ReadOpsPhases(t, opsDir); phases[rec.Job] != "aborted_recovered" {
+			t.Fatalf("ops job not unlocked to aborted_recovered: %v", phases)
+		}
+	})
+
+	t.Run("wrong_job_keeps_lock", func(t *testing.T) {
+		setup, rec := g2SeedRecoveredVault(t)
+		c := NewProdMachineController(setup.paths)
+		if err := c.ClearManualFailureForJob(g2Job('f')); err == nil {
+			t.Fatal("wrong expected job must keep recovered terminal lock")
+		}
+		g2CheckRecoveredRetained(t, setup.vaultDir, rec)
+		if err := c.ClearManualFailureForJob(rec.Job); err != nil {
+			t.Fatalf("correct job retry failed: %v", err)
+		}
+		g2CheckCleanCleared(t, setup.vaultDir, rec.Job)
+	})
+
+	t.Run("live_worker_keeps_lock", func(t *testing.T) {
+		setup, rec := g2SeedRecoveredVault(t)
+		// rec.Worker is empty; the live-process probe must still fail closed.
+		stop := g2StartLiveUpgraderProcess(t, setup.paths.Upgrader)
+		stopped := false
+		defer func() {
+			if !stopped {
+				stop()
+			}
+		}()
+		c := NewProdMachineController(setup.paths)
+		if err := c.ClearManualFailureForJob(rec.Job); err == nil {
+			t.Fatal("live daepulse-upgrader process must keep recovered terminal lock")
+		}
+		g2CheckRecoveredRetained(t, setup.vaultDir, rec)
+		stop()
+		stopped = true
+		if err := c.ClearManualFailureForJob(rec.Job); err != nil {
+			t.Fatalf("clear after live worker stopped failed: %v", err)
+		}
+		g2CheckCleanCleared(t, setup.vaultDir, rec.Job)
+	})
+
+	t.Run("residual_stage_keeps_lock", func(t *testing.T) {
+		setup, rec := g2SeedRecoveredVault(t)
+		stageName := "new-" + rec.Job
+		v, err := makeTestVaultAt(t, setup.vaultDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := v.create(stageName, setup.current.mats.PanelBytes, 0555); err != nil {
+			v.close()
+			t.Fatal(err)
+		}
+		v.close()
+		c := NewProdMachineController(setup.paths)
+		if err := c.ClearManualFailureForJob(rec.Job); err == nil {
+			t.Fatal("residual stage artifact must keep recovered terminal lock")
+		}
+		g2CheckRecoveredRetained(t, setup.vaultDir, rec)
+		if err := os.Remove(filepath.Join(setup.vaultDir, stageName)); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.ClearManualFailureForJob(rec.Job); err != nil {
+			t.Fatalf("clear after stage residue removed failed: %v", err)
+		}
+		g2CheckCleanCleared(t, setup.vaultDir, rec.Job)
+	})
+
+	t.Run("residual_restore_keeps_lock", func(t *testing.T) {
+		setup, rec := g2SeedRecoveredVault(t)
+		restoreName := "restore-" + strings.Repeat("a", 32)
+		v, err := makeTestVaultAt(t, setup.vaultDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := v.create(restoreName, setup.current.mats.PanelBytes, 0555); err != nil {
+			v.close()
+			t.Fatal(err)
+		}
+		v.close()
+		c := NewProdMachineController(setup.paths)
+		if err := c.ClearManualFailureForJob(rec.Job); err == nil {
+			t.Fatal("residual restore artifact must keep recovered terminal lock")
+		}
+		g2CheckRecoveredRetained(t, setup.vaultDir, rec)
+		if err := os.Remove(filepath.Join(setup.vaultDir, restoreName)); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.ClearManualFailureForJob(rec.Job); err != nil {
+			t.Fatalf("clear after restore residue removed failed: %v", err)
+		}
+		g2CheckCleanCleared(t, setup.vaultDir, rec.Job)
+	})
+}
+
+// TestG2LostAckVaultRecoveredCLITargetedClearUnlocks covers the lost-ACK
+// recovery deadlock: admission times out without ACK, operations.json remains
+// failed_manual_required, while the vault has converged to the real recovered
+// terminal phase aborted_recovered with the panel and persisted version
+// materials intact. A local root CLI targeted --job clear must audit then
+// release operations.json (vault clear + ops clear), preserving anti-replay
+// for the old id and allowing a new job.
+func TestG2LostAckVaultRecoveredCLITargetedClearUnlocks(t *testing.T) {
 	w := newG2AdmissionWorld(t)
 	setup := w.setup(t, "0.4.0")
 	setup.prepareVault(t, nil, "", nil)
@@ -389,17 +596,35 @@ func TestG2LostAckVaultIdleCLITargetedClearUnlocks(t *testing.T) {
 	if res.Status != 503 || res.ErrorCode != "ERR_OPERATION_UNKNOWN" {
 		t.Fatalf("lost ACK admission got %+v, want 503 ERR_OPERATION_UNKNOWN", res)
 	}
-	// Simulate vault recovery to verified clean idle (no live worker, no seal),
-	// while persisted per-version material and signed panels remain healthy.
+	// Simulate real finish(recovered) convergence: clean the transient stage
+	// artifact and persist the open recovered terminal phase with the same job
+	// identity, no live worker, and no failed-<nonce> seal.
 	va, err := makeTestVaultAt(t, setup.vaultDir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := va.save(record{Phase: idle}); err != nil {
+	cur, err := va.load()
+	if err != nil || cur.Phase != prepared || cur.Job != job {
+		va.close()
+		t.Fatalf("precondition prepared lost-ACK record: got=%+v err=%v", cur, err)
+	}
+	for _, name := range []string{cur.stage(), cur.ackName()} {
+		if err := os.Remove(filepath.Join(setup.vaultDir, name)); err != nil && !os.IsNotExist(err) {
+			va.close()
+			t.Fatal(err)
+		}
+	}
+	cur.Phase = recovered
+	cur.Worker = executor{}
+	cur.Restore = fileID{}
+	if err := va.saveWithClock(cur, env.now); err != nil {
 		va.close()
 		t.Fatal(err)
 	}
 	va.close()
+	if st, err := c.SnapshotRO(); err != nil || st.Phase != string(recovered) || st.Job != job {
+		t.Fatalf("expected real recovered terminal state, got %+v err=%v", st, err)
+	}
 
 	opsDir, uid := g2SeedOpsManual(t, map[string]string{job: "failed_manual_required"})
 	// Wrong targeted job is refused by operations.json and leaves the lock intact.
@@ -409,13 +634,14 @@ func TestG2LostAckVaultIdleCLITargetedClearUnlocks(t *testing.T) {
 	if phases := g2ReadOpsPhases(t, opsDir); phases[job] != "failed_manual_required" {
 		t.Fatalf("wrong job mutated ops: %v", phases)
 	}
-	// Correct CLI-targeted vault clear succeeds using persisted signed material,
-	// writes redacted audit first, then ops clear transitions to aborted_recovered.
+	// Correct CLI-targeted vault clear succeeds from the recovered terminal
+	// phase, writes redacted audit first, then ops clear transitions to
+	// aborted_recovered.
 	if err := c.ClearManualFailureForJob(job); err != nil {
-		t.Fatalf("clean-idle targeted vault clear failed: %v", err)
+		t.Fatalf("recovered-terminal targeted vault clear failed: %v", err)
 	}
 	if err := ClearOpsManualFailureAt(opsDir, uid, job); err != nil {
-		t.Fatalf("ops clear after clean-idle vault clear failed: %v", err)
+		t.Fatalf("ops clear after recovered-terminal vault clear failed: %v", err)
 	}
 	phases := g2ReadOpsPhases(t, opsDir)
 	if phases[job] != "aborted_recovered" {
@@ -430,14 +656,14 @@ func TestG2LostAckVaultIdleCLITargetedClearUnlocks(t *testing.T) {
 		Job    string `json:"job_id"`
 	}
 	if json.Unmarshal(raw, &audit) != nil || audit.Action != "clear-manual-failure-vault" || audit.Job != job {
-		t.Fatalf("unexpected clean-idle clear audit: %s", raw)
+		t.Fatalf("unexpected recovered-terminal clear audit: %s", raw)
 	}
 	// Vault remains clean idle with no seal and the used 0.4.0 material persisted.
 	if st, err := c.SnapshotRO(); err != nil || st.Phase != string(idle) || st.Job != "" {
-		t.Fatalf("vault after clean-idle clear: %+v err=%v", st, err)
+		t.Fatalf("vault after recovered-terminal clear: %+v err=%v", st, err)
 	}
 	if _, err := os.Stat(filepath.Join(setup.vaultDir, "failed-"+strings.Repeat("2", 32))); !os.IsNotExist(err) {
-		t.Fatalf("unexpected seal after clean-idle clear: %v", err)
+		t.Fatalf("unexpected seal after recovered-terminal clear: %v", err)
 	}
 	live, err := makeTestVaultAt(t, setup.vaultDir)
 	if err != nil {

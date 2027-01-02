@@ -433,3 +433,35 @@ func TestVersionMaterialPersistencePerVersionAndRollbackSelection(t *testing.T) 
 }
 
 func (fx *release13Fixture) matsRecoverySHA() string { return digest(fx.rawA) }
+
+func TestFindPersistedVersionMaterialsRejectsOrphanResidue(t *testing.T) {
+	w := newG2AdmissionWorld(t)
+	setup := w.setup(t, "0.4.0")
+	setup.prepareVault(t, []g2Version{w.versions["0.4.0"]}, "", nil)
+	v, err := makeTestVaultAt(t, setup.vaultDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.close()
+	panel := w.versions["0.4.0"].mats.PanelBytes
+	if mats, err := findPersistedVersionMaterialsForPanel(v, panel); err != nil || mats.Version != "0.4.0" {
+		t.Fatalf("valid persisted version material scan failed: mats=%+v err=%v", mats, err)
+	}
+	orphanName := versionMaterialPrefix("0.4.1") + "panel"
+	orphanID, err := v.create(orphanName, w.versions["0.4.1"].mats.PanelBytes, materialPerm)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := findPersistedVersionMaterialsForPanel(v, panel); err == nil {
+		t.Fatal("orphan version material residue without metadata must fail closed")
+	}
+	if err := v.remove(orphanName, orphanID, materialPerm); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v.create("version-nothex-panel", panel, materialPerm); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := findPersistedVersionMaterialsForPanel(v, panel); err == nil {
+		t.Fatal("malformed version material residue must fail closed")
+	}
+}

@@ -787,26 +787,50 @@ func findPersistedVersionMaterialsForPanel(v *vault, panel []byte) (ProductionRe
 		return ProductionReleaseMaterials{}, fmt.Errorf("version material directory read failed: %w", err)
 	}
 	const prefix = "version-"
-	const suffix = "-" + versionMaterialMetaName
+	allowedSuffix := map[string]bool{
+		ReleaseManifestName:          true,
+		ReleaseManifestSignatureName: true,
+		RecoveryAuthName:             true,
+		RecoveryAuthSignatureName:    true,
+		"panel":                      true,
+		"upgrader":                   true,
+		"init":                       true,
+	}
+	seen := map[string]bool{}
+	metaSeen := map[string]bool{}
 	var versions []string
 	for _, ent := range entries {
 		name := ent.Name()
-		if !strings.HasPrefix(name, prefix) || !strings.HasSuffix(name, suffix) {
+		if !strings.HasPrefix(name, prefix) {
 			continue
 		}
-		hash := strings.TrimSuffix(strings.TrimPrefix(name, prefix), suffix)
-		if !hex64.MatchString(hash) {
+		rest := strings.TrimPrefix(name, prefix)
+		if len(rest) < 66 || rest[64] != '-' || !hex64.MatchString(rest[:64]) {
+			return ProductionReleaseMaterials{}, fmt.Errorf("%w: unexpected persisted version material residue %q", denied, name)
+		}
+		hash, suffix := rest[:64], rest[65:]
+		seen[hash] = true
+		if suffix == versionMaterialMetaName {
+			raw, _, rerr := v.read(name, materialPerm)
+			if rerr != nil {
+				return ProductionReleaseMaterials{}, fmt.Errorf("version material metadata read failed: %w", rerr)
+			}
+			var meta versionMaterialMeta
+			if json.Unmarshal(raw, &meta) != nil || meta.Version == "" || versionMaterialPrefix(meta.Version) != prefix+hash+"-" {
+				return ProductionReleaseMaterials{}, fmt.Errorf("%w: persisted version material metadata mismatch", denied)
+			}
+			metaSeen[hash] = true
+			versions = append(versions, meta.Version)
 			continue
 		}
-		raw, _, rerr := v.read(name, materialPerm)
-		if rerr != nil {
-			return ProductionReleaseMaterials{}, fmt.Errorf("version material metadata read failed: %w", rerr)
+		if !allowedSuffix[suffix] {
+			return ProductionReleaseMaterials{}, fmt.Errorf("%w: unexpected persisted version material residue %q", denied, name)
 		}
-		var meta versionMaterialMeta
-		if json.Unmarshal(raw, &meta) != nil || meta.Version == "" || versionMaterialPrefix(meta.Version) != prefix+hash+"-" {
-			return ProductionReleaseMaterials{}, fmt.Errorf("%w: persisted version material metadata mismatch", denied)
+	}
+	for hash := range seen {
+		if !metaSeen[hash] {
+			return ProductionReleaseMaterials{}, fmt.Errorf("%w: persisted version material residue without metadata for %s", denied, prefix+hash+"-")
 		}
-		versions = append(versions, meta.Version)
 	}
 	var found *ProductionReleaseMaterials
 	for _, version := range versions {
